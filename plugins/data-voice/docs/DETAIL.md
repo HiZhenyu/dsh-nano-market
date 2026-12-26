@@ -2,7 +2,7 @@
 
 ## What it is
 
-**DataVoice (数说) is your data-analysis workspace for DSH**: connect multiple data sources, explore and analyze, surface insights, and produce reports.
+Your data-analysis workspace: connect multiple data sources, explore and analyze, surface insights, and produce reports.
 
 ## Features
 
