@@ -552,41 +552,30 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   })();
   const dbPickerView = React.createElement('div', { style: { marginTop: '12px' } },
     React.createElement('div', { style: { display: 'flex', alignItems: 'center', marginBottom: '10px' } },
-      React.createElement('span', { style: { fontSize: '13px', fontWeight: 600, color: 'var(--dsw-alias-label-secondary, #64748b)' } }, '本机检测到的数据库'),
+      React.createElement('span', { style: { fontSize: '12.5px', fontWeight: 500, color: 'var(--dsw-alias-label-secondary, #64748b)' } }, '自动检测到本机 ' + dbCandidates.length + ' 个数据库，点击选择'),
       React.createElement('div', { style: { marginLeft: 'auto' } },
-        React.createElement(Btn, { variant: 'outline', size: 'sm', disabled: scanning, onClick: runDbScan }, scanning ? '探测中…' : '↻ 扫描 / 启动本地服务')),
+        React.createElement('button', { type: 'button', className: 'dv-link-btn', disabled: scanning, onClick: runDbScan }, scanning ? '扫描中…' : '重新扫描')),
     ),
     dbCandidates.length > 0
-      ? React.createElement('div', { style: { maxHeight: '230px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '6px' } },
+      ? React.createElement('div', { style: { maxHeight: '256px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '6px' } },
           dbCandidates.map((c) => {
             const on = draft.selectedDbId === c.id;
             return React.createElement('div', { key: c.id, className: 'dv-db-opt' + (on ? ' dv-db-opt-on' : ''), onClick: () => pickDbCandidate(c) },
-              React.createElement('div', { className: 'dv-icon-tile', style: { width: '30px', height: '30px', ...dvKindTint(c.kind === 'pg' ? 'pg' : 'sqlite') } }, dvKindIcon(c.kind === 'pg' ? 'pg' : 'sqlite', 15)),
+              React.createElement('div', { className: 'dv-icon-tile', style: { width: '30px', height: '30px', borderRadius: '8px', ...dvKindTint(c.kind === 'pg' ? 'pg' : 'sqlite') } }, dvKindIcon(c.kind === 'pg' ? 'pg' : 'sqlite', 15)),
               React.createElement('div', { style: { flex: 1, minWidth: 0 } },
-                React.createElement('div', { style: { fontSize: '13px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, c.name),
-                React.createElement('div', { className: 'dv-ellipsis', style: { ...small, fontSize: '11.5px' } }, c.kind === 'pg' ? ('PostgreSQL · ' + c.params.port) : c.sub),
+                React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+                  React.createElement('span', { style: { fontSize: '13px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, c.name),
+                  React.createElement(TagC, { tone: 'quiet' }, c.kind === 'pg' ? 'PostgreSQL' : 'SQLite'),
+                ),
+                React.createElement('div', { className: 'dv-ellipsis', style: { ...small, fontSize: '11.5px', marginTop: '2px' } }, c.kind === 'pg' ? ('本机服务 · ' + c.params.port) : shortenPath(c.sub)),
               ),
-              on ? React.createElement(TagC, { tone: 'info' }, '已选') : null,
+              on ? React.createElement('span', { style: { color: '#3b82f6', fontWeight: 700, fontSize: '14px' } }, '✓') : null,
             );
           }),
         )
-      : React.createElement('div', { className: 'dv-clean-card', style: { padding: '12px', color: 'var(--dsw-alias-label-tertiary)', fontSize: '12px', borderStyle: 'dashed' } },
-          scanning ? '正在扫描本机 SQLite 文件并检测本地 PostgreSQL…' : '暂未检测到数据库，点「扫描 / 启动本地服务」自动发现本机 SQLite 与 PostgreSQL'),
-    selectedDbSummary ? React.createElement('div', { style: { fontSize: '12px', color: '#3b82f6', marginTop: '8px' } }, '已选择：' + selectedDbSummary) : null,
-    React.createElement('div', { style: { marginTop: '8px' } },
-      React.createElement('a', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-tertiary)', cursor: 'pointer' }, onClick: () => setDbManual(!dbManual) }, dbManual ? '收起手动输入 ↑' : '手动输入连接 ↓')),
-    dbManual ? React.createElement('div', { style: { marginTop: '4px' } },
-      React.createElement('div', { style: { display: 'flex', gap: '6px', margin: '8px 0' } },
-        [['sqlite', 'SQLite 文件'], ['pg', 'PostgreSQL']].map(([k, label]) => React.createElement(PillC, { key: k, active: draft.dbSubKind === k, onClick: () => setDraft((prev) => ({ ...prev, dbSubKind: k })) }, label))),
-      draft.dbSubKind === 'pg'
-        ? React.createElement('div', null,
-            React.createElement('div', { style: { display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '8px' } }, field('主机', 'pgHost', '127.0.0.1'), field('端口', 'pgPort', '5432')),
-            React.createElement('div', { style: { display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '8px' } }, field('数据库名', 'pgDatabase', 'mydb'), field('用户名（可选）', 'pgUser', '默认当前用户')),
-          )
-        : field('SQLite 文件路径', 'dbPath', '/path/to/db.sqlite'),
-    ) : null,
+      : React.createElement('div', { style: { padding: '16px 12px', textAlign: 'center', color: 'var(--dsw-alias-label-tertiary)', fontSize: '12px' } },
+          scanning ? '正在扫描本机数据库…' : '暂未自动发现数据库，点右上角「重新扫描」再试一次'),
   );
-
   const linkStatusView = draft.mode === 'link' ? (
     linkResolving && !linkMeta
       ? React.createElement('div', { style: { marginTop: '8px', fontSize: '12px', color: '#3b82f6' } }, '⟳ 正在识别链接并拉取标题…')
@@ -888,6 +877,8 @@ function apply(ctx) {
       '.dv-db-opt{display:flex;align-items:center;gap:10px;padding:8px 11px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.07));background:var(--dsw-alias-bg-base,#ffffff);cursor:pointer}',
       '.dv-db-opt:hover{background:var(--dsw-alias-bg-layer-2,#f8fafc)}',
       '.dv-db-opt-on,.dv-db-opt-on:hover{border-color:#4f8cff;background:rgba(79,140,255,0.06)}',
+      '.dv-link-btn{padding:3px 8px;border:0;border-radius:6px;background:transparent;color:#3b82f6;font:inherit;font-size:12px;cursor:pointer}',
+      '.dv-link-btn:hover{background:rgba(59,130,246,0.08)}',
       '.dv-primary-btn{padding:7px 16px;border-radius:9px;border:0;background:#3b82f6;color:#ffffff;font:inherit;font-size:13px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(59,130,246,0.25);transition:background .15s,opacity .15s;white-space:nowrap}',
       '.dv-primary-btn:hover{background:#2563eb}',
       '.dv-primary-btn:disabled{opacity:0.55;cursor:default}',
