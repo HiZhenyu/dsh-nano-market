@@ -34,6 +34,8 @@ export interface DataVoiceIndexSnapshot {
   linkResolution?: LinkResolution | null;
   /** 面板内飞书一站式引导状态（安装/授权/新建表进度） */
   feishuSetup?: FeishuSetupState | null;
+  /** 各源最近一次探表失败原因（面板展示真实原因与解决入口，不静默显示 0 张表） */
+  probeErrors?: Record<string, { message: string; code?: string; at: string }>;
 }
 
 async function readAllProfiles(store: DataVoiceStore, tenant: string, sources: SourceConfig[]): Promise<DataVoiceIndexEntry[]> {
@@ -60,7 +62,7 @@ async function readAllProfiles(store: DataVoiceStore, tenant: string, sources: S
   return out;
 }
 
-export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, dbCandidates: DbCandidate[] = [], linkResolution: LinkResolution | null = null, feishuSetup: FeishuSetupState | null = null): Promise<DataVoiceIndexSnapshot> {
+export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, dbCandidates: DbCandidate[] = [], linkResolution: LinkResolution | null = null, feishuSetup: FeishuSetupState | null = null, probeErrors: Record<string, { message: string; code?: string; at: string }> = {}): Promise<DataVoiceIndexSnapshot> {
   const sources = await store.listSources();
   const tables = await readAllProfiles(store, tenant, sources);
   return {
@@ -69,6 +71,7 @@ export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, 
     dbCandidates,
     linkResolution,
     feishuSetup,
+    probeErrors,
     sources: sources.map((s) => ({
       id: s.id, name: s.name, kind: s.kind, visibility: s.visibility, owner: s.owner,
       params: s.params ?? {},
@@ -86,8 +89,8 @@ export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, 
  * 工作区绝对路径读取；host cwd≠工作区，2026-12-26 真机实测确认）。best effort。
  * 已知局限 v1：新登记工作区在下一次索引变更（工具调用）时才会补写快照。
  */
-export async function writeIndexSnapshots(store: DataVoiceStore, tenant: string, workspaceRoots: string[] = [], dbCandidates: DbCandidate[] = [], linkResolution: LinkResolution | null = null, feishuSetup: FeishuSetupState | null = null): Promise<void> {
-  const snap = await buildIndexSnapshot(store, tenant, dbCandidates, linkResolution, feishuSetup);
+export async function writeIndexSnapshots(store: DataVoiceStore, tenant: string, workspaceRoots: string[] = [], dbCandidates: DbCandidate[] = [], linkResolution: LinkResolution | null = null, feishuSetup: FeishuSetupState | null = null, probeErrors: Record<string, { message: string; code?: string; at: string }> = {}): Promise<void> {
+  const snap = await buildIndexSnapshot(store, tenant, dbCandidates, linkResolution, feishuSetup, probeErrors);
   const body = JSON.stringify(snap, null, 2) + '\n';
   const targets = [path.join(store.dataDir, 'index.json')]
     .concat(workspaceRoots.map((root) => path.join(root, '.datavoice', 'index.json')));

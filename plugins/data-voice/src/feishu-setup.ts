@@ -21,6 +21,8 @@ export interface FeishuSetupState {
   qrDataUrl?: string;
   /** 刚新建好的飞书表格链接（面板自动填入 url 字段） */
   createdUrl?: string;
+  appId?: string;
+  scopeApplyUrl?: string;
   updatedAt: string;
 }
 
@@ -28,6 +30,7 @@ interface Deps {
   dataDir: string;
   publish: (s: FeishuSetupState) => Promise<void>;
   onResolvedLink: (r: LinkResolution) => Promise<void>;
+  onAuthorized?: () => Promise<void>; // 用户授权成功后回调：自动重试此前探表失败的数据源
 }
 
 export function createFeishuSetup(deps: Deps) {
@@ -75,6 +78,9 @@ export function createFeishuSetup(deps: Deps) {
       const userReady = !!(s?.identities?.user?.available);
       const botReady = !!(s?.identities?.bot?.available);
       const appId = s?.appId || '';
+      const scopeApplyUrl = appId ? ('https://open.feishu.cn/page/scope-apply?clientID=' + encodeURIComponent(appId) + '&scopes=' + encodeURIComponent('sheets:spreadsheet:read,sheets:spreadsheet:readonly,bitable:app:readonly,wiki:wiki:readonly,drive:drive:readonly')) : '';
+      state.appId = appId;
+      state.scopeApplyUrl = scopeApplyUrl;
       if (userReady) {
         await setState({ status: 'ready', message: '飞书已授权登录，可直接读取你有权限的表格', qrDataUrl: undefined, verificationUrl: undefined, detail: undefined });
       } else if (!appId && !botReady) {
@@ -92,7 +98,7 @@ export function createFeishuSetup(deps: Deps) {
     await setState({ status: 'authorizing', message: '正在准备授权二维码…', detail: undefined, qrDataUrl: undefined });
     let j: any;
     try {
-      j = await runJson(['auth', 'login', '--domain', 'wiki,base,sheets,drive,docs', '--no-wait', '--json'], 25000);
+      j = await runJson(['auth', 'login', '--scope', 'wiki:wiki:readonly sheets:spreadsheet:read sheets:spreadsheet:readonly bitable:app:readonly drive:drive:readonly', '--no-wait', '--json'], 25000);
     } catch (e) {
       await setState({ status: 'need-app-config', message: '发起飞书授权失败：需要先完成飞书应用配置', detail: String((e as Error).message || e).slice(0, 160) });
       return;
@@ -118,8 +124,9 @@ export function createFeishuSetup(deps: Deps) {
         const r = await runJson(['auth', 'login', '--device-code', deviceCode, '--json'], (expiresIn + 30) * 1000);
         if (myGen !== authGen) return;
         if (r && r.ok === false) throw new Error(String(r.error?.message || '授权未完成'));
-        await setState({ status: 'checking', message: '授权成功！正在为你读取数据…', qrDataUrl: undefined, verificationUrl: undefined });
+        await setState({ status: 'checking', message: '授权成功！正在为你读取所有表…', qrDataUrl: undefined, verificationUrl: undefined });
         await check(true);
+        if (deps.onAuthorized) { try { await deps.onAuthorized(); } catch { /* best effort */ } }
         // 续跑授权前的挂起意图（读链接 / 新建表）
         const pending = pendingAfterAuth;
         pendingAfterAuth = null;
@@ -232,7 +239,7 @@ export function createFeishuSetup(deps: Deps) {
       };
       await deps.onResolvedLink(res);
     } catch (e) {
-      await setState({ status: 'need-user-auth', message: '新建飞书表格未成功', detail: String((e as Error).message || e).slice(0, 180) + '（若缺写权限，点下方重新授权一次以追加权限）' });
+      await setState({ status: 'need-user-auth', message: '新建飞书表格暂未完成（飞书写权限需在授权页确认）', detail: String((e as Error).message || e).slice(0, 140) });
     }
   };
 

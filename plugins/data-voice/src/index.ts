@@ -157,11 +157,12 @@ export function apply(ctx: any, config: any = {}) {
   let dbCandidates: DbCandidate[] = [];
   let linkResolution: LinkResolution | null = null;
   let feishuSetupState: FeishuSetupState | null = null;
+  const probeErrors: Record<string, { message: string; code?: string; at: string }> = {};
   const workspaceRoots = (): string[] => {
     try { return Array.from(new Set((ctx.workspaceRegistry?.list?.() ?? []).map((w: { path: string }) => String(w.path)))); } catch { return []; }
   };
   const sync = async () => {
-    await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState);
+    await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState, probeErrors);
   };
   const toolDisposer = registerDataVoiceTools(ctx, { store, tenant: plain.activeTenant, sync });
   void sync().catch(() => {}); // 装配即刷一次快照（best effort）
@@ -182,7 +183,7 @@ export function apply(ctx: any, config: any = {}) {
   };
   let lastProbeNonce = Number(readField('probeNonce') || 0);
   const seenSourceIds = new Set<string>();
-  void store.listSources().then((l) => { for (const s of l) seenSourceIds.add(s.id); }).catch(() => {});
+  // 启动后不预填 seenSourceIds：让启动后的首次扫描对每个源跑一次 listTables+懒建档（已有档案不重写，无表的源自动补探，失败原因记入 probeErrors）
   let probing = false;
   const runAutoProbe = async (explicitId?: string, refreshExisting = false) => {
     if (probing || disposed) return;
@@ -192,6 +193,7 @@ export function apply(ctx: any, config: any = {}) {
       if (singleKey.includes('||')) {
         const parts = singleKey.split('||');
         await refreshTableProfile(store, plain.activeTenant, parts[0], parts.slice(1).join('||'));
+        delete probeErrors[parts[0]];
         await sync();
         return;
       }
@@ -200,11 +202,14 @@ export function apply(ctx: any, config: any = {}) {
       for (const id of targets) { seenSourceIds.add(id); }
       for (const id of targets) {
         try {
-          if (explicitId && refreshExisting) await refreshSourceTables(store, plain.activeTenant, id, sync);
-          else await probeSourceTables(store, plain.activeTenant, id, sync);
-        } catch { /* 源暂不可达不阻塞其它源 */ }
+          if (explicitId && refreshExisting) await refreshSourceTables(store, plain.activeTenant, id, async () => {});
+          else await probeSourceTables(store, plain.activeTenant, id, async () => {});
+          delete probeErrors[id];
+        } catch (e) {
+          probeErrors[id] = { message: (e as Error).message || String(e), code: (e as { code?: string }).code, at: new Date().toISOString() };
+        }
       }
-      if (targets.length) await sync();
+      await sync();
     } catch { /* best effort */ } finally { probing = false; }
   };
   const fsSetup = createFeishuSetup({
@@ -212,6 +217,20 @@ export function apply(ctx: any, config: any = {}) {
     publish: async (s) => { feishuSetupState = s; await sync(); },
     onResolvedLink: async (res) => {
       linkResolution = { ...res, nonce: Number(readField('resolveNonce') || Date.now()) };
+      await sync();
+    },
+    onAuthorized: async () => {
+      // 授权完成后：自动重试所有还没拉到表的已登记源
+      const list = await store.listSources();
+      for (const s of list) {
+        if (s.kind === 'demo' || s.kind === 'local') continue;
+        try {
+          await refreshSourceTables(store, plain.activeTenant, s.id, async () => {});
+          delete probeErrors[s.id];
+        } catch (e) {
+          probeErrors[s.id] = { message: (e as Error).message || String(e), code: (e as { code?: string }).code, at: new Date().toISOString() };
+        }
+      }
       await sync();
     },
   });
@@ -246,6 +265,7 @@ export function apply(ctx: any, config: any = {}) {
   };
   // 启动后自动探测一次（含按需启动本地 PG 实例，本机有实例/库即直接可见可选）
   const initTimer = setTimeout(() => { void runDiscovery(true); }, 1000);
+  const bootProbeTimer = setTimeout(() => { void runAutoProbe(); }, 2400);
   const unsubs: Array<() => void> = [];
   if (typeof ctx.on === 'function') {
     for (const ev of ['settings/document-updated', 'internal/commit']) {
@@ -291,6 +311,7 @@ export function apply(ctx: any, config: any = {}) {
     disposed = true;
     clearTimeout(initTimer);
     clearTimeout(initFsTimer);
+    clearTimeout(bootProbeTimer);
     toolDisposer();
     if (syncTimer) clearTimeout(syncTimer);
     for (const off of unsubs) { try { off(); } catch { /* ignore */ } }

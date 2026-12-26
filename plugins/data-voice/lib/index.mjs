@@ -2276,7 +2276,7 @@ async function readAllProfiles(store, tenant, sources) {
 	}
 	return out;
 }
-async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResolution = null, feishuSetup = null) {
+async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResolution = null, feishuSetup = null, probeErrors = {}) {
 	const sources = await store.listSources();
 	const tables = await readAllProfiles(store, tenant, sources);
 	return {
@@ -2285,6 +2285,7 @@ async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResoluti
 		dbCandidates,
 		linkResolution,
 		feishuSetup,
+		probeErrors,
 		sources: sources.map((s) => ({
 			id: s.id,
 			name: s.name,
@@ -2304,8 +2305,8 @@ async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResoluti
 * 工作区绝对路径读取；host cwd≠工作区，2026-12-26 真机实测确认）。best effort。
 * 已知局限 v1：新登记工作区在下一次索引变更（工具调用）时才会补写快照。
 */
-async function writeIndexSnapshots(store, tenant, workspaceRoots = [], dbCandidates = [], linkResolution = null, feishuSetup = null) {
-	const snap = await buildIndexSnapshot(store, tenant, dbCandidates, linkResolution, feishuSetup);
+async function writeIndexSnapshots(store, tenant, workspaceRoots = [], dbCandidates = [], linkResolution = null, feishuSetup = null, probeErrors = {}) {
+	const snap = await buildIndexSnapshot(store, tenant, dbCandidates, linkResolution, feishuSetup, probeErrors);
 	const body = JSON.stringify(snap, null, 2) + "\n";
 	const targets = [path.join(store.dataDir, "index.json")].concat(workspaceRoots.map((root) => path.join(root, ".datavoice", "index.json")));
 	for (const target of targets) try {
@@ -2614,6 +2615,9 @@ function createFeishuSetup(deps) {
 			const userReady = !!s?.identities?.user?.available;
 			const botReady = !!s?.identities?.bot?.available;
 			const appId = s?.appId || "";
+			const scopeApplyUrl = appId ? "https://open.feishu.cn/page/scope-apply?clientID=" + encodeURIComponent(appId) + "&scopes=sheets%3Aspreadsheet%3Aread%2Csheets%3Aspreadsheet%3Areadonly%2Cbitable%3Aapp%3Areadonly%2Cwiki%3Awiki%3Areadonly%2Cdrive%3Adrive%3Areadonly" : "";
+			state.appId = appId;
+			state.scopeApplyUrl = scopeApplyUrl;
 			if (userReady) await setState({
 				status: "ready",
 				message: "飞书已授权登录，可直接读取你有权限的表格",
@@ -2654,8 +2658,8 @@ function createFeishuSetup(deps) {
 			j = await runJson([
 				"auth",
 				"login",
-				"--domain",
-				"wiki,base,sheets,drive,docs",
+				"--scope",
+				"wiki:wiki:readonly sheets:spreadsheet:read sheets:spreadsheet:readonly bitable:app:readonly drive:drive:readonly",
 				"--no-wait",
 				"--json"
 			], 25e3);
@@ -2700,11 +2704,14 @@ function createFeishuSetup(deps) {
 				if (r && r.ok === false) throw new Error(String(r.error?.message || "授权未完成"));
 				await setState({
 					status: "checking",
-					message: "授权成功！正在为你读取数据…",
+					message: "授权成功！正在为你读取所有表…",
 					qrDataUrl: void 0,
 					verificationUrl: void 0
 				});
 				await check(true);
+				if (deps.onAuthorized) try {
+					await deps.onAuthorized();
+				} catch {}
 				const pending = pendingAfterAuth;
 				pendingAfterAuth = null;
 				if (pending && pending.kind === "resolve-link") {
@@ -2928,8 +2935,8 @@ function createFeishuSetup(deps) {
 		} catch (e) {
 			await setState({
 				status: "need-user-auth",
-				message: "新建飞书表格未成功",
-				detail: String(e.message || e).slice(0, 180) + "（若缺写权限，点下方重新授权一次以追加权限）"
+				message: "新建飞书表格暂未完成（飞书写权限需在授权页确认）",
+				detail: String(e.message || e).slice(0, 140)
 			});
 		}
 	};
@@ -3063,6 +3070,7 @@ function apply(ctx, config = {}) {
 	let dbCandidates = [];
 	let linkResolution = null;
 	let feishuSetupState = null;
+	const probeErrors = {};
 	const workspaceRoots = () => {
 		try {
 			return Array.from(new Set((ctx.workspaceRegistry?.list?.() ?? []).map((w) => String(w.path))));
@@ -3071,7 +3079,7 @@ function apply(ctx, config = {}) {
 		}
 	};
 	const sync = async () => {
-		await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState);
+		await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState, probeErrors);
 	};
 	const toolDisposer = registerDataVoiceTools(ctx, {
 		store,
@@ -3092,9 +3100,6 @@ function apply(ctx, config = {}) {
 	};
 	let lastProbeNonce = Number(readField("probeNonce") || 0);
 	const seenSourceIds = /* @__PURE__ */ new Set();
-	store.listSources().then((l) => {
-		for (const s of l) seenSourceIds.add(s.id);
-	}).catch(() => {});
 	let probing = false;
 	const runAutoProbe = async (explicitId, refreshExisting = false) => {
 		if (probing || disposed) return;
@@ -3104,6 +3109,7 @@ function apply(ctx, config = {}) {
 			if (singleKey.includes("||")) {
 				const parts = singleKey.split("||");
 				await refreshTableProfile(store, plain.activeTenant, parts[0], parts.slice(1).join("||"));
+				delete probeErrors[parts[0]];
 				await sync();
 				return;
 			}
@@ -3111,10 +3117,17 @@ function apply(ctx, config = {}) {
 			const targets = explicitId ? [explicitId] : list.filter((s) => !seenSourceIds.has(s.id)).map((s) => s.id);
 			for (const id of targets) seenSourceIds.add(id);
 			for (const id of targets) try {
-				if (explicitId && refreshExisting) await refreshSourceTables(store, plain.activeTenant, id, sync);
-				else await probeSourceTables(store, plain.activeTenant, id, sync);
-			} catch {}
-			if (targets.length) await sync();
+				if (explicitId && refreshExisting) await refreshSourceTables(store, plain.activeTenant, id, async () => {});
+				else await probeSourceTables(store, plain.activeTenant, id, async () => {});
+				delete probeErrors[id];
+			} catch (e) {
+				probeErrors[id] = {
+					message: e.message || String(e),
+					code: e.code,
+					at: (/* @__PURE__ */ new Date()).toISOString()
+				};
+			}
+			await sync();
 		} catch {} finally {
 			probing = false;
 		}
@@ -3130,6 +3143,23 @@ function apply(ctx, config = {}) {
 				...res,
 				nonce: Number(readField("resolveNonce") || Date.now())
 			};
+			await sync();
+		},
+		onAuthorized: async () => {
+			const list = await store.listSources();
+			for (const s of list) {
+				if (s.kind === "demo" || s.kind === "local") continue;
+				try {
+					await refreshSourceTables(store, plain.activeTenant, s.id, async () => {});
+					delete probeErrors[s.id];
+				} catch (e) {
+					probeErrors[s.id] = {
+						message: e.message || String(e),
+						code: e.code,
+						at: (/* @__PURE__ */ new Date()).toISOString()
+					};
+				}
+			}
 			await sync();
 		}
 	});
@@ -3175,6 +3205,9 @@ function apply(ctx, config = {}) {
 	const initTimer = setTimeout(() => {
 		runDiscovery(true);
 	}, 1e3);
+	const bootProbeTimer = setTimeout(() => {
+		runAutoProbe();
+	}, 2400);
 	const unsubs = [];
 	if (typeof ctx.on === "function") for (const ev of ["settings/document-updated", "internal/commit"]) try {
 		const off = ctx.on(ev, (...args) => {
@@ -3227,6 +3260,7 @@ function apply(ctx, config = {}) {
 		disposed = true;
 		clearTimeout(initTimer);
 		clearTimeout(initFsTimer);
+		clearTimeout(bootProbeTimer);
 		toolDisposer();
 		if (syncTimer) clearTimeout(syncTimer);
 		for (const off of unsubs) try {

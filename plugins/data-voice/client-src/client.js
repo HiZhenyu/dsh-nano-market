@@ -743,6 +743,31 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     } catch { return null; }
   })();
 
+  const probeErr = activeSrc ? (index && index.probeErrors && index.probeErrors[activeSrc.id]) : null;
+  const errIsLark = probeErr && (probeErr.code === "lark-permission" || probeErr.code === "lark-auth" || probeErr.code === "lark-missing" || (activeSrc && (activeSrc.kind === "lark-base" || activeSrc.kind === "lark-sheet")));
+  const scopeApplyUrl = (fs && fs.scopeApplyUrl) || "";
+  const probeErrCard = probeErr ? React.createElement("div", { className: "dv-clean-card", style: { padding: "18px 20px", borderRadius: "14px", border: "1px solid rgba(245,158,11,0.35)", background: "rgba(245,158,11,0.05)" } },
+    React.createElement("div", { style: { fontSize: "14px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } },
+      errIsLark ? ("已读到《" + (activeSrc.name || "") + "》的标题，还差一步读取表格内容的权限") : "暂时没能拉取到表"
+    ),
+    React.createElement("div", { style: { fontSize: "12.5px", color: "var(--dsw-alias-label-secondary)", marginTop: "6px", lineHeight: 1.6 } },
+      errIsLark ? "当前飞书工具还没有电子表格 / 多维表格的读取权限（或应用后台未勾选表格权限）。用你自己的飞书身份授权一次，即可读取你有权限的所有 sheet 与数据表；以后一个链接里有几张表就会列出几张。" : probeErr.message
+    ),
+    fs && fs.status === "authorizing" ? React.createElement("div", { style: { display: "flex", gap: "16px", alignItems: "center", marginTop: "14px", padding: "12px", borderRadius: "12px", background: "var(--dsw-alias-bg-base, #fff)" } },
+      renderQr(fs.qrDataUrl),
+      React.createElement("div", null,
+        React.createElement("div", { style: { fontSize: "13px", fontWeight: 600 } }, fs.qrDataUrl ? fs.message : "正在生成二维码…"),
+        fs.verificationUrl ? React.createElement("div", { style: { marginTop: "10px" } }, primaryLink(fs.verificationUrl, "在浏览器中授权")) : null,
+        React.createElement("div", { style: { ...small, marginTop: "8px" } }, "授权成功后本页会自动拉取全部表并显示，无需手动刷新")
+      )
+    ) : null,
+    React.createElement("div", { style: { display: "flex", gap: "10px", alignItems: "center", marginTop: "14px", flexWrap: "wrap" } },
+      !(fs && fs.status === "authorizing") ? React.createElement(Btn, { variant: "primary", onClick: () => runFs("auth", activeSrc.params && activeSrc.params.url ? activeSrc.params.url : "") }, "一键授权飞书并自动拉表") : null,
+      errIsLark && scopeApplyUrl ? React.createElement("a", { className: "dv-sub-btn", href: scopeApplyUrl, target: "_blank", rel: "noreferrer", style: { textDecoration: "none", display: "inline-block", fontSize: "12.5px" } }, "去飞书后台勾选表格权限 ↗") : null,
+      errIsLark ? React.createElement("button", { type: "button", className: "dv-link-btn", onClick: () => runFs("create-base") }, "＋ 新建一个飞书多维表") : null
+    )
+  ) : null;
+
   return React.createElement('div', { className: 'dv-panel-root', style: { padding: '24px 28px', maxWidth: '1080px', height: '100%', overflowY: 'auto', boxSizing: 'border-box' } },
     nativeDirDialog,
     React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '12px' } },
@@ -773,10 +798,15 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                     React.createElement('div', { style: { marginLeft: 'auto' } },
                       React.createElement(Btn, { variant: 'ghost', size: 'sm', disabled: scanningSrc, onClick: () => refreshSourceNow(activeSrc.id) }, scanningSrc ? '刷新中…' : '↻ 刷新表')),
                   ),
-                  activeTables.length > 0
-                    ? React.createElement('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: '6px' } }, activeTables.map(tableItem))
-                    : React.createElement('div', { key: 'empty', className: 'dv-clean-card', style: { padding: '20px', textAlign: 'center', fontSize: '12.5px', color: 'var(--dsw-alias-label-tertiary)', borderStyle: 'dashed' } },
-                        '暂未读到表。可点右上角「↻ 刷新表」重新探测，或确认数据源权限/路径'),
+                  React.createElement(React.Fragment, { key: 'body' },
+                    probeErrCard
+                      ? probeErrCard
+                      : activeTables.length > 0
+                        ? React.createElement('div', { key: 'list', style: { display: 'flex', flexDirection: 'column', gap: '6px' } }, activeTables.map(tableItem))
+                        : React.createElement('div', { key: 'empty', className: 'dv-clean-card', style: { padding: '20px', textAlign: 'center', fontSize: '12.5px', color: 'var(--dsw-alias-label-tertiary)', borderStyle: 'dashed' } },
+                            '暂未读到表。可点右上角「↻ 刷新表」重新探测，或确认数据源权限/路径'),
+                    profileCard,
+                  ),
                   profileCard,
                 ]
               : React.createElement('div', { key: 'hint', className: 'dv-clean-card', style: { padding: '40px 20px', textAlign: 'center', borderStyle: 'dashed' } },
