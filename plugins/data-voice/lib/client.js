@@ -709,13 +709,19 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       ),
       cols.length > 0
         ? React.createElement("div", { style: { overflowX: "auto" } },
-            React.createElement("table", { className: "dv-schema-table" },
+            React.createElement("table", { className: "dv-schema-table", style: { tableLayout: "fixed" } },
+              React.createElement("colgroup", null,
+                React.createElement("col", { key: "c0", style: { width: "32%" } }),
+                React.createElement("col", { key: "c1", style: { width: "16%" } }),
+                React.createElement("col", { key: "c2", style: { width: "10%" } }),
+                React.createElement("col", { key: "c3", style: { width: "42%" } }),
+              ),
               React.createElement("thead", null, React.createElement("tr", null, ["列名", "类型", "可空", "示例"].map((h) => React.createElement("th", { key: h }, h)))),
               React.createElement("tbody", null, cols.map((c) => React.createElement("tr", { key: c.name },
-                React.createElement("td", { style: { fontWeight: 500 } }, c.name),
-                React.createElement("td", null, React.createElement(TagC, { tone: "neutral" }, c.type)),
+                React.createElement("td", { className: "dv-ellipsis", title: c.name, style: { fontWeight: 500 } }, c.name),
+                React.createElement("td", { className: "dv-ellipsis" }, React.createElement(TagC, { tone: "neutral" }, c.type)),
                 React.createElement("td", { style: { color: "var(--dsw-alias-label-tertiary)" } }, c.nullable ? "✓" : "—"),
-                React.createElement("td", { className: "dv-sample-cell" }, String(c.sample !== undefined && c.sample !== null ? c.sample : "")),
+                React.createElement("td", { className: "dv-sample-cell dv-ellipsis", title: String(c.sample !== undefined && c.sample !== null ? c.sample : "") }, String(c.sample !== undefined && c.sample !== null ? c.sample : "")),
               ))),
             ),
             React.createElement("div", { style: { ...small, marginTop: "10px" } }, "最后探查：" + fmtTime(activeTbl.probedAt)),
@@ -924,23 +930,25 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
 
   // 新建视图：只显示表单，不显示已有数据源列表（Requirement 7）
   if (showForm) {
-    return React.createElement("div", { className: "dv-panel-root", style: { padding: "22px 26px", maxWidth: "760px", height: "100%", overflowY: "auto", boxSizing: "border-box" } },
+    return React.createElement("div", { className: "dv-panel-root", style: { padding: "22px 28px", width: "100%", maxWidth: "none", flex: "1 1 0%", minWidth: 0, height: "100%", overflowY: "auto", boxSizing: "border-box" } },
       nativeDirDialog,
-      React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "14px", marginBottom: "16px" } },
-        React.createElement("button", { type: "button", className: "dv-back-btn", onClick: () => { setShowForm(false); setFormErr(""); } }, "← 返回数据源"),
-        React.createElement("span", { style: { fontSize: "17px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)" } }, "添加数据源"),
+      React.createElement("div", { style: { maxWidth: "700px", margin: "0 auto" } },
+        React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "14px", marginBottom: "16px" } },
+          React.createElement("button", { type: "button", className: "dv-back-btn", style: { marginLeft: "-10px" }, onClick: () => { setShowForm(false); setFormErr(""); } }, "← 返回数据源"),
+          React.createElement("span", { style: { fontSize: "17px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)" } }, "添加数据源"),
+        ),
+        formCard,
       ),
-      formCard,
     );
   }
 
-  const skeletonView = React.createElement("div", { style: { marginTop: "20px", display: "grid", gridTemplateColumns: "minmax(250px, 290px) minmax(0, 1fr)", gap: "20px" } },
+  const skeletonView = React.createElement("div", { style: { marginTop: "20px", display: "grid", gridTemplateColumns: "minmax(240px, 280px) minmax(0, 1fr)", gap: "24px" } },
     React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "8px" } },
       [1, 2, 3].map((n) => React.createElement("div", { key: n, className: "dv-clean-card dv-skel", style: { height: "82px" } }))),
     React.createElement("div", { className: "dv-clean-card dv-skel", style: { height: "200px" } }),
   );
 
-  return React.createElement("div", { className: "dv-panel-root", style: { padding: "22px 26px", maxWidth: "1160px", height: "100%", overflowY: "auto", boxSizing: "border-box" } },
+  return React.createElement("div", { className: "dv-panel-root", style: { padding: "22px 28px", width: "100%", maxWidth: "none", flex: "1 1 0%", minWidth: 0, height: "100%", overflowY: "auto", boxSizing: "border-box" } },
     React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "12px" } },
       React.createElement("div", null,
         React.createElement("div", { style: { fontSize: "20px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)", letterSpacing: "-0.01em" } }, "数据源"),
@@ -960,7 +968,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
             React.createElement("div", { style: { fontSize: "14px", fontWeight: 500, color: "var(--dsw-alias-label-secondary)" } }, "还没有数据源"),
             React.createElement("div", { style: { ...small, marginTop: "6px" } }, "点击右上角「＋ 添加数据源」接入第一个数据"),
           )
-        : React.createElement("div", { style: { display: "grid", gridTemplateColumns: "minmax(250px, 292px) minmax(0, 1fr)", gap: "22px", marginTop: "18px", alignItems: "start" } },
+        : React.createElement("div", { style: { display: "grid", gridTemplateColumns: "minmax(240px, 280px) minmax(0, 1fr)", gap: "24px", marginTop: "18px", alignItems: "start" } },
             React.createElement("div", { style: { minWidth: 0 } },
               React.createElement("div", { style: { position: "relative", marginBottom: "10px" } },
                 React.createElement("input", {
