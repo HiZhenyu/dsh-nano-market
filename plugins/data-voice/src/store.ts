@@ -10,7 +10,7 @@ import path from 'node:path';
 import { DataVoiceError, type ColumnSchema, type ProfileDoc, type SourceConfig, type SourceKind, type Visibility } from './types.js';
 
 const BS = String.fromCharCode(92); // 运行时反斜杠字符（用于转义解算，避免转写层歧义）
-const SOURCE_KINDS: readonly string[] = ['demo', 'local', 'sqlite', 'bq', 'lark-base', 'lark-sheet', 'gws-sheet'];
+const SOURCE_KINDS: readonly string[] = ['demo', 'local', 'sqlite', 'pg', 'bq', 'lark-base', 'lark-sheet', 'gws-sheet'];
 const VISIBILITIES: readonly string[] = ['personal', 'shared'];
 
 // 白名单（等价 [\w.-]+，显式字符类避免正则转义歧义）+ 禁 '..' 段

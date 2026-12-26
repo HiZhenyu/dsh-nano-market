@@ -5,6 +5,7 @@ import { DataVoiceError, type ColumnSchema, type SourceConfig, type SourceKind, 
 import { demoAdapter } from './demo.js';
 import { localAdapter } from './local.js';
 import { sqliteAdapter } from './sqlite.js';
+import { pgAdapter } from './pg.js';
 
 /** 按需装配声明（CLI 名 / 检查命令 / 安装引导）——零依赖源 = []（设计 §8：未装项只给命令与链接，绝不静默安装）。 */
 export interface Prereq {
@@ -26,6 +27,7 @@ const REGISTRY: Partial<Record<SourceKind, DataAdapter>> = {
   demo: demoAdapter,
   local: localAdapter,
   sqlite: sqliteAdapter,
+  pg: pgAdapter,
 };
 
 export function getAdapter(kind: SourceKind): DataAdapter {

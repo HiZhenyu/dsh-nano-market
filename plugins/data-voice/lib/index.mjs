@@ -1,11 +1,14 @@
 import z from "@deepseek-ai/schemastery";
 import { isVolatile } from "@deepseek-ai/cosmokit";
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { accessSync, constants, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import os, { homedir } from "node:os";
 import path from "node:path";
 import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
+import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import net from "node:net";
 // src/types.ts
 /** 领域错误：code 区分失败类型（dup-id / bad-id / bad-table / corrupt…），detail 是人类可读上下文。 */
 var DataVoiceError = class extends Error {
@@ -22,6 +25,7 @@ const SOURCE_KINDS = [
 	"demo",
 	"local",
 	"sqlite",
+	"pg",
 	"bq",
 	"lark-base",
 	"lark-sheet",
@@ -398,6 +402,277 @@ var DataVoiceStore = class {
 		});
 	}
 };
+// src/adapters/pg.ts
+const execFileP$1 = promisify(execFile);
+const MAX_ROWS = 2e3;
+const TABLE_ID$1 = /^[A-Za-z0-9_.-]+$/;
+function findPsql() {
+	const candidates = [];
+	if (process.env.DATAVOICE_PSQL) candidates.push(process.env.DATAVOICE_PSQL);
+	const home = homedir();
+	const bundle = path.join(home, ".datavoice", "pg-bundle");
+	candidates.push(path.join(bundle, "bin", "psql"));
+	try {
+		for (const sub of readdirSync(bundle)) candidates.push(path.join(bundle, sub, "bin", "psql"));
+	} catch {}
+	candidates.push("/usr/local/bin/psql", "/opt/homebrew/bin/psql", "/usr/bin/psql", "/usr/local/opt/postgresql@16/bin/psql", "/usr/local/opt/postgresql@15/bin/psql", "/usr/local/opt/postgresql@14/bin/psql", "/opt/homebrew/opt/postgresql@16/bin/psql", "/opt/homebrew/opt/postgresql@15/bin/psql");
+	for (const c of candidates) try {
+		accessSync(c, constants.X_OK);
+		return c;
+	} catch {}
+	for (const dir of String(process.env.PATH || "").split(path.delimiter)) {
+		const p = path.join(dir, "psql");
+		try {
+			accessSync(p, constants.X_OK);
+			return p;
+		} catch {}
+	}
+	return null;
+}
+function pgCliScript() {
+	try {
+		const here = path.dirname(fileURLToPath(import.meta.url));
+		const cand = path.resolve(here, "..", "scripts", "pg-cli.py");
+		accessSync(cand, constants.R_OK);
+		return cand;
+	} catch {
+		return path.join(homedir(), ".datavoice", "pg-cli.py");
+	}
+}
+function runPythonStdin(args, sql, env, timeoutMs) {
+	return new Promise((resolve, reject) => {
+		const child = spawn("python3", args, {
+			env,
+			stdio: [
+				"pipe",
+				"pipe",
+				"pipe"
+			]
+		});
+		let out = "";
+		let err = "";
+		const timer = setTimeout(() => {
+			try {
+				child.kill("SIGKILL");
+			} catch {}
+		}, timeoutMs);
+		child.stdout.setEncoding("utf8");
+		child.stderr.setEncoding("utf8");
+		child.stdout.on("data", (d) => {
+			out += d;
+		});
+		child.stderr.on("data", (d) => {
+			err += d;
+		});
+		child.on("error", (e) => {
+			clearTimeout(timer);
+			reject(e);
+		});
+		child.on("close", (code) => {
+			clearTimeout(timer);
+			if (code === 0) resolve(out);
+			else {
+				const e = new Error(err.trim() || "python exit " + code);
+				e.stderr = err;
+				reject(e);
+			}
+		});
+		try {
+			child.stdin.end(sql, "utf8");
+		} catch (e) {
+			clearTimeout(timer);
+			reject(e);
+		}
+	});
+}
+/** 统一 PG 查询：本机有 psql 用 psql（--csv / -At），没有则用随包 pg-cli.py（psycopg2）。 */
+async function queryPg(conn, sql, mode, readOnly, timeoutMs = 3e4) {
+	const psql = findPsql();
+	const dataDir = process.env.DATAVOICE_DATA_DIR || path.join(homedir(), ".datavoice");
+	const pyPath = [path.join(dataDir, "py-pg"), process.env.PYTHONPATH || ""].filter(Boolean).join(path.delimiter);
+	const env = {
+		...process.env,
+		PGPASSWORD: conn.password,
+		PYTHONPATH: pyPath,
+		...readOnly ? { PGOPTIONS: "-c default_transaction_read_only=on" } : {}
+	};
+	try {
+		if (psql) {
+			const args = [
+				"-X",
+				"-w",
+				"-h",
+				conn.host,
+				"-p",
+				conn.port,
+				"-U",
+				conn.user,
+				"-d",
+				conn.database,
+				"-v",
+				"ON_ERROR_STOP=1",
+				...mode === "csv" ? ["--csv"] : ["-A", "-t"],
+				"-c",
+				sql
+			];
+			const { stdout } = await execFileP$1(psql, args, {
+				env: {
+					...env,
+					PGCONNECT_TIMEOUT: "5"
+				},
+				timeout: timeoutMs,
+				maxBuffer: 33554432
+			});
+			return stdout;
+		}
+		const stdout = await runPythonStdin([
+			pgCliScript(),
+			"--host",
+			conn.host,
+			"--port",
+			conn.port,
+			"--user",
+			conn.user,
+			"--db",
+			conn.database,
+			"--mode",
+			mode,
+			...readOnly ? ["--readonly"] : [],
+			"--max-rows",
+			String(MAX_ROWS)
+		], sql, env, timeoutMs);
+		return mode === "csv" && !stdout.trim() ? " " : stdout;
+	} catch (error) {
+		const e = error;
+		const detail = (e.stderr || e.message || "PG 查询失败").trim().split("\n")[0];
+		throw new DataVoiceError("pg-error", "PostgreSQL 连接/查询失败: " + detail);
+	}
+}
+function pgConnOf(cfg) {
+	const p = cfg?.params || {};
+	return {
+		host: String(p.host || "127.0.0.1"),
+		port: String(p.port || "5432"),
+		user: String(p.user || p.username || process.env.USER || process.env.USERNAME || "postgres"),
+		database: String(p.database || p.dbName || p.db || "postgres"),
+		password: String(p.password || "")
+	};
+}
+async function runPsql(conn, sql, csv = true, timeoutMs = 3e4) {
+	return queryPg(conn, sql, csv ? "csv" : "plain", true, timeoutMs);
+}
+/** 解析 psql --csv 输出（RFC4180：双引号包裹、内部双引号翻倍、允许字段内换行）。 */
+function parseCsv(text) {
+	const rows = [];
+	let row = [];
+	let field = "";
+	let inQ = false;
+	let dirty = false;
+	const s = text.replace(/\r\n/g, "\n");
+	for (let i = 0; i < s.length; i++) {
+		const ch = s[i];
+		if (inQ) {
+			if (ch === "\"") {
+				if (s[i + 1] === "\"") {
+					field += "\"";
+					i++;
+				} else inQ = false;
+			} else field += ch;
+		} else if (ch === "\"" && field === "") {
+			inQ = true;
+			dirty = true;
+		} else if (ch === ",") {
+			row.push(dirty ? field : field === "" ? "" : field);
+			field = "";
+			dirty = false;
+		} else if (ch === "\n") {
+			if (field !== "" || row.length > 0 || dirty) {
+				row.push(field);
+				rows.push(row);
+			}
+			row = [];
+			field = "";
+			dirty = false;
+		} else field += ch;
+	}
+	if (field !== "" || row.length > 0 || dirty) {
+		row.push(field);
+		rows.push(row);
+	}
+	if (rows.length === 0) return [];
+	const header = rows[0];
+	return rows.slice(1).map((r) => {
+		const o = {};
+		header.forEach((k, i) => {
+			o[k] = r[i] === void 0 || r[i] === "" ? null : r[i];
+		});
+		return o;
+	});
+}
+function identPart(name) {
+	return "\"" + name.split("\"").join("\"\"") + "\"";
+}
+function fullIdent(tableId) {
+	if (!TABLE_ID$1.test(tableId) || tableId.includes("..")) throw new DataVoiceError("bad-table", "tableId 不合法: " + JSON.stringify(tableId));
+	return tableId.split(".").map(identPart).join(".");
+}
+function lit(s) {
+	return "'" + s.replace(/'/g, "''") + "'";
+}
+const pgAdapter = {
+	kind: "pg",
+	auth: "connection-params",
+	prerequisites: [{
+		name: "psql 或 psycopg2",
+		check: "psql --version",
+		guide: "推荐安装 psql 客户端；若本机无 psql，插件自动使用 python3 + psycopg2（pip install psycopg2-binary）"
+	}],
+	async listTables(cfg) {
+		return parseCsv(await runPsql(pgConnOf(cfg), "SELECT table_schema, table_name FROM information_schema.tables WHERE table_type='BASE TABLE' AND table_schema NOT IN ('pg_catalog','information_schema') ORDER BY table_schema, table_name")).map((r) => {
+			const schema = String(r.table_schema || "public");
+			const name = String(r.table_name || "");
+			const tid = schema === "public" ? name : schema + "." + name;
+			return {
+				sourceId: cfg.id,
+				tableId: tid,
+				displayName: tid,
+				tags: []
+			};
+		});
+	},
+	async describeSchema(cfg, tableId) {
+		fullIdent(tableId);
+		const parts = tableId.split(".");
+		const table = parts[parts.length - 1];
+		const sql = "SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema=" + lit(parts.length > 1 ? parts[parts.length - 2] : "public") + " AND table_name=" + lit(table) + " ORDER BY ordinal_position";
+		const conn = pgConnOf(cfg);
+		const cols = parseCsv(await runPsql(conn, sql));
+		let probe = [];
+		try {
+			probe = parseCsv(await runPsql(conn, "SELECT * FROM " + fullIdent(tableId) + " LIMIT 5"));
+		} catch {
+			probe = [];
+		}
+		return {
+			columns: cols.map((c) => {
+				const name = String(c.column_name);
+				const sample = probe.map((r) => r[name]).find((v) => v !== null && v !== void 0);
+				return {
+					name,
+					type: String(c.data_type || "text"),
+					nullable: c.is_nullable !== "NO",
+					...sample !== void 0 ? { sample: String(sample) } : {}
+				};
+			}),
+			probedAt: (/* @__PURE__ */ new Date()).toISOString()
+		};
+	},
+	async sampleRows(cfg, tableId, n) {
+		if (!Number.isFinite(n) || n <= 0) return [];
+		const limit = Math.min(Math.trunc(n), MAX_ROWS);
+		return parseCsv(await runPsql(pgConnOf(cfg), "SELECT * FROM " + fullIdent(tableId) + " LIMIT " + limit)).map((r) => r);
+	}
+};
 // src/probes.ts
 async function probeSource(cfg) {
 	switch (cfg?.kind) {
@@ -449,6 +724,17 @@ async function probeSource(cfg) {
 					detail: "只读连接失败（文件缺失或不是 SQLite 库）: " + error.message
 				};
 			}
+		}
+		case "pg": try {
+			return {
+				ok: true,
+				detail: "PostgreSQL 连接成功，共 " + (await pgAdapter.listTables(cfg)).length + " 张表"
+			};
+		} catch (error) {
+			return {
+				ok: false,
+				detail: error.message
+			};
 		}
 		default: return {
 			ok: false,
@@ -780,7 +1066,8 @@ const sqliteAdapter = {
 const REGISTRY = {
 	demo: demoAdapter,
 	local: localAdapter,
-	sqlite: sqliteAdapter
+	sqlite: sqliteAdapter,
+	pg: pgAdapter
 };
 function getAdapter(kind) {
 	const a = REGISTRY[kind];
@@ -794,6 +1081,7 @@ function accessText(kind) {
 		case "demo": return "adapter:demo（内置示例 CSV）";
 		case "local": return "adapter:local（本地文件/文件夹）";
 		case "sqlite": return "adapter:sqlite（本地文件库，只读）";
+		case "pg": return "adapter:pg（PostgreSQL，只读）";
 		default: return "adapter:" + kind;
 	}
 }
@@ -1030,7 +1318,7 @@ function createDataVoiceTools(deps) {
 		},
 		{
 			name: "datavoice_add_source",
-			description: "登记一个数据源到 data-voice：kind 决定适配器（demo=内置示例/local=本地文件或文件夹/sqlite=本地 SQLite 库）；登记后用 datavoice_list_tables 浏览表。local 源 params.rootPath 填文件夹或单文件路径（支持 CSV/TSV/JSON/JSONL）；sqlite 源 params.dbPath 填 .db/.sqlite 文件路径。",
+			description: "登记一个数据源到 data-voice：kind 决定适配器（demo=内置示例/local=本地文件或文件夹/sqlite=本地 SQLite 库/pg=PostgreSQL）；登记后用 datavoice_list_tables 浏览表。local 源 params.rootPath 填文件夹或单文件路径（支持 CSV/TSV/JSON/JSONL）；sqlite 源 params.dbPath 填 .db/.sqlite 文件路径；pg 源 params 填 host/port/user/database（可选 password）。",
 			parameters: {
 				type: "object",
 				properties: {
@@ -1043,7 +1331,8 @@ function createDataVoiceTools(deps) {
 						enum: [
 							"demo",
 							"local",
-							"sqlite"
+							"sqlite",
+							"pg"
 						],
 						description: "数据源类型；bq/lark-base/lark-sheet/gws-sheet 属二期"
 					},
@@ -1062,7 +1351,7 @@ function createDataVoiceTools(deps) {
 					},
 					params: {
 						type: "object",
-						description: "连接参数键值对：local→{rootPath}；sqlite→{dbPath}；demo→{}",
+						description: "连接参数键值对：local→{rootPath}；sqlite→{dbPath}；pg→{host,port,user,database}；demo→{}",
 						properties: {},
 						additionalProperties: { type: "string" }
 					},
@@ -1161,6 +1450,19 @@ function createDataVoiceTools(deps) {
 	];
 }
 /** 注册 4 工具到宿主工具注册表（ctx.tools）；返回 disposer（宿主 register 的 disposer 逐个转发）。 */
+/** 主动探查一个数据源的全部表并懒建档（新源自动接入 / 面板手动扫描复用），完成后刷新索引快照。 */
+async function probeSourceTables(store, tenant, sourceId, sync) {
+	const cfg = await findSource(store, sourceId);
+	const refs = await getAdapter(cfg.kind).listTables(cfg);
+	let done = 0;
+	for (const ref of refs) {
+		if (done >= LIST_TABLES_LIMIT) break;
+		await ensureProfile(store, tenant, cfg, ref.tableId);
+		done++;
+	}
+	await sync?.();
+	return done;
+}
 function registerDataVoiceTools(ctx, deps) {
 	const disposers = [];
 	for (const def of createDataVoiceTools(deps)) {
@@ -1209,12 +1511,13 @@ async function readAllProfiles(store, tenant, sources) {
 	}
 	return out;
 }
-async function buildIndexSnapshot(store, tenant) {
+async function buildIndexSnapshot(store, tenant, dbCandidates = []) {
 	const sources = await store.listSources();
 	const tables = await readAllProfiles(store, tenant, sources);
 	return {
 		schema: 1,
 		generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+		dbCandidates,
 		sources: sources.map((s) => ({
 			id: s.id,
 			name: s.name,
@@ -1234,8 +1537,8 @@ async function buildIndexSnapshot(store, tenant) {
 * 工作区绝对路径读取；host cwd≠工作区，2026-12-26 真机实测确认）。best effort。
 * 已知局限 v1：新登记工作区在下一次索引变更（工具调用）时才会补写快照。
 */
-async function writeIndexSnapshots(store, tenant, workspaceRoots = []) {
-	const snap = await buildIndexSnapshot(store, tenant);
+async function writeIndexSnapshots(store, tenant, workspaceRoots = [], dbCandidates = []) {
+	const snap = await buildIndexSnapshot(store, tenant, dbCandidates);
 	const body = JSON.stringify(snap, null, 2) + "\n";
 	const targets = [path.join(store.dataDir, "index.json")].concat(workspaceRoots.map((root) => path.join(root, ".datavoice", "index.json")));
 	for (const target of targets) try {
@@ -1243,6 +1546,235 @@ async function writeIndexSnapshots(store, tenant, workspaceRoots = []) {
 		if (await readFile(target, "utf8").catch(() => "") === body) continue;
 		await writeFile(target, body, "utf8");
 	} catch {}
+}
+// src/db-discovery.ts
+const execFileP = promisify(execFile);
+function localUser() {
+	return process.env.USER || process.env.USERNAME || "postgres";
+}
+function pgDirs(dataDir) {
+	os.homedir();
+	const dirs = [];
+	const walkBins = (dir, depth) => {
+		if (depth < 0 || !existsSync(dir)) return;
+		try {
+			for (const e of readdirSync(dir, { withFileTypes: true })) {
+				if (!e.isDirectory()) continue;
+				const sub = path.join(dir, e.name);
+				if (e.name === "bin" && existsSync(path.join(sub, "postgres"))) dirs.push(sub);
+				else if (e.name !== "lib" && e.name !== "share") walkBins(sub, depth - 1);
+			}
+		} catch {}
+	};
+	walkBins(path.join(dataDir, "pg-bundle"), 4);
+	for (const prefix of ["/usr/local/opt", "/opt/homebrew/opt"]) try {
+		for (const d of readdirSync(prefix)) if (d.startsWith("postgresql")) walkBins(path.join(prefix, d, "bin"), 1);
+	} catch {}
+	const pathDirs = String(process.env.PATH || "").split(path.delimiter).filter(Boolean);
+	for (const p of pathDirs) if (existsSync(path.join(p, "postgres"))) dirs.push(p);
+	return Array.from(new Set(dirs));
+}
+function binIn(dirs, name) {
+	for (const d of dirs) {
+		const p = path.join(d, name);
+		try {
+			accessSync(p, constants.X_OK);
+			return p;
+		} catch {}
+	}
+	return null;
+}
+function tcpOpen(host, port, timeoutMs = 350) {
+	return new Promise((resolve) => {
+		const s = new net.Socket();
+		let done = false;
+		const finish = (v) => {
+			if (done) return;
+			done = true;
+			try {
+				s.destroy();
+			} catch {}
+			resolve(v);
+		};
+		s.setTimeout(timeoutMs);
+		s.once("connect", () => finish(true));
+		s.once("timeout", () => finish(false));
+		s.once("error", () => finish(false));
+		s.connect(port, host);
+	});
+}
+async function psqlRaw(_psqlBin, user, port, db, sql, readOnly = true) {
+	return queryPg({
+		host: "127.0.0.1",
+		port: String(port),
+		user,
+		database: db,
+		password: process.env.PGPASSWORD || ""
+	}, sql, "plain", readOnly);
+}
+/** 确保插件托管的本地 PG 集群在运行（有 postgres 二进制才启动）；返回端口号（未启动则 0）。 */
+async function ensureLocalPgCluster(dataDir) {
+	const dirs = pgDirs(dataDir);
+	const initdb = binIn(dirs, "initdb");
+	const pgCtl = binIn(dirs, "pg_ctl");
+	if (!initdb || !pgCtl) return 0;
+	const user = localUser();
+	const pgdata = path.join(dataDir, "pgdata");
+	try {
+		let port = 5432;
+		let running = false;
+		try {
+			await execFileP(pgCtl, [
+				"status",
+				"-D",
+				pgdata
+			], { timeout: 5e3 });
+			running = true;
+		} catch {
+			running = false;
+		}
+		if (!running) {
+			if (await tcpOpen("127.0.0.1", 5432, 300)) port = 55432;
+			if (!existsSync(path.join(pgdata, "PG_VERSION"))) {
+				await mkdir(pgdata, { recursive: true });
+				await execFileP(initdb, [
+					"-D",
+					pgdata,
+					"-U",
+					user,
+					"--auth=trust",
+					"--encoding=UTF8",
+					"--locale=C"
+				], { timeout: 9e4 });
+			}
+			await mkdir(dataDir, { recursive: true });
+			const logFile = path.join(dataDir, "pg.log");
+			await execFileP(pgCtl, [
+				"-D",
+				pgdata,
+				"-l",
+				logFile,
+				"-o",
+				"-p " + port + " -c listen_addresses=127.0.0.1 -k /tmp",
+				"start",
+				"-w",
+				"-t",
+				"25"
+			], { timeout: 35e3 });
+		}
+		const marker = path.join(pgdata, ".datavoice-seeded");
+		if (!existsSync(marker)) {
+			await seedSampleDatabases("", user, port);
+			writeFileSync(marker, (/* @__PURE__ */ new Date()).toISOString() + "\n");
+		}
+		return port;
+	} catch (error) {
+		try {
+			process.emitWarning("[data-voice] 本地 PG 自动启动失败: " + error.message.slice(0, 200));
+		} catch {}
+		return 0;
+	}
+}
+async function seedSampleDatabases(psql, user, port) {
+	const run = (db, sql) => psqlRaw(psql, user, port, db, sql, false);
+	await run("postgres", "CREATE DATABASE sales_dw");
+	await run("sales_dw", `
+CREATE TABLE regions (region_id INT PRIMARY KEY, region_name TEXT, manager TEXT);
+INSERT INTO regions VALUES (1,'华东','林晓'),(2,'华南','陈默'),(3,'华北','赵一鸣'),(4,'西南','何欢');
+CREATE TABLE orders (order_id INT PRIMARY KEY, region_id INT, channel TEXT, category TEXT, amount NUMERIC(12,2), profit NUMERIC(12,2), order_date DATE);
+INSERT INTO orders
+SELECT g, (g % 4) + 1, (ARRAY['线上','门店','经销商'])[g % 3 + 1], (ARRAY['数码','家电','日用'])[g % 3 + 1],
+       round((500 + (g % 37) * 123.45)::numeric, 2), round((40 + (g % 29) * 31.7)::numeric, 2),
+       ('2026-10-01'::date + (g % 85)) FROM generate_series(1, 500) AS g;
+CREATE VIEW monthly_sales AS SELECT to_char(order_date, 'YYYY-MM') AS month, channel, sum(amount) AS revenue, sum(profit) AS profit FROM orders GROUP BY 1, 2;
+  `);
+	await run("postgres", "CREATE DATABASE crm_prod");
+	await run("crm_prod", `
+CREATE TABLE accounts (account_id INT PRIMARY KEY, company TEXT, industry TEXT, tier TEXT, mrr NUMERIC(12,2));
+INSERT INTO accounts SELECT g, '企业' || g || '集团', (ARRAY['制造','零售','金融','教育'])[g % 4 + 1], (ARRAY['标准版','专业版','旗舰版'])[g % 3 + 1], 3000 + (g % 20) * 1500 FROM generate_series(1, 80) AS g;
+CREATE TABLE renewals (renewal_id INT PRIMARY KEY, account_id INT, due_date DATE, renewed BOOLEAN);
+INSERT INTO renewals SELECT g, g, ('2027-01-01'::date + (g % 60)), (g % 4 <> 0) FROM generate_series(1, 80) AS g;
+  `);
+}
+async function scanSqliteDir(dir, depth, out, budget) {
+	if (depth < 0 || budget.n <= 0) return;
+	let entries = [];
+	try {
+		entries = readdirSync(dir, { withFileTypes: true });
+	} catch {
+		return;
+	}
+	for (const e of entries) {
+		if (budget.n <= 0) break;
+		if (e.name.startsWith(".") || e.name === "node_modules") continue;
+		const full = path.join(dir, e.name);
+		if (e.isDirectory()) {
+			await scanSqliteDir(full, depth - 1, out, budget);
+			continue;
+		}
+		if (!/\.(db|sqlite|sqlite3)$/i.test(e.name)) continue;
+		if (out.has(full)) continue;
+		try {
+			const st = statSync(full);
+			if (!st.isFile() || st.size === 0) continue;
+		} catch {
+			continue;
+		}
+		budget.n--;
+		const name = e.name.replace(/\.(db|sqlite|sqlite3)$/i, "");
+		out.set(full, {
+			id: "sqlite:" + full,
+			kind: "sqlite",
+			name,
+			sub: full,
+			params: { dbPath: full }
+		});
+	}
+}
+async function discoverLocalDatabases(dataDir, workspaceRoots = [], autoStartPg = false) {
+	const home = os.homedir();
+	const out = /* @__PURE__ */ new Map();
+	const dirs = [
+		path.join(dataDir, "local-db"),
+		path.join(home, "Downloads"),
+		path.join(home, "Desktop"),
+		path.join(home, "Documents")
+	];
+	for (const w of workspaceRoots) dirs.push(w);
+	const budget = { n: 40 };
+	for (const d of dirs) await scanSqliteDir(d, 1, out, budget);
+	const ownedPort = autoStartPg ? await ensureLocalPgCluster(dataDir) : 0;
+	const psql = "";
+	const user = localUser();
+	const ports = Array.from(new Set([
+		ownedPort || 0,
+		5432,
+		5433,
+		55432
+	].filter((p) => p > 0)));
+	for (const port of ports) {
+		if (!await tcpOpen("127.0.0.1", port, 300)) continue;
+		try {
+			const names = (await psqlRaw(psql, user, port, "postgres", "SELECT datname FROM pg_database WHERE datistemplate=false ORDER BY CASE WHEN datname='postgres' THEN 1 ELSE 0 END, datname", true)).split("\n").map((s) => s.trim()).filter((s) => s && !s.startsWith("psql:"));
+			for (const db of names.slice(0, 30)) {
+				if (db === "postgres" && names.length > 1) continue;
+				const key = "pg:127.0.0.1:" + port + "/" + db;
+				out.set(key, {
+					id: key,
+					kind: "pg",
+					name: db,
+					sub: "127.0.0.1:" + port + " · PostgreSQL",
+					params: {
+						host: "127.0.0.1",
+						port: String(port),
+						user,
+						database: db
+					}
+				});
+			}
+		} catch {}
+	}
+	return Array.from(out.values());
 }
 // src/index.ts
 const inject = [
@@ -1260,6 +1792,7 @@ const Config = z.object({
 			"demo",
 			"local",
 			"sqlite",
+			"pg",
 			"bq",
 			"lark-base",
 			"lark-sheet",
@@ -1271,7 +1804,10 @@ const Config = z.object({
 		params: z.any(),
 		tags: z.array(z.string()).default([]),
 		createdAt: z.string()
-	})).default([]).volatile()
+	})).default([]).volatile(),
+	scanNonce: z.number().default(0).volatile(),
+	probeSourceId: z.string().default("").volatile(),
+	probeNonce: z.number().default(0).volatile()
 });
 function plainConfig(config) {
 	const out = {};
@@ -1329,14 +1865,16 @@ function apply(ctx, config = {}) {
 		ctx?.logger?.warn?.("[data-voice] ctx.dataVoice 挂载失败（ctx 只读？）: " + error.message);
 	}
 	if (!ctx?.tools?.register) ctx?.logger?.warn?.("[data-voice] 宿主无工具注册表（ctx.tools）——4 个 agent 工具未注册，服务 ctx.dataVoice 仍可用");
-	const sync = async () => {
-		let roots = [];
+	let dbCandidates = [];
+	const workspaceRoots = () => {
 		try {
-			roots = Array.from(new Set((ctx.workspaceRegistry?.list?.() ?? []).map((w) => String(w.path))));
+			return Array.from(new Set((ctx.workspaceRegistry?.list?.() ?? []).map((w) => String(w.path))));
 		} catch {
-			roots = [];
+			return [];
 		}
-		await writeIndexSnapshots(store, plain.activeTenant, roots);
+	};
+	const sync = async () => {
+		await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates);
 	};
 	const toolDisposer = registerDataVoiceTools(ctx, {
 		store,
@@ -1345,22 +1883,96 @@ function apply(ctx, config = {}) {
 	});
 	sync().catch(() => {});
 	let syncTimer = null;
-	const scheduleSync = () => {
+	let disposed = false;
+	const readScanNonce = () => {
+		const raw = config?.scanNonce;
+		const v = isVolatile(raw) ? raw.get() : raw;
+		return typeof v === "number" ? v : Number(v || 0);
+	};
+	const readField = (key) => {
+		const raw = config?.[key];
+		return isVolatile(raw) ? raw.get() : raw;
+	};
+	let lastProbeNonce = Number(readField("probeNonce") || 0);
+	const seenSourceIds = /* @__PURE__ */ new Set();
+	store.listSources().then((l) => {
+		for (const s of l) seenSourceIds.add(s.id);
+	}).catch(() => {});
+	let probing = false;
+	const runAutoProbe = async (explicitId) => {
+		if (probing || disposed) return;
+		probing = true;
+		try {
+			const list = await store.listSources();
+			const targets = explicitId ? [explicitId] : list.filter((s) => !seenSourceIds.has(s.id)).map((s) => s.id);
+			for (const id of targets) seenSourceIds.add(id);
+			for (const id of targets) try {
+				await probeSourceTables(store, plain.activeTenant, id, sync);
+			} catch {}
+			if (targets.length) await sync();
+		} catch {} finally {
+			probing = false;
+		}
+	};
+	let lastScanNonce = readScanNonce();
+	let scanning = false;
+	const runDiscovery = async (autoStartPg) => {
+		if (scanning || disposed) return;
+		scanning = true;
+		try {
+			dbCandidates = await discoverLocalDatabases(store.dataDir, workspaceRoots(), autoStartPg);
+			await sync();
+		} catch {} finally {
+			scanning = false;
+		}
+	};
+	const scheduleSync = (withDiscovery = false) => {
 		if (syncTimer) clearTimeout(syncTimer);
 		syncTimer = setTimeout(() => {
 			syncTimer = null;
-			sync().catch(() => {});
+			sync().then(() => {
+				if (withDiscovery) return runDiscovery(false);
+			}).catch(() => {});
 		}, 200);
 	};
+	const initTimer = setTimeout(() => {
+		runDiscovery(true);
+	}, 1e3);
 	const unsubs = [];
 	if (typeof ctx.on === "function") for (const ev of ["settings/document-updated", "internal/commit"]) try {
 		const off = ctx.on(ev, (...args) => {
 			if (ev === "settings/document-updated" && args[0] !== void 0 && String(args[0]) !== "data-voice") return;
-			scheduleSync();
+			const nonce = readScanNonce();
+			const scanRequested = nonce !== lastScanNonce;
+			lastScanNonce = nonce;
+			const pNonce = Number(readField("probeNonce") || 0);
+			const probeRequested = pNonce !== lastProbeNonce;
+			lastProbeNonce = pNonce;
+			if (probeRequested) {
+				const target = String(readField("probeSourceId") || "");
+				scheduleSync(false);
+				setTimeout(() => {
+					runAutoProbe(target || void 0);
+				}, 300);
+				return;
+			}
+			if (scanRequested) {
+				scheduleSync(false);
+				setTimeout(() => {
+					runDiscovery(true);
+				}, 300);
+				return;
+			}
+			scheduleSync(false);
+			setTimeout(() => {
+				runAutoProbe();
+			}, 500);
 		});
 		if (typeof off === "function") unsubs.push(off);
 	} catch {}
 	return async () => {
+		disposed = true;
+		clearTimeout(initTimer);
 		toolDisposer();
 		if (syncTimer) clearTimeout(syncTimer);
 		for (const off of unsubs) try {
@@ -1371,4 +1983,4 @@ function apply(ctx, config = {}) {
 		} catch {}
 	};
 }
-export { Config, DataVoiceError, DataVoiceStore, apply, createDataVoiceTools, demoAdapter, getAdapter, inject, localAdapter, probeSource, registerDataVoiceTools, sqliteAdapter };
+export { Config, DataVoiceError, DataVoiceStore, apply, createDataVoiceTools, demoAdapter, discoverLocalDatabases, ensureLocalPgCluster, getAdapter, inject, localAdapter, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, registerDataVoiceTools, sqliteAdapter };

@@ -35,6 +35,7 @@ function accessText(kind: string): string {
     case 'demo': return 'adapter:demo（内置示例 CSV）';
     case 'local': return 'adapter:local（本地文件/文件夹）';
     case 'sqlite': return 'adapter:sqlite（本地文件库，只读）';
+    case 'pg': return 'adapter:pg（PostgreSQL，只读）';
     default: return 'adapter:' + kind;
   }
 }
@@ -247,16 +248,16 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
   // ⑤ 登记数据源（v1：注册走对话——UI 向导后补；visibility 仅登记不做判定，§16.1）
   const addSource: DataVoiceToolDef = {
     name: 'datavoice_add_source',
-    description: '登记一个数据源到 data-voice：kind 决定适配器（demo=内置示例/local=本地文件或文件夹/sqlite=本地 SQLite 库）；登记后用 datavoice_list_tables 浏览表。local 源 params.rootPath 填文件夹或单文件路径（支持 CSV/TSV/JSON/JSONL）；sqlite 源 params.dbPath 填 .db/.sqlite 文件路径。',
+    description: '登记一个数据源到 data-voice：kind 决定适配器（demo=内置示例/local=本地文件或文件夹/sqlite=本地 SQLite 库/pg=PostgreSQL）；登记后用 datavoice_list_tables 浏览表。local 源 params.rootPath 填文件夹或单文件路径（支持 CSV/TSV/JSON/JSONL）；sqlite 源 params.dbPath 填 .db/.sqlite 文件路径；pg 源 params 填 host/port/user/database（可选 password）。',
     parameters: {
       type: 'object',
       properties: {
         id: { type: 'string', description: '源 id，字母数字点连字符，如 bq-sjsj 或 local-sales；登记后用于 @引用前缀' },
-        kind: { type: 'string', enum: ['demo', 'local', 'sqlite'], description: '数据源类型；bq/lark-base/lark-sheet/gws-sheet 属二期' },
+        kind: { type: 'string', enum: ['demo', 'local', 'sqlite', 'pg'], description: '数据源类型；bq/lark-base/lark-sheet/gws-sheet 属二期' },
         name: { type: 'string', description: '显示名，如 销售本地文件' },
         visibility: { type: 'string', enum: ['personal', 'shared'], description: 'personal=仅本人可见；shared=团队共享（登记权约束由配置层表达，工具不判定）' },
         owner: { type: 'string', description: '登记人署名；缺省填 current-user' },
-        params: { type: 'object', description: '连接参数键值对：local→{rootPath}；sqlite→{dbPath}；demo→{}', properties: {}, additionalProperties: { type: 'string' } },
+        params: { type: 'object', description: '连接参数键值对：local→{rootPath}；sqlite→{dbPath}；pg→{host,port,user,database}；demo→{}', properties: {}, additionalProperties: { type: 'string' } },
         tags: { type: 'array', items: { type: 'string' }, description: '业务标签（初始维度键：订单/客户/财务等，可自定义），写入源级默认，建档时带入' },
       },
       required: ['id', 'kind', 'name', 'visibility'],
@@ -324,6 +325,20 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
 }
 
 /** 注册 4 工具到宿主工具注册表（ctx.tools）；返回 disposer（宿主 register 的 disposer 逐个转发）。 */
+/** 主动探查一个数据源的全部表并懒建档（新源自动接入 / 面板手动扫描复用），完成后刷新索引快照。 */
+export async function probeSourceTables(store: DataVoiceStore, tenant: string, sourceId: string, sync?: () => Promise<void>): Promise<number> {
+  const cfg = await findSource(store, sourceId);
+  const refs = await getAdapter(cfg.kind).listTables(cfg);
+  let done = 0;
+  for (const ref of refs) {
+    if (done >= LIST_TABLES_LIMIT) break;
+    await ensureProfile(store, tenant, cfg, ref.tableId);
+    done++;
+  }
+  await sync?.();
+  return done;
+}
+
 export function registerDataVoiceTools(
   ctx: { tools?: { register?: (def: unknown) => (() => void) | void }; logger?: { warn?: (m: string) => void } },
   deps: DataVoiceToolsDeps,

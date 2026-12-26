@@ -7,6 +7,7 @@ import { readdir, readFile, writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { DataVoiceStore } from './store.js';
 import type { SourceConfig } from './types.js';
+import type { DbCandidate } from './db-discovery.js';
 
 export interface DataVoiceIndexEntry {
   sourceId: string; sourceName: string; kind: string;
@@ -25,6 +26,8 @@ export interface DataVoiceIndexSnapshot {
     lastProbe?: string; probeOk?: boolean;
   }>;
   tables: DataVoiceIndexEntry[];
+  /** 本地可接入数据库候选（SQLite 文件 + 运行中的 PG 库），面板「本地数据库」列表直选用 */
+  dbCandidates?: DbCandidate[];
 }
 
 async function readAllProfiles(store: DataVoiceStore, tenant: string, sources: SourceConfig[]): Promise<DataVoiceIndexEntry[]> {
@@ -51,12 +54,13 @@ async function readAllProfiles(store: DataVoiceStore, tenant: string, sources: S
   return out;
 }
 
-export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string): Promise<DataVoiceIndexSnapshot> {
+export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, dbCandidates: DbCandidate[] = []): Promise<DataVoiceIndexSnapshot> {
   const sources = await store.listSources();
   const tables = await readAllProfiles(store, tenant, sources);
   return {
     schema: 1,
     generatedAt: new Date().toISOString(),
+    dbCandidates,
     sources: sources.map((s) => ({
       id: s.id, name: s.name, kind: s.kind, visibility: s.visibility, owner: s.owner,
       params: s.params ?? {},
@@ -74,8 +78,8 @@ export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string):
  * 工作区绝对路径读取；host cwd≠工作区，2026-12-26 真机实测确认）。best effort。
  * 已知局限 v1：新登记工作区在下一次索引变更（工具调用）时才会补写快照。
  */
-export async function writeIndexSnapshots(store: DataVoiceStore, tenant: string, workspaceRoots: string[] = []): Promise<void> {
-  const snap = await buildIndexSnapshot(store, tenant);
+export async function writeIndexSnapshots(store: DataVoiceStore, tenant: string, workspaceRoots: string[] = [], dbCandidates: DbCandidate[] = []): Promise<void> {
+  const snap = await buildIndexSnapshot(store, tenant, dbCandidates);
   const body = JSON.stringify(snap, null, 2) + '\n';
   const targets = [path.join(store.dataDir, 'index.json')]
     .concat(workspaceRoots.map((root) => path.join(root, '.datavoice', 'index.json')));

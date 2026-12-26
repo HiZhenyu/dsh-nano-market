@@ -12,8 +12,9 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { DataVoiceStore } from "./store.js";
 import { probeSource } from "./probes.js";
-import { registerDataVoiceTools } from "./tools.js";
+import { registerDataVoiceTools, probeSourceTables } from "./tools.js";
 import { writeIndexSnapshots } from "./snapshot.js";
+import { discoverLocalDatabases, type DbCandidate } from "./db-discovery.js";
 
 // configEditor：源注册表写回宿主配置的必经服务（未声明 inject 则 ctx.configEditor 为 undefined）
 export const inject = ["tools", "workspaceRegistry", "configEditor"];
@@ -27,7 +28,7 @@ export const Config = z.object({
   // 源注册表（v2 单一事实源）：面板 configForms 与 agent 工具都写这里
   sources: z.array(z.object({
     id: z.string(),
-    kind: z.union(["demo", "local", "sqlite", "bq", "lark-base", "lark-sheet", "gws-sheet"]),
+    kind: z.union(["demo", "local", "sqlite", "pg", "bq", "lark-base", "lark-sheet", "gws-sheet"]),
     name: z.string(),
     visibility: z.union(["personal", "shared"]),
     owner: z.string(),
@@ -36,6 +37,11 @@ export const Config = z.object({
     tags: z.array(z.string()).default([]),
     createdAt: z.string(),
   })).default([]).volatile(), // volatile = 热更新字段（settings.update 写通道要求）
+  // 面板点「扫描本地数据库」时递增此值 → 触发宿主探测并刷新快照中的 dbCandidates
+  scanNonce: z.number().default(0).volatile(),
+  // 面板点「扫描该源的表」时写入目标源 id 并递增 probeNonce
+  probeSourceId: z.string().default('').volatile(),
+  probeNonce: z.number().default(0).volatile(),
 });
 
 // 宿主 configEditor 值可能是 volatile 包装（cosmokit）：归一为普通值再读（connect-lark plainConfig 同款）。
@@ -72,9 +78,11 @@ export type { DataAdapter, Prereq } from "./adapters/contract.js";
 export { localAdapter } from "./adapters/local.js";
 export { demoAdapter } from "./adapters/demo.js";
 export { sqliteAdapter } from "./adapters/sqlite.js";
+export { pgAdapter, parseCsv as parsePgCsv } from "./adapters/pg.js";
+export { discoverLocalDatabases, ensureLocalPgCluster } from "./db-discovery.js";
 export { probeSource } from "./probes.js";
 export type { ProbeResult } from "./probes.js";
-export { createDataVoiceTools, registerDataVoiceTools } from "./tools.js";
+export { createDataVoiceTools, registerDataVoiceTools, probeSourceTables } from "./tools.js";
 export type { DataVoiceToolDef, DataVoiceToolsDeps } from "./tools.js";
 
 export function apply(ctx: any, config: any = {}) {
@@ -131,12 +139,12 @@ export function apply(ctx: any, config: any = {}) {
   }
   // client 可见索引快照：注册表/档案变更后重写 index.json，落宿主数据目录 + 每个已注册工作区
   // （workspaceRegistry.list() 实时取；老宿主缺该服务时降级仅写数据目录）
+  let dbCandidates: DbCandidate[] = [];
+  const workspaceRoots = (): string[] => {
+    try { return Array.from(new Set((ctx.workspaceRegistry?.list?.() ?? []).map((w: { path: string }) => String(w.path)))); } catch { return []; }
+  };
   const sync = async () => {
-    let roots: string[] = [];
-    try {
-      roots = Array.from(new Set((ctx.workspaceRegistry?.list?.() ?? []).map((w: { path: string }) => String(w.path))));
-    } catch { roots = []; }
-    await writeIndexSnapshots(store, plain.activeTenant, roots);
+    await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates);
   };
   const toolDisposer = registerDataVoiceTools(ctx, { store, tenant: plain.activeTenant, sync });
   void sync().catch(() => {}); // 装配即刷一次快照（best effort）
@@ -144,17 +152,70 @@ export function apply(ctx: any, config: any = {}) {
   // volatile config 热更新不重跑 apply：监听配置提交事件 → 防抖重建快照。
   // 覆盖两条写路径：settings.update（面板表单）与 configEditor.edit（agent 工具 add/remove）。
   let syncTimer: ReturnType<typeof setTimeout> | null = null;
-  const scheduleSync = () => {
-    if (syncTimer) clearTimeout(syncTimer);
-    syncTimer = setTimeout(() => { syncTimer = null; void sync().catch(() => {}); }, 200);
+  let disposed = false;
+  const readScanNonce = (): number => {
+    const raw = (config as Record<string, unknown>)?.scanNonce;
+    const v = isVolatile(raw) ? (raw as { get(): unknown }).get() : raw;
+    return typeof v === 'number' ? v : Number(v || 0);
   };
+  const readField = (key: string): unknown => {
+    const raw = (config as Record<string, unknown>)?.[key];
+    return isVolatile(raw) ? (raw as { get(): unknown }).get() : raw;
+  };
+  let lastProbeNonce = Number(readField('probeNonce') || 0);
+  const seenSourceIds = new Set<string>();
+  void store.listSources().then((l) => { for (const s of l) seenSourceIds.add(s.id); }).catch(() => {});
+  let probing = false;
+  const runAutoProbe = async (explicitId?: string) => {
+    if (probing || disposed) return;
+    probing = true;
+    try {
+      const list = await store.listSources();
+      const targets = explicitId ? [explicitId] : list.filter((s) => !seenSourceIds.has(s.id)).map((s) => s.id);
+      for (const id of targets) { seenSourceIds.add(id); }
+      for (const id of targets) {
+        try { await probeSourceTables(store, plain.activeTenant, id, sync); } catch { /* 源暂不可达不阻塞其它源 */ }
+      }
+      if (targets.length) await sync();
+    } catch { /* best effort */ } finally { probing = false; }
+  };
+  let lastScanNonce = readScanNonce();
+  let scanning = false;
+  const runDiscovery = async (autoStartPg: boolean) => {
+    if (scanning || disposed) return;
+    scanning = true;
+    try {
+      dbCandidates = await discoverLocalDatabases(store.dataDir, workspaceRoots(), autoStartPg);
+      await sync();
+    } catch { /* best effort */ } finally { scanning = false; }
+  };
+  const scheduleSync = (withDiscovery = false) => {
+    if (syncTimer) clearTimeout(syncTimer);
+    syncTimer = setTimeout(() => { syncTimer = null; void sync().then(() => { if (withDiscovery) return runDiscovery(false); }).catch(() => {}); }, 200);
+  };
+  // 启动后自动探测一次（含按需启动本地 PG 实例，本机有实例/库即直接可见可选）
+  const initTimer = setTimeout(() => { void runDiscovery(true); }, 1000);
   const unsubs: Array<() => void> = [];
   if (typeof ctx.on === 'function') {
     for (const ev of ['settings/document-updated', 'internal/commit']) {
       try {
         const off = ctx.on(ev, (...args: unknown[]) => {
           if (ev === 'settings/document-updated' && args[0] !== undefined && String(args[0]) !== 'data-voice') return;
-          scheduleSync();
+          const nonce = readScanNonce();
+          const scanRequested = nonce !== lastScanNonce;
+          lastScanNonce = nonce;
+          const pNonce = Number(readField('probeNonce') || 0);
+          const probeRequested = pNonce !== lastProbeNonce;
+          lastProbeNonce = pNonce;
+          if (probeRequested) {
+            const target = String(readField('probeSourceId') || '');
+            scheduleSync(false);
+            setTimeout(() => { void runAutoProbe(target || undefined); }, 300);
+            return;
+          }
+          if (scanRequested) { scheduleSync(false); setTimeout(() => { void runDiscovery(true); }, 300); return; }
+          scheduleSync(false);
+          setTimeout(() => { void runAutoProbe(); }, 500);
         });
         if (typeof off === 'function') unsubs.push(off as () => void);
       } catch { /* 老宿主无该事件则跳过 */ }
@@ -164,6 +225,8 @@ export function apply(ctx: any, config: any = {}) {
   return async () => {
     // disposer：注销工具（宿主 register 返回的 disposer 逐个转发）；
     // store 的写链是进程级 globalThis 链，随进程退场，无需显式清理。
+    disposed = true;
+    clearTimeout(initTimer);
     toolDisposer();
     if (syncTimer) clearTimeout(syncTimer);
     for (const off of unsubs) { try { off(); } catch { /* ignore */ } }

@@ -155,7 +155,7 @@ function DataVoiceIcon(props) {
 }
 
 // ---- 数据源面板（main 面板，key = PANEL_ID；浏览 + agent 引导，写操作走工具）----
-const KIND_LABEL = { demo: "示例", local: "本地", sqlite: "SQLite", bq: "BigQuery", "lark-base": "飞书多维", "lark-sheet": "飞书表格", "gws-sheet": "Google 表格" };
+const KIND_LABEL = { demo: "示例", local: "本地", sqlite: "SQLite", pg: "PostgreSQL", bq: "BigQuery", "lark-base": "飞书多维", "lark-sheet": "飞书表格", "gws-sheet": "Google 表格" };
 const KIND_ENUM = ["demo", "local", "sqlite", "bq", "lark-base", "lark-sheet", "gws-sheet"];
 
 // ---- sources 字段定义（configForms JSON 往返：面板程序化写，用户不见原始文本）----
@@ -203,6 +203,12 @@ function createSourcesWriter(ctx) {
       const res = await settings.update("data-voice", { sources: next }, undefined);
       if (res && res.ok === false) throw new Error(res.error && res.error.message || "settings.update 被拒绝");
     },
+    async scan() {
+      await settings.update("data-voice", { scanNonce: Date.now() }, undefined);
+    },
+    async probeTables(sourceId) {
+      await settings.update("data-voice", { probeSourceId: sourceId, probeNonce: Date.now() }, undefined);
+    },
   };
 }
 
@@ -215,118 +221,33 @@ function fmtTime(iso) {
 }
 
 // 轻量目录浏览弹窗：调宿主 remote.directoryPicker.list（复用 DSH 本身的能力，不自造文件树 API）
-function directoryPickerCard({ ctx, currentPath, onPick }) {
-  const t = ctx.locale.bind(NS);
-  try { window.__DV_PICK_RENDER__ = (window.__DV_PICK_RENDER__ || 0) + 1; } catch { }
-  const [pickPath, setPickPath] = React.useState(currentPath || "");
-  const [listing, setListing] = React.useState(null);
-  const [pickErr, setPickErr] = React.useState("");
-  const dp = (() => { try { return (ctx.remote && ctx.remote.directoryPicker) || (typeof ctx.get === "function" ? ctx.get("remote.directoryPicker") : null); } catch { return null; } })();
-  const browse = React.useCallback((p) => {
-    if (!dp || typeof dp.list !== "function") { setPickErr("宿主目录选择服务不可用"); return; }
-    dp.list(p || undefined).then((res) => {
-      if (res && res.ok && res.value) setListing(res.value);
-      else setPickErr(res && res.error ? String(res.error.message || res.error) : "目录读取失败");
-    }).catch((e) => setPickErr(String(e && e.message || e)));
-  }, [dp]);
-  React.useEffect(() => { browse(pickPath || undefined); }, []);
-  const crumbs = (listing && Array.isArray(listing.crumbs)) ? listing.crumbs : [];
-  const dirs = (listing && Array.isArray(listing.entries)) ? listing.entries.filter((e) => !e.hidden) : [];
-  const row = { padding: "5px 10px", marginBottom: "4px", fontSize: "13px", display: "flex", justifyContent: "space-between", cursor: "pointer" };
-  return React.createElement("div", { className: "dv-card", style: { margin: "8px 0 12px", cursor: "default", padding: "12px 14px", maxHeight: "320px", overflowY: "auto" } },
-    React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px", flexWrap: "wrap" } },
-      crumbs.map((c2, i2) => React.createElement(React.Fragment, { key: c2.path || i2 },
-        i2 > 0 ? React.createElement("span", { style: { opacity: 0.4 } }, "›") : null,
-        React.createElement("a", { style: { cursor: "pointer", fontSize: "12px" }, onClick: () => browse(c2.path) }, c2.name || c2.path.slice(0, 24)))),
-      React.createElement("button", { className: "dv-btn", style: { marginLeft: "auto", padding: "2px 8px", fontSize: "11px" }, onClick: () => browse("") }, "🏠")),
-    pickErr ? React.createElement("div", { style: { color: "#ef4444", fontSize: "12px", padding: "4px 0" } }, pickErr) : null,
-    React.createElement("div", null, dirs.map((d) => React.createElement("div", {
-      key: d.path, className: "dv-card", style: row,
-      onClick: () => browse(d.path),
-    }, React.createElement("span", null, "📁 " + d.name), React.createElement("span", { className: "dv-btn", style: { fontSize: "11px", padding: "2px 8px" }, onClick: (e) => { e.stopPropagation(); onPick(d.path); } }, "选此目录")))),
-    React.createElement("div", { style: { fontSize: "12px", opacity: 0.65, marginTop: "6px", display: "flex", gap: "8px", alignItems: "center" } },
-      React.createElement("span", null, "当前:"),
-      React.createElement("span", { style: { wordBreak: "break-all" } }, (listing && listing.path) || pickPath || "—"),
-      listing && listing.path ? React.createElement("button", { className: "dv-btn dv-btn-primary", style: { marginLeft: "auto", padding: "3px 10px", fontSize: "12px" }, onClick: () => onPick(listing.path) }, "选择此目录") : null),
-  );
-}
-
-function DataVoicePanel(ctx, writer) {
+function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const t = ctx.locale.bind(NS);
   const [index, setIndex] = React.useState(null);
   const [failed, setFailed] = React.useState(false);
-  const [src, setSrc] = React.useState(null);     // 选中源 id
-  const [tbl, setTbl] = React.useState(null);    // 选中表 tableId
+  const [src, setSrc] = React.useState(null);
+  const [tbl, setTbl] = React.useState(null);
   const [showForm, setShowForm] = React.useState(false);
-  const [formErr, setFormErr] = React.useState("");
-  const [saveState, setSaveState] = React.useState("idle"); // idle | saving | saved
+  const [formErr, setFormErr] = React.useState('');
+  const [saveState, setSaveState] = React.useState('idle');
   const [confirmId, setConfirmId] = React.useState(null);
-  const [draft, setDraft] = React.useState({ mode: "local", id: "", kind: "local", name: "", autoName: "", visibility: "personal", owner: "current-user", rootPath: "", dbPath: "", url: "", tags: "" });
+  const [draft, setDraft] = React.useState({
+    mode: 'local', kind: 'local', name: '', autoName: '', visibility: 'personal', owner: 'current-user',
+    rootPath: '', dbSubKind: 'sqlite', dbPath: '', pgHost: '127.0.0.1', pgPort: '5432', pgUser: '', pgDatabase: '',
+    selectedDbId: '', url: '', tags: [],
+  });
   const [pickOpen, setPickOpen] = React.useState(false);
+  const [tagInput, setTagInput] = React.useState('');
+  const [dbManual, setDbManual] = React.useState(false);
+  const [scanning, setScanning] = React.useState(false);
 
-  const submitSource = async () => {
-    if (!writer) return;
-    const id = "src-" + Date.now().toString(36); // 源 ID 自动生成（@引用前缀，面板卡片可见）
-    // 基座合并：config.sources 非空用它；为空（文件模式首存）用索引快照里的现有源——
-    // 整体写入：现有注册表（索引快照反映）+ 新源 → settings.update 落 config
-    const indexSources = (index && Array.isArray(index.sources)) ? index.sources : [];
-    const list = indexSources.map((s) => ({
-      id: s.id, kind: s.kind, name: s.name, visibility: s.visibility,
-      owner: s.owner || "current-user", params: s.params || {}, tags: s.tags || [], createdAt: s.createdAt || "",
-    }));
-    if (list.some((s) => s.id === id)) { setFormErr(t("dupId")); return; }
-    const params = {};
-    let kind = draft.mode === "link" ? "lark-base" : draft.mode;
-    if (draft.mode === "link" && draft.url.trim()) {
-      params.url = draft.url.trim();
-      const u = draft.url.toLowerCase();
-      if (u.includes("docs.google.com")) kind = "gws-sheet";
-      else if (u.includes("/base/")) kind = "lark-base";
-      else if (u.includes("/sheets/") || u.includes("/wiki/")) kind = "lark-sheet";
-    }
-    if (draft.mode === "local" && draft.rootPath.trim()) params.rootPath = draft.rootPath.trim();
-    if (draft.mode === "db" && draft.dbPath.trim()) params.dbPath = draft.dbPath.trim();
-    const entry = {
-      id, kind, name: draft.name.trim() || id, visibility: draft.visibility,
-      owner: draft.owner.trim() || "current-user", params,
-      tags: draft.tags.split(/[,，]/).map((x) => x.trim()).filter(Boolean),
-      createdAt: new Date().toISOString(),
-    };
-    setSaveState("saving"); setFormErr("");
-    try {
-      await writer.save(list.concat([entry]));
-      setSaveState("saved"); setShowForm(false);
-      setDraft({ ...draft, id: "", name: "", rootPath: "", dbPath: "", tags: "" });
-      setTimeout(() => refresh(), 1200); setTimeout(() => refresh(), 4000);
-      setTimeout(() => setSaveState("idle"), 4000);
-    } catch (error) {
-      setSaveState("idle");
-      setFormErr(t("saveFail") + (error && error.message ? error.message : String(error)));
-    }
-  };
-
-  const deleteSource = async (id) => {
-    if (!writer) return;
-    if (confirmId !== id) { setConfirmId(id); return; } // 两击确认，不用 window.confirm
-    setConfirmId(null);
-    try {
-      const next = (Array.isArray(sources) ? sources : []).filter((s) => s.id !== id).map((s) => ({
-        id: s.id, kind: s.kind, name: s.name, visibility: s.visibility,
-        owner: s.owner || "current-user", params: s.params || {}, tags: s.tags || [], createdAt: s.createdAt || "",
-      }));
-      await writer.save(next);
-      if (src === id) { setSrc(null); setTbl(null); }
-      setTimeout(() => refresh(), 1200);
-    } catch (error) { setFormErr(t("saveFail") + (error && error.message ? error.message : String(error))); }
-  };
+  const PRESET_TAGS = ['订单', '客户', '财务', '商品', '营销', '供应链', '运营', '用户', '人力', '风控'];
+  const selectedTags = Array.isArray(draft.tags) ? draft.tags : [];
+  const allTagChips = PRESET_TAGS.concat(selectedTags.filter((x) => !PRESET_TAGS.includes(x)));
 
   const refresh = React.useCallback(() => {
     let alive = true;
-    loadIndex(ctx).then((idx) => {
-      if (!alive) return;
-      setIndex(idx);
-      setFailed(idx === null);
-    });
+    loadIndex(ctx).then((idx) => { if (alive) { setIndex(idx); setFailed(idx === null); } });
     return () => { alive = false; };
   }, [ctx]);
 
@@ -338,295 +259,355 @@ function DataVoicePanel(ctx, writer) {
 
   const sources = index && Array.isArray(index.sources) ? index.sources : [];
   const tables = index && Array.isArray(index.tables) ? index.tables : [];
-  const personal = sources.filter((s) => s.visibility !== "shared");
-  const shared = sources.filter((s) => s.visibility === "shared");
+  const dbCandidates = index && Array.isArray(index.dbCandidates) ? index.dbCandidates : [];
+  const personal = sources.filter((s) => s.visibility !== 'shared');
+  const shared = sources.filter((s) => s.visibility === 'shared');
   const activeSrc = src ? sources.find((s) => s.id === src) : null;
   const activeTables = activeSrc ? tables.filter((x) => x.sourceId === activeSrc.id) : [];
   const activeTbl = activeSrc && tbl ? activeTables.find((x) => x.tableId === tbl) : null;
 
-  const card = { border: "1px solid rgba(127,127,127,0.25)", borderRadius: "10px", padding: "10px 12px", cursor: "pointer", background: "transparent" };
-  const cardActive = { ...card, borderColor: "#3b82f6" };
-  const small = { fontSize: "12px", opacity: 0.65 };
-  const groupLabel = { fontSize: "12px", fontWeight: 600, opacity: 0.7, margin: "14px 0 6px" };
-  const dot = (color) => ({ width: "8px", height: "8px", borderRadius: "50%", background: color, display: "inline-block", flexShrink: 0 });
+  const basename = (p) => { let s = String(p || ''); while (s.endsWith('/')) s = s.slice(0, -1); return s.split('/').pop() || s; };
+  const fillName = (base, cur) => ({ name: (!cur.name || cur.name === cur.autoName) ? base : cur.name, autoName: base });
+  const toggleTag = (tag) => {
+    const next = selectedTags.includes(tag) ? selectedTags.filter((x) => x !== tag) : selectedTags.concat([tag]);
+    setDraft((prev) => { const cur = Array.isArray(prev.tags) ? prev.tags : []; return { ...prev, tags: cur.includes(tag) ? cur.filter((x) => x !== tag) : cur.concat([tag]) }; });
+  };
+  const addCustomTag = () => {
+    const v = tagInput.trim().slice(0, 20);
+    if (!v) return;
+    setDraft((prev) => { const cur = Array.isArray(prev.tags) ? prev.tags : []; return { ...prev, tags: cur.includes(v) ? cur : cur.concat([v]) }; });
+    setTagInput('');
+  };
+  const pickDbCandidate = (c) => {
+    setFormErr('');
+    if (c.kind === 'pg') {
+      setDraft((prev) => ({ ...prev, ...fillName(c.name, prev), dbSubKind: 'pg', kind: 'pg', pgHost: c.params.host || '127.0.0.1', pgPort: String(c.params.port || '5432'), pgUser: c.params.user || '', pgDatabase: c.params.database || '', selectedDbId: c.id }));
+    } else {
+      setDraft((prev) => ({ ...prev, ...fillName(c.name, prev), dbSubKind: 'sqlite', kind: 'sqlite', dbPath: c.params.dbPath || '', selectedDbId: c.id }));
+    }
+  };
+  const runDbScan = async () => {
+    if (!writer || scanning) return;
+    setScanning(true); setFormErr('');
+    try { if (writer.scan) await writer.scan(); } catch (e) { setFormErr(String((e && e.message) || e)); setScanning(false); return; }
+    [1500, 4000, 8000, 12000].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
+    setTimeout(() => setScanning(false), 12000);
+  };
+
+  const scanTables = (sourceId) => {
+    if (!writer || !sourceId) return;
+    writer.probeTables(sourceId).then(() => {
+      [1500, 4000, 8000].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
+    }).catch((e) => setFormErr(String((e && e.message) || e)));
+  };
+
+  const submitSource = async () => {
+    if (!writer) return;
+    const id = 'src-' + Date.now().toString(36);
+    const list = sources.map((s) => ({
+      id: s.id, kind: s.kind, name: s.name, visibility: s.visibility,
+      owner: s.owner || 'current-user', params: s.params || {}, tags: s.tags || [], createdAt: s.createdAt || '',
+    }));
+    let kind = 'local';
+    const params = {};
+    if (draft.mode === 'local') {
+      if (!draft.rootPath.trim()) { setFormErr('请先点「选择」挑选文件夹/文件，或直接输入路径'); return; }
+      kind = 'local'; params.rootPath = draft.rootPath.trim();
+    } else if (draft.mode === 'db') {
+      if (draft.dbSubKind === 'pg') {
+        if (!draft.pgDatabase.trim()) { setFormErr('请选择一个 PostgreSQL 数据库，或展开手动输入填写数据库名'); return; }
+        kind = 'pg';
+        params.host = (draft.pgHost || '127.0.0.1').trim();
+        params.port = String(draft.pgPort || '5432').trim();
+        params.database = draft.pgDatabase.trim();
+        if (draft.pgUser && draft.pgUser.trim()) params.user = draft.pgUser.trim();
+      } else {
+        if (!draft.dbPath.trim()) { setFormErr('请点选一个 SQLite 数据库，或展开手动输入文件路径'); return; }
+        kind = 'sqlite'; params.dbPath = draft.dbPath.trim();
+      }
+    } else if (draft.mode === 'link') {
+      if (!draft.url.trim()) { setFormErr('请粘贴数据源链接'); return; }
+      params.url = draft.url.trim();
+      const u = draft.url.toLowerCase();
+      if (u.includes('docs.google.com')) kind = 'gws-sheet';
+      else if (u.includes('/sheets/')) kind = 'lark-sheet';
+      else kind = 'lark-base';
+    }
+    const entry = {
+      id, kind, name: draft.name.trim() || (params.database || params.dbPath || params.rootPath || id),
+      visibility: draft.visibility, owner: draft.owner.trim() || 'current-user', params,
+      tags: selectedTags.slice(), createdAt: new Date().toISOString(),
+    };
+    setSaveState('saving'); setFormErr('');
+    try {
+      await writer.save(list.concat([entry]));
+      setSaveState('saved'); setShowForm(false);
+      setDraft({ mode: 'local', kind: 'local', name: '', autoName: '', visibility: 'personal', owner: 'current-user', rootPath: '', dbSubKind: 'sqlite', dbPath: '', pgHost: '127.0.0.1', pgPort: '5432', pgUser: '', pgDatabase: '', selectedDbId: '', url: '', tags: [] });
+      setTimeout(() => refresh(), 1200); setTimeout(() => refresh(), 4000);
+      setTimeout(() => setSaveState('idle'), 4000);
+    } catch (error) {
+      setSaveState('idle');
+      setFormErr(t('saveFail') + ((error && error.message) ? error.message : String(error)));
+    }
+  };
+
+  const deleteSource = async (id) => {
+    if (!writer) return;
+    if (confirmId !== id) { setConfirmId(id); return; }
+    setConfirmId(null);
+    try {
+      const next = (Array.isArray(sources) ? sources : []).filter((s) => s.id !== id).map((s) => ({
+        id: s.id, kind: s.kind, name: s.name, visibility: s.visibility,
+        owner: s.owner || 'current-user', params: s.params || {}, tags: s.tags || [], createdAt: s.createdAt || '',
+      }));
+      await writer.save(next);
+      if (src === id) { setSrc(null); setTbl(null); }
+      setTimeout(() => refresh(), 1200);
+    } catch (error) { setFormErr(t('saveFail') + ((error && error.message) ? error.message : String(error))); }
+  };
+
+  const card = { border: '1px solid rgba(127,127,127,0.25)', borderRadius: '10px', padding: '10px 12px', cursor: 'pointer', background: 'transparent' };
+  const cardActive = { ...card, borderColor: '#3b82f6', background: 'rgba(59,130,246,0.05)' };
+  const small = { fontSize: '12px', opacity: 0.65 };
+  const groupLabel = { fontSize: '12px', fontWeight: 600, opacity: 0.7, margin: '14px 0 6px' };
+  const dot = (color) => ({ width: '8px', height: '8px', borderRadius: '50%', background: color, display: 'inline-block', flexShrink: 0 });
 
   const SourceRow = (s) => {
     const count = tables.filter((x) => x.sourceId === s.id).length;
-    const dotColor = s.probeOk === false ? "#ef4444" : (count > 0 ? "#22c55e" : "#3b82f6");
-    return React.createElement("div", {
-      key: s.id, className: "dv-card",
-      style: { ...(activeSrc && activeSrc.id === s.id ? cardActive : card), position: "relative" },
+    const dotColor = s.probeOk === false ? '#ef4444' : (count > 0 ? '#22c55e' : '#3b82f6');
+    return React.createElement('div', {
+      key: s.id, className: 'dv-card',
+      style: { ...(activeSrc && activeSrc.id === s.id ? cardActive : card), position: 'relative' },
       onClick: () => { setSrc(activeSrc && activeSrc.id === s.id ? null : s.id); setTbl(null); },
     },
-      React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", paddingRight: "64px" } },
-        React.createElement("span", { style: dot(dotColor) }),
-        React.createElement("span", { style: { fontWeight: 600 } }, s.name || s.id),
-        React.createElement("span", { style: { ...small, border: "1px solid currentColor", borderRadius: "8px", padding: "0 6px", opacity: 0.7 } }, KIND_LABEL[s.kind] || s.kind),
+      React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', paddingRight: '8px' } },
+        React.createElement('span', { style: dot(dotColor) }),
+        React.createElement('span', { style: { fontWeight: 600, flex: '0 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, s.name || s.id),
+        React.createElement('span', { className: 'dv-pill' }, KIND_LABEL[s.kind] || s.kind),
       ),
-      s.params && Object.keys(s.params).length > 0 ? React.createElement("div", { style: { ...small, marginTop: "4px", wordBreak: "break-all" } },
-        Object.entries(s.params).map(([k, v]) => k + "=" + v).join("  ")) : null,
-      React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginTop: "6px" } },
-        React.createElement("span", { style: small }, count + " " + t("tablesCount")),
-        React.createElement("button", {
-          className: "dv-btn dv-btn-danger", style: { marginLeft: "auto" },
+      s.params && Object.keys(s.params).length > 0 ? React.createElement('div', { style: { ...small, marginTop: '4px', wordBreak: 'break-all' } },
+        Object.entries(s.params).map(([k, v]) => k + '=' + v).join('  ')) : null,
+      React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px' } },
+        React.createElement('span', { style: small }, count + ' ' + t('tablesCount')),
+        React.createElement('button', {
+          className: 'dv-btn dv-btn-danger', style: { marginLeft: 'auto' },
           onClick: (e) => { e.stopPropagation(); deleteSource(s.id); },
-        }, confirmId === s.id ? t("confirmDelete") : t("deleteSource")),
+        }, confirmId === s.id ? t('confirmDelete') : t('deleteSource')),
       ),
     );
   };
 
   const sourceGroup = (label, list, color) => {
     if (list.length === 0) return null;
-    return [React.createElement("div", { key: "g-" + label, style: groupLabel },
-      React.createElement("span", { style: { ...dot(color), marginRight: "6px" } }), label),
-      list.map(SourceRow)];
+    return [React.createElement('div', { key: 'g-' + label, style: groupLabel },
+      React.createElement('span', { style: { ...dot(color), marginRight: '6px' } }), label),
+      React.createElement('div', { key: 'gl-' + label, style: { display: 'flex', flexDirection: 'column', gap: '8px' } }, list.map(SourceRow))];
   };
 
   const tableRow = (x) => {
     const active2 = activeTbl && activeTbl.tableId === x.tableId;
-    return React.createElement("div", {
+    return React.createElement('div', {
       key: x.tableId,
-      style: { ...card, ...(active2 ? { borderColor: "#3b82f6" } : {}), padding: "8px 10px", cursor: "pointer" },
+      style: { ...card, ...(active2 ? { borderColor: '#3b82f6', background: 'rgba(59,130,246,0.05)' } : {}), padding: '8px 10px' },
       onClick: () => setTbl(active2 ? null : x.tableId),
     },
-      React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" } },
-        React.createElement("span", { style: { fontWeight: 600 } }, x.displayName || x.tableId),
-        (x.tags || []).slice(0, 4).map((tag) => React.createElement("span", { key: tag, style: { fontSize: "11px", border: "1px solid currentColor", borderRadius: "8px", padding: "0 6px", opacity: 0.7 } }, tag)),
+      React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+        React.createElement('span', { style: { fontWeight: 600 } }, x.displayName || x.tableId),
+        (x.tags || []).slice(0, 4).map((tag) => React.createElement('span', { key: tag, className: 'dv-pill' }, tag)),
       ),
-      x.probedAt ? React.createElement("div", { style: small }, x.probedAt) : null,
+      x.probedAt ? React.createElement('div', { style: small }, fmtTime(x.probedAt)) : null,
     );
   };
 
-  const profileView = activeTbl ? React.createElement("div", { style: { marginTop: "10px", ...card, cursor: "default" } },
-      React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "8px" } },
-        React.createElement("span", { style: { fontWeight: 700 } }, "@" + activeSrc.id + "." + activeTbl.tableId),
-        (activeTbl.tags || []).length > 0 ? React.createElement("span", { style: small }, t("tags") + ": " + activeTbl.tags.join(", ")) : null,
+  const profileView = activeTbl ? React.createElement('div', { style: { marginTop: '10px', ...card, cursor: 'default' } },
+      React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' } },
+        React.createElement('span', { style: { fontWeight: 700 } }, '@' + activeSrc.id + '.' + activeTbl.tableId),
+        (activeTbl.tags || []).length > 0 ? React.createElement('span', { style: small }, t('tags') + ': ' + activeTbl.tags.join(', ')) : null,
       ),
       activeTbl.columns && activeTbl.columns.length > 0
-        ? React.createElement("div", null,
-            React.createElement("div", { style: { ...small, marginBottom: "4px" } }, t("schema")),
-            React.createElement("table", { style: { width: "100%", borderCollapse: "collapse", fontSize: "12px" } },
-              React.createElement("thead", null, React.createElement("tr", null,
-                ["列", "类型", "可空", "示例"].map((h) => React.createElement("th", { key: h, style: { textAlign: "left", padding: "3px 8px", borderBottom: "1px solid currentColor", opacity: 0.6, fontWeight: 600 } }, h)),
-              )),
-              React.createElement("tbody", null, activeTbl.columns.map((c) => React.createElement("tr", { key: c.name },
-                React.createElement("td", { style: { padding: "3px 8px", borderBottom: "1px solid rgba(127,127,127,0.15)" } }, c.name),
-                React.createElement("td", { style: { padding: "3px 8px", borderBottom: "1px solid rgba(127,127,127,0.15)", opacity: 0.8 } }, c.type),
-                React.createElement("td", { style: { padding: "3px 8px", borderBottom: "1px solid rgba(127,127,127,0.15)" } }, c.nullable ? "✓" : ""),
-                React.createElement("td", { style: { padding: "3px 8px", borderBottom: "1px solid rgba(127,127,127,0.15)", opacity: 0.6 } }, String(c.sample !== undefined ? c.sample : "")),
+        ? React.createElement('div', null,
+            React.createElement('table', { style: { width: '100%', borderCollapse: 'collapse', fontSize: '12px' } },
+              React.createElement('thead', null, React.createElement('tr', null, ['列名', '类型', '可空', '示例'].map((h) => React.createElement('th', { key: h, style: { textAlign: 'left', padding: '3px 8px', borderBottom: '1px solid rgba(127,127,127,0.3)' } }, h)))),
+              React.createElement('tbody', null, activeTbl.columns.map((c) => React.createElement('tr', { key: c.name },
+                React.createElement('td', { style: { padding: '3px 8px', borderBottom: '1px solid rgba(127,127,127,0.15)' } }, c.name),
+                React.createElement('td', { style: { padding: '3px 8px', borderBottom: '1px solid rgba(127,127,127,0.15)', opacity: 0.8 } }, c.type),
+                React.createElement('td', { style: { padding: '3px 8px', borderBottom: '1px solid rgba(127,127,127,0.15)' } }, c.nullable ? '✓' : ''),
+                React.createElement('td', { style: { padding: '3px 8px', borderBottom: '1px solid rgba(127,127,127,0.15)', opacity: 0.6 } }, String(c.sample !== undefined ? c.sample : '')),
               ))),
             ),
-            React.createElement("div", { style: { ...small, marginTop: "6px" } }, t("probedAt") + ": " + fmtTime(activeTbl.probedAt)),
+            React.createElement('div', { style: { ...small, marginTop: '6px' } }, t('probedAt') + ': ' + fmtTime(activeTbl.probedAt)),
           )
-        : React.createElement("div", { style: { ...small, padding: "8px 0" } }, t("emptyProfile")),
-      activeSrc ? React.createElement("div", { style: { ...small, marginTop: "8px", color: "#3b82f6" } }, "⟳ " + t("refreshHint") + "（sourceId=" + activeSrc.id + ", tableId=" + activeTbl.tableId + "）") : null,
+        : React.createElement('div', { style: { ...small, padding: '8px 0' } }, t('emptyProfile')),
+      activeSrc ? React.createElement('div', { style: { ...small, marginTop: '8px', color: '#3b82f6' } }, '⟳ ' + t('refreshHint') + '（sourceId=' + activeSrc.id + ', tableId=' + activeTbl.tableId + '）') : null,
     ) : null;
 
-  // 添加数据源表单（写通道 = configForms；保存后宿主热重载，索引快照随之刷新）
-  const input = (label, key, placeholder, onValue) => React.createElement("label", { key, style: { display: "block", marginTop: "8px" } },
-    React.createElement("div", { style: { ...small, marginBottom: "3px" } }, label),
-    React.createElement("input", {
-      className: "dv-input", value: draft[key] || "", placeholder: placeholder || "",
-      onChange: (e) => { setDraft({ ...draft, [key]: e.target.value }); if (onValue) onValue(e.target.value); },
+  const input = (label, key, placeholder, onValue) => React.createElement('label', { key, style: { display: 'block', marginTop: '8px' } },
+    React.createElement('div', { style: { ...small, marginBottom: '3px' } }, label),
+    React.createElement('input', {
+      className: 'dv-input', value: draft[key] || '', placeholder: placeholder || '',
+      onChange: (e) => { if (onValue) onValue(e.target.value); else setDraft((prev) => ({ ...prev, [key]: e.target.value })); },
     }));
-  // 添加表单 v2：入口模式并存切换（segmented）+ 控件区分（切换式优先，下拉只用于长列表）
-  const segBtn = (key, label) => React.createElement("button", {
-    key, className: "dv-seg" + (draft.mode === key ? " dv-seg-on" : ""),
-    onClick: () => setDraft({ ...draft, mode: key, kind: key === "link" ? "lark-base" : key }),
-  }, label);
-  const formCard = showForm ? React.createElement("div", { className: "dv-card", style: { margin: "12px 0", cursor: "default", padding: "14px 16px" } },
-    React.createElement("div", { style: { display: "flex", gap: "6px", marginBottom: "10px" } }, [
-      ["local", "📁 文件夹 / 文件"], ["db", "🗄 本地数据库"], ["link", "🔗 链接"],
-    ].map(([key, label]) => segBtn(key, label))),
-    draft.mode === "link" ? input("🔗 数据源链接（飞书多维表格 / 飞书电子表格 / Google Sheets 链接，粘贴后自动识别类型）", "url", "https://xxx.feishu.cn/base/…") : null,
-    draft.mode === "local" ? React.createElement("div", { style: { display: "flex", gap: "6px", alignItems: "flex-end" } },
-      React.createElement("div", { style: { flex: 1 } }, input(t("formPathLocal"), "rootPath", "/path/to/folder-or-file.csv", (v) => {
-        const base = v.replace(/\/+$/, "").split("/").pop() || "";
-        if (base) setDraft({ ...draft, rootPath: v, name: (!draft.name || draft.name === draft.autoName) ? base : draft.name, autoName: base });
-      })),
-      React.createElement("button", { className: "dv-btn", style: { marginBottom: "2px", flexShrink: 0 }, onClick: () => { window.__DV_PICK_CLICKED__ = true; setPickOpen(true); } }, "📂 选择"),
+
+  // 本地数据库候选列表（宿主探测结果：SQLite 文件 + 运行中的 PG 库）
+  const selectedDbSummary = (() => {
+    if (!draft.selectedDbId) return '';
+    if (draft.dbSubKind === 'pg') return 'PostgreSQL · ' + (draft.pgHost || '127.0.0.1') + ':' + (draft.pgPort || '5432') + ' / ' + draft.pgDatabase;
+    return 'SQLite · ' + draft.dbPath;
+  })();
+  const dbPickerView = React.createElement('div', { style: { marginTop: '8px' } },
+    React.createElement('div', { style: { display: 'flex', alignItems: 'center', marginBottom: '8px' } },
+      React.createElement('span', { style: { fontSize: '13px', fontWeight: 600 } }, '本机数据库（点选即接入）'),
+      React.createElement('button', { type: 'button', className: 'dv-btn', style: { marginLeft: 'auto' }, disabled: scanning, onClick: runDbScan },
+        scanning ? '正在探测 / 启动本地服务…' : '⟳ 扫描 / 启动本地服务'),
+    ),
+    dbCandidates.length > 0
+      ? React.createElement('div', { style: { maxHeight: '240px', overflowY: 'auto' } },
+          dbCandidates.map((c) => React.createElement('div', {
+            key: c.id, className: 'dv-db-item' + (draft.selectedDbId === c.id ? ' dv-db-item-on' : ''),
+            onClick: () => pickDbCandidate(c),
+          },
+            React.createElement('div', { style: { flex: 1, minWidth: 0 } },
+              React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+                React.createElement('span', { style: { fontWeight: 600, fontSize: '13px' } }, (c.kind === 'pg' ? '🐘 ' : '🗄 ') + c.name),
+                React.createElement('span', { className: 'dv-pill' }, c.kind === 'pg' ? 'PostgreSQL' : 'SQLite'),
+              ),
+              React.createElement('div', { style: { ...small, marginTop: '2px', wordBreak: 'break-all' } }, c.sub || ''),
+            ),
+            draft.selectedDbId === c.id
+              ? React.createElement('span', { style: { color: '#3b82f6', fontWeight: 600, fontSize: '12px', flexShrink: 0 } }, '✓ 已选')
+              : React.createElement('span', { className: 'dv-btn', style: { fontSize: '12px', flexShrink: 0 } }, '选择'),
+          )),
+        )
+      : React.createElement('div', { style: { ...card, cursor: 'default', borderStyle: 'dashed', ...small, marginBottom: '6px' } },
+          scanning ? '正在扫描本机 SQLite 文件并检测/启动 PostgreSQL…' : '还没检测到数据库——点「扫描 / 启动本地服务」自动发现本机 SQLite 文件与 PostgreSQL（检测到未启动的本机 PG 会自动启动）'),
+    selectedDbSummary ? React.createElement('div', { style: { fontSize: '12px', color: '#3b82f6', marginTop: '4px' } }, '已选：' + selectedDbSummary) : null,
+    React.createElement('div', { style: { marginTop: '8px' } },
+      React.createElement('button', { type: 'button', className: 'dv-btn', style: { fontSize: '12px', padding: '3px 10px' }, onClick: () => setDbManual(!dbManual) }, dbManual ? '收起手动输入 ▲' : '手动输入连接 ▼'),
+    ),
+    dbManual ? React.createElement('div', { style: { marginTop: '4px' } },
+      React.createElement('div', { style: { display: 'flex', gap: '6px', margin: '6px 0' } },
+        [['sqlite', 'SQLite 文件'], ['pg', 'PostgreSQL']].map(([k, label]) => React.createElement('button', {
+          key: k, type: 'button', className: 'dv-seg' + (draft.dbSubKind === k ? ' dv-seg-on' : ''),
+          onClick: () => setDraft((prev) => ({ ...prev, dbSubKind: k })),
+        }, label))),
+      draft.dbSubKind === 'pg'
+        ? React.createElement('div', null,
+            React.createElement('div', { style: { display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '8px' } }, input('主机', 'pgHost', '127.0.0.1'), input('端口', 'pgPort', '5432')),
+            React.createElement('div', { style: { display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '8px' } }, input('数据库名', 'pgDatabase', 'mydb'), input('用户名（留空用当前系统用户）', 'pgUser', '')),
+          )
+        : input('SQLite 文件路径', 'dbPath', '/path/to/db.sqlite'),
     ) : null,
-    pickOpen && draft.mode === "local" ? React.createElement(directoryPickerCard, { ctx, currentPath: draft.rootPath, onPick: (p) => {
-      const base = p.replace(/\/+$/, "").split("/").pop() || "";
-      setDraft({ ...draft, rootPath: p, name: (!draft.name || draft.name === draft.autoName) ? base : draft.name, autoName: base });
-      setPickOpen(false);
-    } }) : null,
-    draft.mode === "db" ? input(t("formPathSqlite"), "dbPath", "/path/to/db.sqlite") : null,
-    input(t("formName"), "name", "销售本地文件"),
-    React.createElement("div", { style: { marginTop: "8px" } },
-      React.createElement("div", { style: { ...small, marginBottom: "3px" } }, t("formVisibility")),
-      React.createElement("div", { style: { display: "flex", gap: "6px" } },
-        [["personal", t("visPersonal")], ["shared", t("visShared")]].map(([v, label]) => React.createElement("button", {
-          key: v, className: "dv-seg" + (draft.visibility === v ? " dv-seg-on" : ""),
-          onClick: () => setDraft({ ...draft, visibility: v }),
+  );
+
+  const formCard = showForm ? React.createElement('div', { className: 'dv-card', style: { margin: '12px 0', cursor: 'default', padding: '16px 18px' } },
+    React.createElement('div', { className: 'dv-modes', style: { marginBottom: '6px' } },
+      [['local', '📁 文件夹 / 文件'], ['db', '🗄 本地数据库'], ['link', '🔗 链接']].map(([key, label]) => React.createElement('button', {
+        key, type: 'button', className: 'dv-mode' + (draft.mode === key ? ' dv-mode-on' : ''),
+        onClick: () => setDraft((prev) => ({ ...prev, mode: key })),
+      }, label))),
+    draft.mode === 'local' ? React.createElement('div', { style: { display: 'flex', gap: '8px', alignItems: 'flex-end' } },
+      React.createElement('div', { style: { flex: 1 } }, input('本地路径（文件夹或 CSV/TSV/JSON/JSONL 文件）', 'rootPath', '/path/to/folder-or-file.csv', (v) => {
+        const base = basename(v);
+        if (base) setDraft((prev) => ({ ...prev, rootPath: v, ...fillName(base, prev) }));
+      })),
+      React.createElement('button', { type: 'button', className: 'dv-btn', style: { marginBottom: '2px', flexShrink: 0 }, onClick: () => setPickOpen(true) }, '📂 选择'),
+    ) : null,
+    draft.mode === 'db' ? dbPickerView : null,
+    draft.mode === 'link' ? input('🔗 粘贴数据源链接（飞书多维表格 / 飞书电子表格 / Google Sheets）', 'url', 'https://xxx.feishu.cn/base/…') : null,
+    input(t('formName'), 'name', '默认取文件 / 库名，可修改'),
+    React.createElement('div', { style: { marginTop: '10px' } },
+      React.createElement('div', { style: { ...small, marginBottom: '4px' } }, t('formVisibility')),
+      React.createElement('div', { style: { display: 'flex', gap: '6px' } },
+        [['personal', t('visPersonal')], ['shared', t('visShared')]].map(([v, label]) => React.createElement('button', {
+          key: v, type: 'button', className: 'dv-seg' + (draft.visibility === v ? ' dv-seg-on' : ''),
+          onClick: () => setDraft((prev) => ({ ...prev, visibility: v })),
         }, label)))),
-    input(t("formOwner"), "owner", "current-user"),
-    input(t("formTags"), "tags", "订单, 财务"),
-    React.createElement("div", { style: { ...small, marginTop: "2px" } }, t("formTags")),
-    formErr ? React.createElement("div", { style: { marginTop: "8px", color: "#ef4444", fontSize: "12px" } }, formErr) : null,
-    React.createElement("div", { style: { display: "flex", gap: "8px", marginTop: "12px" } },
-      React.createElement("button", { className: "dv-btn dv-btn-primary", onClick: submitSource, disabled: saveState === "saving" },
-        saveState === "saving" ? t("saving") : t("submit")),
-      React.createElement("button", { className: "dv-btn", onClick: () => { setShowForm(false); setFormErr(""); } }, t("cancel")),
-      saveState === "saved" ? React.createElement("span", { style: { ...small, color: "#22c55e", alignSelf: "center" } }, t("saved")) : null,
+    React.createElement('div', { style: { marginTop: '10px' } },
+      React.createElement('div', { style: { ...small, marginBottom: '4px' } }, '业务标签（点击选择，或自定义添加）'),
+      React.createElement('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+        allTagChips.map((tag) => React.createElement('button', {
+          key: tag, type: 'button', className: 'dv-tag' + (selectedTags.includes(tag) ? ' dv-tag-on' : ''),
+          onClick: () => toggleTag(tag),
+        }, (selectedTags.includes(tag) ? '✓ ' : '') + tag))),
+      React.createElement('div', { style: { display: 'flex', gap: '6px', marginTop: '6px', maxWidth: '360px' } },
+        React.createElement('input', {
+          className: 'dv-input', style: { fontSize: '12px', padding: '4px 8px' }, value: tagInput, placeholder: '自定义标签，回车或点添加',
+          onChange: (e) => setTagInput(e.target.value),
+          onKeyDown: (e) => { if (e.key === 'Enter') { e.preventDefault(); addCustomTag(); } },
+        }),
+        React.createElement('button', { type: 'button', className: 'dv-btn', style: { flexShrink: 0 }, onClick: addCustomTag }, '添加'),
+      ),
+    ),
+    formErr ? React.createElement('div', { style: { marginTop: '8px', color: '#ef4444', fontSize: '12px' } }, formErr) : null,
+    React.createElement('div', { style: { display: 'flex', gap: '8px', marginTop: '14px' } },
+      React.createElement('button', { type: 'button', className: 'dv-btn dv-btn-primary', onClick: submitSource, disabled: saveState === 'saving' },
+        saveState === 'saving' ? t('saving') : t('submit')),
+      React.createElement('button', { type: 'button', className: 'dv-btn', onClick: () => { setShowForm(false); setFormErr(''); } }, t('cancel')),
+      saveState === 'saved' ? React.createElement('span', { style: { ...small, color: '#22c55e', alignSelf: 'center' } }, t('saved')) : null,
     ),
   ) : null;
 
-  return React.createElement("div", { className: "dv-panel-root", style: { padding: "20px 24px", maxWidth: "960px", height: "100%", overflowY: "auto" } },
-    React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "10px", marginBottom: "4px" } },
-      React.createElement("h2", { style: { margin: 0, fontSize: "18px" } }, t("panel")),
-      React.createElement("span", { style: small }, t("panelSubtitle")),
-      React.createElement("button", {
-        className: "dv-btn dv-btn-primary", style: { marginLeft: "auto" },
-        onClick: () => { setShowForm(!showForm); setFormErr(""); }, disabled: !writer,
-      }, t("addSourceBtn")),
-      saveState === "saved" ? React.createElement("span", { style: { ...small, color: "#22c55e" } }, t("saved")) : null,
+  // DSH 原生目录选择弹窗（与「添加工作区」完全同款 Component Factory，不自绘）
+  try { window.__DV_RFS_TYPE__ = typeof renderFactorySlot; window.__DV_PICK_OPEN_STATE__ = pickOpen; } catch { }
+  let nativeDirDialog = null;
+  try { nativeDirDialog = (typeof renderFactorySlot === 'function')
+    ? renderFactorySlot('directory.browser.web', {
+        open: pickOpen && draft.mode === 'local',
+        busy: false,
+        onPicked: (p) => {
+          const base = basename(p);
+          setDraft((prev) => ({ ...prev, rootPath: p, ...fillName(base, prev) }));
+          setPickOpen(false);
+          setFormErr('');
+        },
+        onCancel: () => setPickOpen(false),
+        onError: (msg) => { setPickOpen(false); setFormErr('目录选择失败：' + (msg || '')); },
+      })
+    : null; } catch (err) { try { window.__DV_FACTORY_ERR__ = String(err && err.stack || err); } catch { } nativeDirDialog = null; }
+
+  return React.createElement('div', { className: 'dv-panel-root', style: { padding: '20px 24px', maxWidth: '960px', height: '100%', overflowY: 'auto' } },
+    nativeDirDialog,
+    React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '4px' } },
+      React.createElement('h2', { style: { margin: 0, fontSize: '18px' } }, t('panel')),
+      React.createElement('span', { style: small }, t('panelSubtitle')),
+      React.createElement('button', {
+        className: 'dv-btn dv-btn-primary', style: { marginLeft: 'auto' },
+        onClick: () => { setShowForm(!showForm); setFormErr(''); if (!showForm && draft.mode === 'db') setTimeout(runDbScan, 300); }, disabled: !writer,
+      }, t('addSourceBtn')),
+      saveState === 'saved' ? React.createElement('span', { style: { ...small, color: '#22c55e' } }, t('saved')) : null,
     ),
+    formErr && !showForm ? React.createElement('div', { style: { marginTop: '6px', color: '#ef4444', fontSize: '12px' } }, formErr) : null,
     formCard,
     failed
-      ? React.createElement("div", { style: { ...card, borderStyle: "dashed", margin: "12px 0" } },
-          React.createElement("div", null, t("noIndex")),
-          React.createElement("div", { style: small }, t("noIndexHint")),
+      ? React.createElement('div', { style: { ...card, borderStyle: 'dashed', margin: '12px 0' } },
+          React.createElement('div', null, t('noIndex')),
+          React.createElement('div', { style: small }, t('noIndexHint')),
         )
       : sources.length === 0
-        ? React.createElement("div", { style: { ...card, borderStyle: "dashed", margin: "12px 0" } },
-            React.createElement("div", null, t("noSources")),
-            React.createElement("div", { style: small }, t("noSourcesHint")),
+        ? React.createElement('div', { style: { ...card, borderStyle: 'dashed', margin: '12px 0' } },
+            React.createElement('div', null, t('noSources')),
+            React.createElement('div', { style: small }, t('noSourcesHint')),
           )
         : [
-            React.createElement("div", { key: "layout", style: { display: "grid", gridTemplateColumns: "minmax(260px, 340px) 1fr", gap: "16px", marginTop: "8px" } },
-              // 左列：源清单（个人/公共分组）
-              React.createElement("div", null,
-                sourceGroup(t("personalGroup"), personal, "#3b82f6"),
-                sourceGroup(t("sharedGroup"), shared, "#22c55e"),
+            React.createElement('div', { key: 'layout', style: { display: 'grid', gridTemplateColumns: 'minmax(260px, 340px) 1fr', gap: '16px', marginTop: '8px' } },
+              React.createElement('div', null,
+                sourceGroup(t('personalGroup'), personal, '#3b82f6'),
+                sourceGroup(t('sharedGroup'), shared, '#22c55e'),
               ),
-              // 右列：表清单 + 档案
-              React.createElement("div", null,
+              React.createElement('div', null,
                 activeSrc
                   ? [
-                      React.createElement("div", { key: "tables-label", style: groupLabel }, (activeSrc.name || activeSrc.id) + " · " + activeTables.length + " " + t("tablesCount")),
-                      activeTables.length > 0 ? activeTables.map(tableRow) : React.createElement("div", { key: "no-tbl", style: { ...card, borderStyle: "dashed" } }, t("emptyProfile")),
+                      React.createElement('div', { key: 'tables-label', style: groupLabel }, (activeSrc.name || activeSrc.id) + ' · ' + activeTables.length + ' ' + t('tablesCount')),
+                      activeTables.length > 0 ? activeTables.map(tableRow) : React.createElement('div', { key: 'no-tbl', style: { ...card, borderStyle: 'dashed', cursor: 'default' } }, '该源还没有已建档的表。点击下面按钮探查表结构：'),
+                      React.createElement('div', { key: 'scan-tbls', style: { marginTop: '8px' } },
+                        React.createElement('button', { className: 'dv-btn', onClick: () => scanTables(activeSrc.id) }, '扫描该源的表')),
                       profileView,
                     ]
-                  : React.createElement("div", { key: "idle-hint", style: { ...small, padding: "12px 4px" } }, "←"),
+                  : React.createElement('div', { key: 'idle-hint', style: { ...small, padding: '12px 4px' } }, '← 点击左侧数据源查看表与档案'),
               ),
             ),
-            React.createElement("div", { key: "agent", style: { ...small, marginTop: "18px", padding: "8px 10px", border: "1px dashed rgba(127,127,127,0.3)", borderRadius: "8px" } }, t("agentHint")),
+            React.createElement('div', { key: 'agent', style: { ...small, marginTop: '18px', padding: '8px 10px', border: '1px dashed rgba(127,127,127,0.3)', borderRadius: '8px' } }, t('agentHint')),
           ],
-  );
-}
-
-// ---- @ 引用浮层（composer input.overlay；session 级标准注入 useInput/inputActions）----
-function detectAtToken(draft) {
-  if (typeof draft !== "string") return null;
-  const m = draft.match(/(^|\s)@([A-Za-z0-9_.-]*)$/u);
-  if (!m) return null;
-  return { word: m[2], start: draft.length - m[2].length - 1 };
-}
-
-function score(entry, word) {
-  if (!word) return 1;
-  const w = word.toLowerCase();
-  const hay = (entry.displayName + " " + entry.tableId + " " + entry.sourceId + " " + (entry.tags || []).join(" ")).toLowerCase();
-  if (entry.displayName && entry.displayName.toLowerCase().startsWith(w)) return 3;
-  if (entry.tableId.toLowerCase().startsWith(w)) return 3;
-  if (hay.includes(w)) return 2;
-  return 0;
-}
-
-function buildCandidates(index, word) {
-  const tables = (index && Array.isArray(index.tables)) ? index.tables : [];
-  const sources = (index && Array.isArray(index.sources)) ? index.sources : [];
-  const tableEntries = tables
-    .map((x) => ({ ...x, insert: "@" + x.sourceId + "." + x.tableId + " ", kind: "table" }))
-    .map((x) => ({ ...x, s: score(x, word) }))
-    .filter((x) => x.s > 0);
-  const matchedSourceIds = new Set(tableEntries.map((x) => x.sourceId));
-  const sourceEntries = sources
-    .filter((s) => !matchedSourceIds.has(s.id))
-    .map((s) => ({ ...s, displayName: s.name, tableId: "", tags: [], insert: "@" + s.id + ".", kind: "source" }))
-    .map((x) => ({ ...x, s: score(x, word) }))
-    .filter((x) => x.s > 0);
-  const all = tableEntries.concat(sourceEntries).sort((a, b) => b.s - a.s);
-  const cap = 20;
-  return { personal: all.filter((x) => x.visibility !== "shared").slice(0, cap), shared: all.filter((x) => x.visibility === "shared").slice(0, cap) };
-}
-
-function DataVoicePopup(props, ctx) {
-  try { window.__DV_POPUP_DEBUG__ = { called: true, propKeys: props ? Object.keys(props).slice(0, 20) : null, hasUseInput: !!(props && typeof props.useInput === 'function'), hasInputActions: !!(props && props.inputActions) }; } catch (e) { try { window.__DV_POPUP_DEBUG__ = { err: String(e) }; } catch { } }
-  const t = ctx.locale.bind(NS);
-  const [open, setOpen] = React.useState(false);
-  const [index, setIndex] = React.useState(null);
-  const [failed, setFailed] = React.useState(false);
-  const useInput = props && typeof props.useInput === "function" ? props.useInput : null;
-  const inputActions = props && props.inputActions;
-  const draftVal = useInput ? useInput((s) => (s && typeof s.draft === "string" ? s.draft : "")) : "";
-
-  React.useEffect(() => {
-    let alive = true;
-    const load = () => loadIndex(ctx).then((idx) => { if (alive) { setIndex(idx); setFailed(idx === null); } });
-    load();
-    const timer = setInterval(load, POLL_MS);
-    return () => { alive = false; clearInterval(timer); };
-  }, [ctx]);
-
-  React.useEffect(() => { setOpen(detectAtToken(draftVal) !== null); }, [draftVal]);
-  React.useEffect(() => {
-    if (!open) return undefined;
-    const onKey = (e) => { if (e.key === "Escape") setOpen(false); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open]);
-
-  if (!open) return null;
-  const token = detectAtToken(draftVal);
-  if (!token) return null;
-  const { personal, shared } = buildCandidates(index, token.word);
-
-  const pick = (entry) => {
-    try {
-      if (inputActions && typeof inputActions.setDraft === "function") {
-        inputActions.setDraft(draftVal.slice(0, token.start) + entry.insert);
-      }
-    } catch { /* 提交锁定等场景：保持原状 */ }
-    setOpen(false);
-  };
-
-  const row = (entry, color) => React.createElement("div", {
-    key: entry.kind + ":" + entry.sourceId + ":" + entry.tableId,
-    style: { display: "flex", alignItems: "center", gap: "8px", padding: "6px 10px", cursor: "pointer", borderRadius: "6px", fontSize: "13px" },
-    onMouseDown: (e) => { e.preventDefault(); pick(entry); },
-    title: t("insertHint"),
-  },
-    React.createElement("span", { style: { width: "8px", height: "8px", borderRadius: "50%", background: color, flexShrink: 0 } }),
-    React.createElement("span", { style: { fontWeight: 500 } }, entry.displayName || entry.tableId || entry.sourceId),
-    React.createElement("span", { style: { opacity: 0.55, fontSize: "12px" } }, entry.kind === "table" ? "@" + entry.sourceId + "." + entry.tableId : "@" + entry.sourceId + ".…"),
-    (entry.tags || []).slice(0, 3).map((tag) => React.createElement("span", { key: tag, style: { fontSize: "11px", border: "1px solid currentColor", borderRadius: "8px", padding: "0 6px", opacity: 0.7 } }, tag)),
-  );
-
-  const rows = [];
-  if (personal.length > 0) {
-    rows.push(React.createElement("div", { key: "gp", style: { fontSize: "11px", opacity: 0.6, padding: "6px 10px 2px" } }, t("personalGroup")));
-    personal.forEach((x) => rows.push(row(x, "#3b82f6")));
-  }
-  if (shared.length > 0) {
-    rows.push(React.createElement("div", { key: "gs", style: { fontSize: "11px", opacity: 0.6, padding: "6px 10px 2px" } }, t("sharedGroup")));
-    shared.forEach((x) => rows.push(row(x, "#22c55e")));
-  }
-  const body = rows.length > 0 ? rows : [React.createElement("div", { key: "none", style: { padding: "8px 10px", fontSize: "12px", opacity: 0.7 } }, failed || !index ? t("loadFail") : t("noMatch"))];
-
-  return React.createElement("div", {
-    style: {
-      position: "fixed", bottom: "140px", left: "50%", transform: "translateX(-50%)",
-      minWidth: "320px", maxWidth: "520px", maxHeight: "280px", overflowY: "auto",
-      background: "var(--dsh-bg, #ffffff)", color: "inherit",
-      border: "1px solid rgba(127,127,127,0.35)", borderRadius: "10px",
-      boxShadow: "0 8px 24px rgba(0,0,0,0.18)", padding: "6px", zIndex: 1000,
-    },
-    onMouseDown: (e) => e.preventDefault(),
-  },
-    React.createElement("div", { style: { fontSize: "11px", opacity: 0.6, padding: "4px 10px 0" } }, t("panelTitle") + " · " + PACKAGE),
-    body,
   );
 }
 
@@ -783,6 +764,16 @@ function apply(ctx) {
       ".dv-seg{padding:6px 14px;border-radius:8px;border:1px solid rgba(127,127,127,0.35);background:transparent;color:inherit;font:inherit;font-size:13px;cursor:pointer}",
       ".dv-seg:hover{background:rgba(127,127,127,0.08)}",
       ".dv-seg-on{border-color:#3b82f6;color:#3b82f6;background:rgba(59,130,246,0.08);font-weight:600}",
+      ".dv-modes{display:inline-flex;gap:4px;padding:4px;border-radius:10px;background:rgba(127,127,127,0.1)}",
+      ".dv-mode{padding:6px 16px;border-radius:8px;border:0;background:transparent;color:inherit;font:inherit;font-size:13px;cursor:pointer;opacity:0.8}",
+      ".dv-mode-on{background:var(--dsh-bg,#fff);color:#3b82f6;font-weight:600;opacity:1;box-shadow:0 1px 3px rgba(0,0,0,0.12)}",
+      ".dv-pill{font-size:11px;border:1px solid rgba(127,127,127,0.35);border-radius:10px;padding:0 7px;opacity:0.8;line-height:18px;white-space:nowrap}",
+      ".dv-tag{display:inline-flex;align-items:center;padding:3px 11px;border-radius:14px;border:1px solid rgba(127,127,127,0.35);background:transparent;color:inherit;font:inherit;font-size:12px;cursor:pointer}",
+      ".dv-tag:hover{border-color:#3b82f6;color:#3b82f6}",
+      ".dv-tag-on{border-color:#3b82f6;background:rgba(59,130,246,0.12);color:#3b82f6;font-weight:600}",
+      ".dv-db-item{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:10px;border:1px solid rgba(127,127,127,0.22);margin-bottom:6px;cursor:pointer}",
+      ".dv-db-item:hover{background:rgba(127,127,127,0.06)}",
+      ".dv-db-item-on{border-color:#3b82f6;background:rgba(59,130,246,0.07)}",
     ].join("\n");
     document.head.appendChild(style);
     return () => style.remove();
@@ -808,7 +799,7 @@ function apply(ctx) {
   // 面板内容（main 槽 keyed = PANEL_ID；无 Session 绑定）
   safeSlots("main", () => ({
     name: "main", key: PANEL_ID, locale: NS,
-  }), (props) => DataVoicePanel(ctx, writer));
+  }), (props) => DataVoicePanel(ctx, writer, props && props.renderFactorySlot));
 
   // @ 引用：接入宿主原生 inputTriggers（菜单/键盘导航/chip 插入全部由 DSH 原生渲染）
   try {
@@ -825,7 +816,6 @@ function apply(ctx) {
     try { ctx?.logger?.warn?.("[data-voice] client apply 失败: " + (error && error.message)); } catch { }
   }
 }
-
 		exports.apply = apply;
 		exports.inject = inject;
 		return module.exports;

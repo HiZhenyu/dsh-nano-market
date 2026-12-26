@@ -3,6 +3,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { stat } from 'node:fs/promises';
 import type { SourceConfig } from './types.js';
+import { pgAdapter } from './adapters/pg.js';
 
 export interface ProbeResult {
   ok: boolean;
@@ -37,6 +38,14 @@ export async function probeSource(cfg: SourceConfig): Promise<ProbeResult> {
         return { ok: true, detail: '只读连接成功: ' + dbPath };
       } catch (error) {
         return { ok: false, detail: '只读连接失败（文件缺失或不是 SQLite 库）: ' + (error as Error).message };
+      }
+    }
+    case 'pg': {
+      try {
+        const tables = await pgAdapter.listTables(cfg);
+        return { ok: true, detail: 'PostgreSQL 连接成功，共 ' + tables.length + ' 张表' };
+      } catch (error) {
+        return { ok: false, detail: (error as Error).message };
       }
     }
     default:
