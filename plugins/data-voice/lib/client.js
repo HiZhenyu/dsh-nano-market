@@ -212,6 +212,12 @@ function createSourcesWriter(ctx) {
     async refreshTable(sourceId, tableId) {
       await settings.update("data-voice", { probeSourceId: sourceId, probeTableKey: sourceId + "||" + tableId, probeNonce: Date.now() }, undefined);
     },
+    async fsAction(action, param, nonceOverride) {
+      const nonce = nonceOverride || Date.now();
+      const patch = { fsAction: action, fsParam: param || '', fsNonce: nonce };
+      await settings.update('data-voice', patch, undefined);
+      return nonce;
+    },
     async resolveLink(url) {
       const nonce = Date.now();
       await settings.update("data-voice", { resolveUrl: url, resolveNonce: nonce }, undefined);
@@ -279,6 +285,8 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const [linkMeta, setLinkMeta] = React.useState(null);
   const [linkResolving, setLinkResolving] = React.useState(false);
   const [linkExpectNonce, setLinkExpectNonce] = React.useState(0);
+  const [fsBusy, setFsBusy] = React.useState(false);
+  const lastLinkKeyRef = React.useRef('');
   const linkTimerRef = React.useRef(null);
 
   const PRESET_TAGS = ['订单', '客户', '财务', '商品', '营销', '供应链', '运营', '用户', '人力', '风控'];
@@ -373,9 +381,22 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   }, [linkResolving, ctx]);
   React.useEffect(() => {
     const res = index && index.linkResolution;
-    if (!res || !linkExpectNonce || res.nonce !== linkExpectNonce) return;
+    if (!res) return;
+    if (res.created && res.url) {
+      const k = "created:" + res.url;
+      if (lastLinkKeyRef.current === k) return;
+      lastLinkKeyRef.current = k;
+      setLinkResolving(false); setLinkMeta(res);
+      setDraft((prev) => ({ ...prev, mode: "link", url: res.url, kind: res.kind || "lark-base", ...fillName(res.title || "新建飞书表格", { ...prev, name: "" }) }));
+      return;
+    }
+    const urlMatches = draft.mode === "link" && res.url && draft.url.trim() === res.url && (!linkMeta || !linkMeta.ok);
+    if (!urlMatches && (!linkExpectNonce || res.nonce !== linkExpectNonce)) return;
+    const k = "url:" + res.url + ":" + res.nonce;
+    if (lastLinkKeyRef.current === k) return;
+    lastLinkKeyRef.current = k;
     setLinkResolving(false);
-    if (res.ok) setDraft((prev) => ({ ...prev, kind: res.kind || prev.kind, ...fillName(res.title || prev.name || '数据源', prev) }));
+    if (res.ok) setDraft((prev) => ({ ...prev, kind: res.kind || prev.kind, ...fillName(res.title || prev.name || "数据源", prev) }));
     setLinkMeta(res);
   }, [index && index.linkResolution, linkExpectNonce, draft.mode]);
   React.useEffect(() => () => { if (linkTimerRef.current) clearTimeout(linkTimerRef.current); }, []);
@@ -576,17 +597,81 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       : React.createElement('div', { style: { padding: '16px 12px', textAlign: 'center', color: 'var(--dsw-alias-label-tertiary)', fontSize: '12px' } },
           scanning ? '正在扫描本机数据库…' : '暂未自动发现数据库，点右上角「重新扫描」再试一次'),
   );
-  const linkStatusView = draft.mode === 'link' ? (
+  const fs = index && index.feishuSetup ? index.feishuSetup : null;
+  const runFs = async (action, param) => {
+    if (!writer || !writer.fsAction) return;
+    try {
+      const nonce = await writer.fsAction(action, param || "");
+      if (action === "auth" && param) { setLinkExpectNonce(0); setLinkMeta(null); }
+      setFsBusy(true);
+      [1200, 3000, 6000].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
+      setTimeout(() => setFsBusy(false), 8000);
+    } catch (e) { setFsBusy(false); }
+  };
+  const fsActiveStatus = fs && ["checking", "installing-cli", "authorizing", "config-init", "creating"].includes(fs.status);
+  React.useEffect(() => {
+    if (!showForm || draft.mode !== "link") return undefined;
+    const t3 = setInterval(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, 1300);
+    return () => clearInterval(t3);
+  }, [showForm, draft.mode, ctx]);
+
+  const isFeishuLink = (draft.url || "").toLowerCase().includes("feishu") || (draft.url || "").toLowerCase().includes("lark");
+  const showFsCard = isFeishuLink || fsBusy || fsActiveStatus || (fs && fs.status === "authorizing") || (fs && fs.createdUrl);
+  const renderQr = (dataUrl) => dataUrl ? React.createElement("img", { src: dataUrl, alt: "飞书授权二维码", style: { width: 132, height: 132, borderRadius: 8, border: "1px solid var(--dsw-alias-border-l1)", flexShrink: 0 } }) : null;
+  const primaryLink = (href, label) => React.createElement("a", { className: "dv-primary-btn", href, target: "_blank", rel: "noreferrer", style: { display: "inline-block", textDecoration: "none", fontSize: "12px", padding: "6px 12px" } }, label);
+
+  const feishuCard = showFsCard && fs ? React.createElement("div", { className: "dv-clean-card", style: { marginTop: "10px", padding: "13px 14px", background: "var(--dsw-alias-bg-layer-2, #f8fafc)", borderRadius: "12px" } },
+    (fs.status === "need-cli" || fs.status === "error") ? React.createElement("div", null,
+      React.createElement("div", { style: { fontSize: "13px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "使用飞书数据源需要 lark-cli"),
+      React.createElement("div", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)", marginTop: "4px" } }, fs.message || "飞书官方命令行工具"),
+      fs.detail ? React.createElement("div", { style: { ...small, marginTop: "3px" } }, fs.detail) : null,
+      React.createElement("div", { style: { marginTop: "10px" } }, React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runFs("install-cli") }, "一键安装 lark-cli"))
+    ) : fs.status === "installing-cli" ? React.createElement("div", { style: { fontSize: "12.5px", color: "#3b82f6" } },
+        "⟳ " + (fs.message || "正在安装 lark-cli…"),
+        React.createElement("div", { style: { ...small, marginTop: "4px" } }, fs.detail || "")
+      ) : fs.status === "need-app-config" ? React.createElement("div", null,
+        React.createElement("div", { style: { fontSize: "13px", fontWeight: 600 } }, "一键配置飞书应用"),
+        React.createElement("div", { style: { ...small, marginTop: "4px" } }, fs.message + "——点下方按钮自动创建，无需手动填密钥"),
+        React.createElement("div", { style: { marginTop: "10px" } }, React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runFs("config-init") }, "一键创建并配置飞书应用"))
+      ) : fs.status === "config-init" ? React.createElement("div", { style: { display: "flex", gap: "14px", alignItems: "center" } },
+          renderQr(fs.qrDataUrl),
+          React.createElement("div", null,
+            React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600 } }, fs.message || "请完成飞书应用配置"),
+            fs.verificationUrl ? React.createElement("div", { style: { marginTop: "8px" } }, primaryLink(fs.verificationUrl, "在浏览器中打开确认")) : null,
+            React.createElement("div", { style: { ...small, marginTop: "6px" } }, fs.detail || "完成后自动进入登录授权")
+          )
+        ) : fs.status === "authorizing" ? React.createElement("div", { style: { display: "flex", gap: "14px", alignItems: "center" } },
+            renderQr(fs.qrDataUrl),
+            React.createElement("div", null,
+              React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, fs.qrDataUrl ? fs.message : "正在生成授权二维码…"),
+              fs.verificationUrl ? React.createElement("div", { style: { marginTop: "8px" } }, primaryLink(fs.verificationUrl, "在浏览器中授权")) : null,
+              React.createElement("div", { style: { ...small, marginTop: "6px" } }, fs.detail || "")
+            )
+          ) : fs.status === "need-user-auth" ? React.createElement("div", null,
+            React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 500, color: "var(--dsw-alias-label-primary)" } }, fs.message),
+            fs.detail ? React.createElement("div", { style: { ...small, marginTop: "3px" } }, fs.detail) : null,
+            React.createElement("div", { style: { display: "flex", gap: "8px", alignItems: "center", marginTop: "10px", flexWrap: "wrap" } },
+              React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runFs("auth", isFeishuLink ? draft.url.trim() : "") }, "一键授权飞书"),
+              React.createElement("button", { type: "button", className: "dv-link-btn", onClick: () => runFs("create-base") }, "没有表格？新建一个飞书多维表")
+            )
+          ) : React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", fontSize: "12px" } },
+            React.createElement("span", { style: { color: fs.status === "creating" ? "#3b82f6" : "#16a34a" } }, fs.status === "creating" ? ("⟳ " + fs.message) : ("✓ " + (fs.message || "飞书已就绪"))),
+            React.createElement("button", { type: "button", className: "dv-link-btn", style: { marginLeft: "auto" }, onClick: () => runFs("create-base") }, "＋ 新建飞书表格")
+          )
+  ) : null;
+
+  const linkStatusView = draft.mode === "link" ? (
     linkResolving && !linkMeta
-      ? React.createElement('div', { style: { marginTop: '8px', fontSize: '12px', color: '#3b82f6' } }, '⟳ 正在识别链接并拉取标题…')
+      ? React.createElement("div", { style: { marginTop: "8px", fontSize: "12px", color: "#3b82f6" } }, "⟳ 正在识别链接并拉取标题…")
       : linkMeta && linkMeta.ok
-        ? React.createElement('div', { style: { marginTop: '8px', padding: '9px 12px', borderRadius: '10px', background: 'rgba(34,197,94,0.08)', fontSize: '12px' } },
-            React.createElement('div', { style: { fontWeight: 600, color: '#16a34a' } }, '✓ ' + (linkMeta.typeLabel || '') + ' · ' + (linkMeta.title || '')),
-            linkMeta.tableCount !== undefined ? React.createElement('div', { style: { opacity: 0.8, marginTop: '3px', color: 'var(--dsw-alias-label-secondary)' } }, '共 ' + linkMeta.tableCount + ' 张表' + (linkMeta.previewTables && linkMeta.previewTables.length ? '：' + linkMeta.previewTables.join('、') : '')) : null)
+        ? React.createElement("div", { style: { marginTop: "8px", padding: "9px 12px", borderRadius: "10px", background: "rgba(34,197,94,0.08)", fontSize: "12px" } },
+            React.createElement("div", { style: { fontWeight: 600, color: "#16a34a" } }, "✓ " + (linkMeta.typeLabel || "") + " · " + (linkMeta.title || "")),
+            linkMeta.tableCount !== undefined ? React.createElement("div", { style: { opacity: 0.8, marginTop: "3px", color: "var(--dsw-alias-label-secondary)" } }, "共 " + linkMeta.tableCount + " 张表" + (linkMeta.previewTables && linkMeta.previewTables.length ? "：" + linkMeta.previewTables.join("、") : "")) : null)
         : linkMeta && !linkMeta.ok
-          ? React.createElement('div', { style: { marginTop: '8px', padding: '9px 12px', borderRadius: '10px', background: 'rgba(245,158,11,0.10)', fontSize: '12px', lineHeight: 1.6 } },
-              React.createElement('div', null, linkMeta.error || '未能识别链接'),
-              React.createElement('div', { style: { marginTop: '6px' } }, React.createElement(Btn, { variant: 'outline', size: 'sm', onClick: () => triggerLinkResolve(draft.url) }, '重新拉取')))
+          ? React.createElement("div", { style: { marginTop: "8px", padding: "9px 12px", borderRadius: "10px", background: "rgba(245,158,11,0.10)", fontSize: "12px", lineHeight: 1.6 } },
+              React.createElement("div", { style: { wordBreak: "break-word" } }, linkMeta.error || "未能识别链接"),
+              React.createElement("div", { style: { marginTop: "6px" } }, React.createElement("button", { type: "button", className: "dv-link-btn", onClick: () => triggerLinkResolve(draft.url) }, "重新拉取"))
+          )
           : null
   ) : null;
 
@@ -608,9 +693,13 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       React.createElement('div', { style: { marginBottom: '0', paddingBottom: '0' } }, React.createElement(Btn, { variant: 'outline', style: { height: '34px', marginBottom: '1px' }, onClick: () => setPickOpen(true) }, '📂 选择…')),
     ) : null,
     draft.mode === 'db' ? dbPickerView : null,
-    draft.mode === 'link' ? React.createElement('div', null,
-      field('粘贴链接（飞书 wiki / base / sheets 或 Google Sheets）', 'url', 'https://…', onLinkUrlChange),
-      linkStatusView) : null,
+    draft.mode === "link" ? React.createElement("div", null,
+      field("粘贴链接（飞书 wiki / base / sheets 或 Google Sheets）", "url", "https://…", onLinkUrlChange),
+      linkStatusView,
+      feishuCard,
+      !showFsCard ? React.createElement("div", { style: { display: "flex", gap: "10px", marginTop: "8px", alignItems: "center" } },
+        React.createElement("button", { type: "button", className: "dv-link-btn", onClick: () => runFs("auth") }, fs && fs.status === "ready" ? "已授权 ✓ · 重新授权" : "一键授权飞书"),
+        React.createElement("button", { type: "button", className: "dv-link-btn", style: { color: "var(--dsw-alias-label-secondary)" }, onClick: () => runFs("create-base") }, "＋ 新建一个飞书表格")) : null) : null,
     field('显示名（留空自动使用文件 / 文档名）', 'name', '自动带出名称，可修改'),
     React.createElement('div', { style: { marginTop: '12px' } },
       React.createElement('div', { style: { fontSize: '12px', fontWeight: 500, color: 'var(--dsw-alias-label-secondary, #64748b)', marginBottom: '6px' } }, '可见范围'),

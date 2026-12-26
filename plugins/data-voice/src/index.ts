@@ -16,6 +16,7 @@ import { registerDataVoiceTools, probeSourceTables, refreshSourceTables, refresh
 import { writeIndexSnapshots } from "./snapshot.js";
 import { discoverLocalDatabases, type DbCandidate } from "./db-discovery.js";
 import { resolveLinkInfo, type LinkResolution } from "./adapters/remote-links.js";
+import { createFeishuSetup, type FeishuSetupState } from "./feishu-setup.js";
 
 // configEditor：源注册表写回宿主配置的必经服务（未声明 inject 则 ctx.configEditor 为 undefined）
 export const inject = ["tools", "workspaceRegistry", "configEditor"];
@@ -48,6 +49,10 @@ export const Config = z.object({
   resolveNonce: z.number().default(0).volatile(),
   // 非空（sourceId||tableId）时单表刷新 schema；为空则刷新整个源的表结构
   probeTableKey: z.string().default('').volatile(),
+  // 面板内飞书一站式引导（安装 lark-cli / 扫码授权 / 初始化应用 / 新建多维表）触发字段
+  fsAction: z.string().default('').volatile(),
+  fsNonce: z.number().default(0).volatile(),
+  fsParam: z.string().default('').volatile(),
 });
 
 // 宿主 configEditor 值可能是 volatile 包装（cosmokit）：归一为普通值再读（connect-lark plainConfig 同款）。
@@ -86,6 +91,8 @@ export { demoAdapter } from "./adapters/demo.js";
 export { sqliteAdapter } from "./adapters/sqlite.js";
 export { pgAdapter, parseCsv as parsePgCsv } from "./adapters/pg.js";
 export { discoverLocalDatabases, ensureLocalPgCluster } from "./db-discovery.js";
+export { createFeishuSetup } from "./feishu-setup.js";
+export type { FeishuSetupState } from "./feishu-setup.js";
 export { resolveLinkInfo, parseDataLink, resolveLarkLink, normalizeLarkValue, matrixToSchema, matrixToRows, larkBaseAdapter, larkSheetAdapter, gwsSheetAdapter } from "./adapters/remote-links.js";
 export { probeSource } from "./probes.js";
 export type { ProbeResult } from "./probes.js";
@@ -149,11 +156,12 @@ export function apply(ctx: any, config: any = {}) {
   // （workspaceRegistry.list() 实时取；老宿主缺该服务时降级仅写数据目录）
   let dbCandidates: DbCandidate[] = [];
   let linkResolution: LinkResolution | null = null;
+  let feishuSetupState: FeishuSetupState | null = null;
   const workspaceRoots = (): string[] => {
     try { return Array.from(new Set((ctx.workspaceRegistry?.list?.() ?? []).map((w: { path: string }) => String(w.path)))); } catch { return []; }
   };
   const sync = async () => {
-    await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution);
+    await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState);
   };
   const toolDisposer = registerDataVoiceTools(ctx, { store, tenant: plain.activeTenant, sync });
   void sync().catch(() => {}); // 装配即刷一次快照（best effort）
@@ -199,6 +207,16 @@ export function apply(ctx: any, config: any = {}) {
       if (targets.length) await sync();
     } catch { /* best effort */ } finally { probing = false; }
   };
+  const fsSetup = createFeishuSetup({
+    dataDir: store.dataDir,
+    publish: async (s) => { feishuSetupState = s; await sync(); },
+    onResolvedLink: async (res) => {
+      linkResolution = { ...res, nonce: Number(readField('resolveNonce') || Date.now()) };
+      await sync();
+    },
+  });
+  let lastFsNonce = Number(readField('fsNonce') || 0);
+  const initFsTimer = setTimeout(() => { void fsSetup.check().catch(() => {}); }, 1800);
   let lastResolveNonce = Number(readField('resolveNonce') || 0);
   const runLinkResolve = async () => {
     const url = String(readField('resolveUrl') || '').trim();
@@ -208,6 +226,9 @@ export function apply(ctx: any, config: any = {}) {
     if (nonce !== Number(readField('resolveNonce') || 0)) return; // 期间用户又改链接了，丢弃旧结果
     linkResolution = { ...res, nonce };
     await sync();
+    if (!res.ok && (url.toLowerCase().includes('feishu') || url.toLowerCase().includes('lark'))) {
+      await fsSetup.check(false).catch(() => {}); // 不覆盖正在进行的授权
+    }
   };
   let lastScanNonce = readScanNonce();
   let scanning = false;
@@ -231,6 +252,13 @@ export function apply(ctx: any, config: any = {}) {
       try {
         const off = ctx.on(ev, (...args: unknown[]) => {
           if (ev === 'settings/document-updated' && args[0] !== undefined && String(args[0]) !== 'data-voice') return;
+          const fsN = Number(readField('fsNonce') || 0);
+          if (fsN !== lastFsNonce) {
+            lastFsNonce = fsN;
+            const act = String(readField('fsAction') || '');
+            const prm = String(readField('fsParam') || '');
+            if (act) setTimeout(() => { void fsSetup.handle(act, prm).catch(() => {}); }, 80);
+          }
           const rNonce = Number(readField('resolveNonce') || 0);
           if (rNonce !== lastResolveNonce) {
             lastResolveNonce = rNonce;
@@ -262,6 +290,7 @@ export function apply(ctx: any, config: any = {}) {
     // store 的写链是进程级 globalThis 链，随进程退场，无需显式清理。
     disposed = true;
     clearTimeout(initTimer);
+    clearTimeout(initFsTimer);
     toolDisposer();
     if (syncTimer) clearTimeout(syncTimer);
     for (const off of unsubs) { try { off(); } catch { /* ignore */ } }

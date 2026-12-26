@@ -26,9 +26,14 @@ async function runCliJson(cli: string, args: string[], timeoutMs = 30000): Promi
     const { stdout } = await execFileP(cli, args, { timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024 });
     return JSON.parse(stdout);
   } catch (e) {
-    const ex = e as { stdout?: string; message?: string };
-    if (ex.stdout) { try { return JSON.parse(ex.stdout); } catch { } }
-    throw new DataVoiceError('cli-error', cli + ' 执行失败: ' + String(ex.message || e).slice(0, 240));
+    const ex = e as { stdout?: string; stderr?: string; message?: string };
+    for (const raw of [ex.stdout, ex.stderr, ex.message]) {
+      if (!raw) continue;
+      try { return JSON.parse(raw); } catch { }
+      const i = raw.indexOf('{'); const j = raw.lastIndexOf('}');
+      if (i >= 0 && j > i) { try { return JSON.parse(raw.slice(i, j + 1)); } catch { } }
+    }
+    throw new DataVoiceError('cli-error', cli + ' 执行失败: ' + String(ex.stderr || ex.message || e).slice(0, 200));
   }
 }
 
@@ -42,8 +47,7 @@ function mapLarkError(errObj: any, rawCode?: number): DataVoiceError {
     return new DataVoiceError('lark-auth', '飞书凭证不可用：user 身份未登录且 bot token 获取失败（' + msg + '）');
   }
   if (type === 'permission' || sub === 'permission_denied' || code === 131005 || code === 91403 || code === 99991672 || code === 1254036 || msg.includes('permission') || msg.includes('forbidden')) {
-    const consoleUrl = errObj?.console_url ? '；后台开通权限：' + String(errObj.console_url) : '';
-    const hint = '飞书暂无该文档访问权限。两种解决方式任选：① 在飞书中打开该文档 → 右上角「···」→ 更多 → 添加文档应用，添加本机器人；② 完成飞书用户身份授权（授权后按你的个人权限读取）。也可把下方链接交给负责人开通应用 scope' + consoleUrl; // eslint-disable-line
+    const hint = '暂时读不到这篇飞书文档：可在下方「一键授权飞书」后重试，或把文档分享给你的飞书应用机器人';
     return new DataVoiceError('lark-permission', hint + '（接口原始信息：' + msg.slice(0, 80) + '）');
   }
   return new DataVoiceError('lark-api', '飞书接口错误' + (code ? '(' + code + ')' : '') + ': ' + msg.slice(0, 200));
@@ -436,7 +440,7 @@ const gwsSheetAdapter: DataAdapter = {
 
 // ---- 粘贴链接自动识别（标题 + 真实类型 + 表预览），供面板回填显示名 ----
 export interface LinkResolution {
-  url: string; nonce?: number; ok: boolean; kind?: SourceKind; title?: string; typeLabel?: string;
+  url: string; nonce?: number; created?: boolean; ok: boolean; kind?: SourceKind; title?: string; typeLabel?: string;
   tableCount?: number; previewTables?: string[]; appToken?: string; spreadsheetToken?: string;
   error?: string;
 }
