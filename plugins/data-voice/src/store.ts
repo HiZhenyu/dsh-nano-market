@@ -56,6 +56,7 @@ function emitYaml(doc: ProfileDoc): string {
   const out: string[] = [];
   out.push('source: ' + JSON.stringify(doc.source));
   out.push('table: ' + JSON.stringify(doc.table));
+  if (doc.displayName !== undefined) out.push('displayName: ' + JSON.stringify(doc.displayName));
   out.push('updatedAt: ' + JSON.stringify(doc.updatedAt));
   const snap = doc.schemaSnapshot;
   if (snap) {
@@ -234,6 +235,7 @@ function normalizeDoc(raw: unknown): ProfileDoc {
   return {
     source: src,
     table: tbl,
+    ...(typeof o.displayName === 'string' && o.displayName !== '' ? { displayName: o.displayName } : {}),
     updatedAt: typeof o.updatedAt === 'string' ? o.updatedAt : String(o.updatedAt ?? ''),
     ...(normalizeSnapshot(o.schemaSnapshot) ? { schemaSnapshot: normalizeSnapshot(o.schemaSnapshot) } : {}),
     tags: Array.isArray(tagsRaw) ? tagsRaw.map((t) => String(t)) : [],

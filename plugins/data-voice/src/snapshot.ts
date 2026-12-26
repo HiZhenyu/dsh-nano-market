@@ -53,7 +53,7 @@ async function readAllProfiles(store: DataVoiceStore, tenant: string, sources: S
       out.push({
         sourceId: cfg.id, sourceName: cfg.name, kind: cfg.kind,
         visibility: cfg.visibility, owner: cfg.owner,
-        tableId, displayName: doc.table === tableId ? tableId : doc.table,
+        tableId, displayName: doc.displayName || (doc.table === tableId ? tableId : doc.table),
         tags: doc.tags, probedAt: doc.schemaSnapshot?.probedAt ?? doc.freshness ?? doc.updatedAt,
         columns: doc.schemaSnapshot?.columns,
       });

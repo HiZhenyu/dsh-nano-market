@@ -1,10 +1,10 @@
 import { createRequire } from "node:module";
 import z from "@deepseek-ai/schemastery";
 import { isVolatile } from "@deepseek-ai/cosmokit";
+import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { accessSync, constants, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import os, { homedir } from "node:os";
 import path from "node:path";
-import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -61,6 +61,7 @@ function emitYaml(doc) {
 	const out = [];
 	out.push("source: " + JSON.stringify(doc.source));
 	out.push("table: " + JSON.stringify(doc.table));
+	if (doc.displayName !== void 0) out.push("displayName: " + JSON.stringify(doc.displayName));
 	out.push("updatedAt: " + JSON.stringify(doc.updatedAt));
 	const snap = doc.schemaSnapshot;
 	if (snap) {
@@ -227,6 +228,7 @@ function normalizeDoc(raw) {
 	return {
 		source: src,
 		table: tbl,
+		...typeof o.displayName === "string" && o.displayName !== "" ? { displayName: o.displayName } : {},
 		updatedAt: typeof o.updatedAt === "string" ? o.updatedAt : String(o.updatedAt ?? ""),
 		...normalizeSnapshot(o.schemaSnapshot) ? { schemaSnapshot: normalizeSnapshot(o.schemaSnapshot) } : {},
 		tags: Array.isArray(tagsRaw) ? tagsRaw.map((t) => String(t)) : [],
@@ -1006,17 +1008,33 @@ const larkBaseAdapter = {
 		return out.slice(0, limit);
 	}
 };
+const isBlankCell = (v) => v === void 0 || v === null || typeof v === "string" && v.trim() === "";
+/** 有效列索引：剔除「表头为空且采样数据全空」的尾部/夹缝空列（飞书 A1:Z 固定范围会带回 26 列占位） */
+function effectiveColumnIndices(matrix) {
+	if (!Array.isArray(matrix) || !matrix.length) return [];
+	const header = matrix[0] || [];
+	const body = matrix.slice(1, 21);
+	const idxs = [];
+	for (let i = 0; i < header.length; i++) {
+		const hasHeader = !isBlankCell(header[i]);
+		const hasData = body.some((r) => Array.isArray(r) && !isBlankCell(r[i]));
+		if (hasHeader || hasData) idxs.push(i);
+	}
+	return idxs;
+}
 /** 二维数组（首行表头）→ ColumnSchema。 */
 function matrixToSchema(matrix, probedAt = (/* @__PURE__ */ new Date()).toISOString()) {
-	if (!Array.isArray(matrix) || !matrix.length) return {
+	const idxs = effectiveColumnIndices(matrix);
+	if (!idxs.length) return {
 		columns: [],
 		probedAt
 	};
-	const header = (matrix[0] || []).map((h, i) => String(h ?? "").trim() || "列" + (i + 1));
+	const header = matrix[0] || [];
 	const body = matrix.slice(1, 21);
 	return {
-		columns: header.map((name, i) => {
-			const vals = body.map((r) => Array.isArray(r) && r[i] !== void 0 && r[i] !== "" ? r[i] : null).filter((v) => v !== null);
+		columns: idxs.map((i) => {
+			const name = String(header[i] ?? "").trim() || "列" + (i + 1);
+			const vals = body.map((r) => Array.isArray(r) ? r[i] : void 0).filter((v) => !isBlankCell(v));
 			return {
 				name,
 				type: inferSimpleType(vals),
@@ -1029,14 +1047,15 @@ function matrixToSchema(matrix, probedAt = (/* @__PURE__ */ new Date()).toISOStr
 }
 function matrixToRows(matrix, limit) {
 	if (!Array.isArray(matrix) || matrix.length < 2) return [];
-	const header = (matrix[0] || []).map((h, i) => String(h ?? "").trim() || "列" + (i + 1));
+	const idxs = effectiveColumnIndices(matrix);
+	const header = matrix[0] || [];
 	const out = [];
 	for (const r of matrix.slice(1)) {
 		if (!Array.isArray(r)) continue;
-		if (r.every((c) => c === "" || c === null || c === void 0)) continue;
+		if (idxs.every((i) => isBlankCell(r[i]))) continue;
 		const o = {};
-		header.forEach((k, i) => {
-			o[k] = r[i] ?? null;
+		idxs.forEach((i) => {
+			o[String(header[i] ?? "").trim() || "列" + (i + 1)] = r[i] ?? null;
 		});
 		out.push(o);
 		if (out.length >= limit) break;
@@ -1821,7 +1840,7 @@ async function findSource(store, sourceId) {
 	return cfg;
 }
 /** 懒建档（§13 验收 3）：无档案表 → describeSchema + writeProfile（schemaSnapshot + tags=[]）。 */
-async function ensureProfile(store, tenant, cfg, tableId) {
+async function ensureProfile(store, tenant, cfg, tableId, displayName) {
 	const existing = await store.readProfile(tenant, cfg.id, tableId);
 	if (existing) return existing;
 	const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
@@ -1829,6 +1848,7 @@ async function ensureProfile(store, tenant, cfg, tableId) {
 	const doc = {
 		source: cfg.id,
 		table: tableId,
+		...displayName && displayName !== tableId ? { displayName } : {},
 		updatedAt: now,
 		schemaSnapshot: schema,
 		tags: [],
@@ -2028,6 +2048,7 @@ function createDataVoiceTools(deps) {
 				const doc = {
 					source: cfg.id,
 					table: tableId,
+					...existing?.displayName ? { displayName: existing.displayName } : {},
 					updatedAt: now,
 					schemaSnapshot: schema,
 					tags: existing?.tags ?? [],
@@ -2190,21 +2211,23 @@ async function probeSourceTables(store, tenant, sourceId, sync) {
 	let done = 0;
 	for (const ref of refs) {
 		if (done >= LIST_TABLES_LIMIT) break;
-		await ensureProfile(store, tenant, cfg, ref.tableId);
+		await ensureProfile(store, tenant, cfg, ref.tableId, ref.displayName);
 		done++;
 	}
 	await sync?.();
 	return done;
 }
 /** 刷新单表 schema 快照（标签/规则不动），供面板一键刷新与工具复用。 */
-async function refreshTableProfile(store, tenant, sourceId, tableId) {
+async function refreshTableProfile(store, tenant, sourceId, tableId, displayName) {
 	const cfg = await findSource(store, sourceId);
 	const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
 	const now = (/* @__PURE__ */ new Date()).toISOString();
 	const existing = await store.readProfile(tenant, cfg.id, tableId);
+	const dn = displayName || existing && existing.displayName;
 	const doc = {
 		source: cfg.id,
 		table: tableId,
+		...dn && dn !== tableId ? { displayName: dn } : {},
 		updatedAt: now,
 		schemaSnapshot: schema,
 		tags: existing ? existing.tags : [],
@@ -2221,8 +2244,8 @@ async function refreshSourceTables(store, tenant, sourceId, sync) {
 	let done = 0;
 	for (const ref of refs) {
 		if (done >= LIST_TABLES_LIMIT) break;
-		if (!await store.readProfile(tenant, cfg.id, ref.tableId).catch(() => null)) await ensureProfile(store, tenant, cfg, ref.tableId);
-		else await refreshTableProfile(store, tenant, cfg.id, ref.tableId).catch(() => void 0);
+		if (!await store.readProfile(tenant, cfg.id, ref.tableId).catch(() => null)) await ensureProfile(store, tenant, cfg, ref.tableId, ref.displayName);
+		else await refreshTableProfile(store, tenant, cfg.id, ref.tableId, ref.displayName).catch(() => void 0);
 		done++;
 	}
 	await sync?.();
@@ -2267,7 +2290,7 @@ async function readAllProfiles(store, tenant, sources) {
 				visibility: cfg.visibility,
 				owner: cfg.owner,
 				tableId,
-				displayName: doc.table === tableId ? tableId : doc.table,
+				displayName: doc.displayName || (doc.table === tableId ? tableId : doc.table),
 				tags: doc.tags,
 				probedAt: doc.schemaSnapshot?.probedAt ?? doc.freshness ?? doc.updatedAt,
 				columns: doc.schemaSnapshot?.columns
@@ -3100,37 +3123,77 @@ function apply(ctx, config = {}) {
 	};
 	let lastProbeNonce = Number(readField("probeNonce") || 0);
 	const seenSourceIds = /* @__PURE__ */ new Set();
-	let probing = false;
-	const runAutoProbe = async (explicitId, refreshExisting = false) => {
-		if (probing || disposed) return;
-		probing = true;
+	store.listSources().then((l) => {
+		for (const s of l) seenSourceIds.add(s.id);
+	}).catch(() => {});
+	let probingBg = false;
+	const manualInflight = /* @__PURE__ */ new Set();
+	const runManualProbe = async (targetId, tableKey) => {
+		if (disposed) return;
+		const scopeKey = tableKey.includes("||") ? tableKey : targetId;
+		if (!scopeKey || manualInflight.has(scopeKey)) return;
+		manualInflight.add(scopeKey);
 		try {
-			const singleKey = refreshExisting ? String(readField("probeTableKey") || "") : "";
-			if (singleKey.includes("||")) {
-				const parts = singleKey.split("||");
-				await refreshTableProfile(store, plain.activeTenant, parts[0], parts.slice(1).join("||"));
-				delete probeErrors[parts[0]];
-				await sync();
-				return;
-			}
+			if (tableKey.includes("||")) {
+				const parts = tableKey.split("||");
+				const sid = parts[0];
+				const tid = parts.slice(1).join("||");
+				await refreshTableProfile(store, plain.activeTenant, sid, tid);
+				delete probeErrors[sid];
+			} else if (targetId) {
+				await refreshSourceTables(store, plain.activeTenant, targetId, async () => {});
+				delete probeErrors[targetId];
+			} else return;
+		} catch (e) {
+			const sid = targetId || tableKey.split("||")[0];
+			if (sid) probeErrors[sid] = {
+				message: e?.message || String(e),
+				code: e?.code,
+				at: (/* @__PURE__ */ new Date()).toISOString()
+			};
+		} finally {
+			manualInflight.delete(scopeKey);
+			await sync().catch(() => {});
+		}
+	};
+	const runAutoProbe = async () => {
+		if (probingBg || disposed) return;
+		probingBg = true;
+		try {
 			const list = await store.listSources();
-			const targets = explicitId ? [explicitId] : list.filter((s) => !seenSourceIds.has(s.id)).map((s) => s.id);
-			for (const id of targets) seenSourceIds.add(id);
+			const rootDir = path.join(store.dataDir, "workspaces", plain.activeTenant, "sources");
+			const targets = [];
+			for (const s of list) {
+				if (!seenSourceIds.has(s.id)) {
+					seenSourceIds.add(s.id);
+					targets.push(s.id);
+					continue;
+				}
+				try {
+					if (!(await readdir(path.join(rootDir, s.id, "tables"), { withFileTypes: true })).some((d) => d.isDirectory())) targets.push(s.id);
+				} catch {
+					targets.push(s.id);
+				}
+			}
 			for (const id of targets) try {
-				if (explicitId && refreshExisting) await refreshSourceTables(store, plain.activeTenant, id, async () => {});
-				else await probeSourceTables(store, plain.activeTenant, id, async () => {});
+				await probeSourceTables(store, plain.activeTenant, id, async () => {});
 				delete probeErrors[id];
 			} catch (e) {
 				probeErrors[id] = {
-					message: e.message || String(e),
-					code: e.code,
+					message: e?.message || String(e),
+					code: e?.code,
 					at: (/* @__PURE__ */ new Date()).toISOString()
 				};
 			}
-			await sync();
+			if (targets.length) await sync();
 		} catch {} finally {
-			probing = false;
+			probingBg = false;
 		}
+	};
+	const checkNewSourcesBg = async () => {
+		try {
+			if ((await store.listSources()).some((s) => !seenSourceIds.has(s.id))) await runAutoProbe();
+		} catch {}
 	};
 	const fsSetup = createFeishuSetup({
 		dataDir: store.dataDir,
@@ -3236,10 +3299,11 @@ function apply(ctx, config = {}) {
 			lastProbeNonce = pNonce;
 			if (probeRequested) {
 				const target = String(readField("probeSourceId") || "");
+				const tKey = String(readField("probeTableKey") || "");
 				scheduleSync(false);
 				setTimeout(() => {
-					runAutoProbe(target || void 0, true);
-				}, 300);
+					runManualProbe(target, tKey);
+				}, 120);
 				return;
 			}
 			if (scanRequested) {
@@ -3251,8 +3315,8 @@ function apply(ctx, config = {}) {
 			}
 			scheduleSync(false);
 			setTimeout(() => {
-				runAutoProbe();
-			}, 500);
+				checkNewSourcesBg();
+			}, 400);
 		});
 		if (typeof off === "function") unsubs.push(off);
 	} catch {}

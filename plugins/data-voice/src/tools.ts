@@ -51,7 +51,7 @@ async function findSource(store: DataVoiceStore, sourceId: string): Promise<Sour
 }
 
 /** 懒建档（§13 验收 3）：无档案表 → describeSchema + writeProfile（schemaSnapshot + tags=[]）。 */
-async function ensureProfile(store: DataVoiceStore, tenant: string, cfg: SourceConfig, tableId: string): Promise<ProfileDoc> {
+async function ensureProfile(store: DataVoiceStore, tenant: string, cfg: SourceConfig, tableId: string, displayName?: string): Promise<ProfileDoc> {
   const existing = await store.readProfile(tenant, cfg.id, tableId);
   if (existing) return existing;
   const adapter = getAdapter(cfg.kind);
@@ -60,6 +60,7 @@ async function ensureProfile(store: DataVoiceStore, tenant: string, cfg: SourceC
   const doc: ProfileDoc = {
     source: cfg.id,
     table: tableId,
+    ...(displayName && displayName !== tableId ? { displayName } : {}),
     updatedAt: now,
     schemaSnapshot: schema,
     tags: [],
@@ -235,6 +236,7 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
       const doc: ProfileDoc = {
         source: cfg.id,
         table: tableId,
+        ...(existing?.displayName ? { displayName: existing.displayName } : {}),
         updatedAt: now,
         schemaSnapshot: schema,
         tags: existing?.tags ?? [],
@@ -335,7 +337,7 @@ export async function probeSourceTables(store: DataVoiceStore, tenant: string, s
   let done = 0;
   for (const ref of refs) {
     if (done >= LIST_TABLES_LIMIT) break;
-    await ensureProfile(store, tenant, cfg, ref.tableId);
+    await ensureProfile(store, tenant, cfg, ref.tableId, ref.displayName);
     done++;
   }
   await sync?.();
@@ -343,13 +345,14 @@ export async function probeSourceTables(store: DataVoiceStore, tenant: string, s
 }
 
 /** 刷新单表 schema 快照（标签/规则不动），供面板一键刷新与工具复用。 */
-export async function refreshTableProfile(store: DataVoiceStore, tenant: string, sourceId: string, tableId: string): Promise<void> {
+export async function refreshTableProfile(store: DataVoiceStore, tenant: string, sourceId: string, tableId: string, displayName?: string): Promise<void> {
   const cfg = await findSource(store, sourceId);
   const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
   const now = new Date().toISOString();
   const existing = await store.readProfile(tenant, cfg.id, tableId);
+  const dn = displayName || (existing && existing.displayName);
   const doc: ProfileDoc = {
-    source: cfg.id, table: tableId, updatedAt: now, schemaSnapshot: schema,
+    source: cfg.id, table: tableId, ...(dn && dn !== tableId ? { displayName: dn } : {}), updatedAt: now, schemaSnapshot: schema,
     tags: existing ? existing.tags : [], access: accessText(cfg.kind),
     freshness: now, rules: existing ? existing.rules : [],
   };
@@ -364,8 +367,8 @@ export async function refreshSourceTables(store: DataVoiceStore, tenant: string,
   for (const ref of refs) {
     if (done >= LIST_TABLES_LIMIT) break;
     const existing = await store.readProfile(tenant, cfg.id, ref.tableId).catch(() => null);
-    if (!existing) await ensureProfile(store, tenant, cfg, ref.tableId);
-    else await refreshTableProfile(store, tenant, cfg.id, ref.tableId).catch(() => undefined);
+    if (!existing) await ensureProfile(store, tenant, cfg, ref.tableId, ref.displayName);
+    else await refreshTableProfile(store, tenant, cfg.id, ref.tableId, ref.displayName).catch(() => undefined);
     done++;
   }
   await sync?.();

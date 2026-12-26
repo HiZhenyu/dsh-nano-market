@@ -39,6 +39,8 @@ export interface ColumnSchema {
 export interface ProfileDoc {
   source: string;
   table: string;
+  /** 人类可读表名（如飞书 sheet 中文名、多维表格表名；缺省回退 tableId） */
+  displayName?: string;
   updatedAt: string;
   /** 结构快照：可刷新、不人工维护；真实取数以源为准（§15）。 */
   schemaSnapshot?: ColumnSchema;

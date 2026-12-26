@@ -272,14 +272,32 @@ const larkBaseAdapter: DataAdapter = {
   },
 };
 
+const isBlankCell = (v: unknown): boolean => v === undefined || v === null || (typeof v === 'string' && v.trim() === '');
+
+/** 有效列索引：剔除「表头为空且采样数据全空」的尾部/夹缝空列（飞书 A1:Z 固定范围会带回 26 列占位） */
+function effectiveColumnIndices(matrix: unknown[][]): number[] {
+  if (!Array.isArray(matrix) || !matrix.length) return [];
+  const header = matrix[0] || [];
+  const body = matrix.slice(1, 21);
+  const idxs: number[] = [];
+  for (let i = 0; i < header.length; i++) {
+    const hasHeader = !isBlankCell(header[i]);
+    const hasData = body.some((r) => Array.isArray(r) && !isBlankCell(r[i]));
+    if (hasHeader || hasData) idxs.push(i);
+  }
+  return idxs;
+}
+
 /** 二维数组（首行表头）→ ColumnSchema。 */
 export function matrixToSchema(matrix: unknown[][], probedAt = new Date().toISOString()): ColumnSchema {
-  if (!Array.isArray(matrix) || !matrix.length) return { columns: [], probedAt };
-  const header = (matrix[0] || []).map((h, i) => String(h ?? '').trim() || ('列' + (i + 1)));
+  const idxs = effectiveColumnIndices(matrix);
+  if (!idxs.length) return { columns: [], probedAt };
+  const header = matrix[0] || [];
   const body = matrix.slice(1, 21);
   return {
-    columns: header.map((name, i) => {
-      const vals = body.map((r) => (Array.isArray(r) && r[i] !== undefined && r[i] !== '' ? r[i] : null)).filter((v) => v !== null);
+    columns: idxs.map((i) => {
+      const name = String(header[i] ?? '').trim() || ('列' + (i + 1));
+      const vals = body.map((r) => (Array.isArray(r) ? r[i] : undefined)).filter((v) => !isBlankCell(v));
       return { name, type: inferSimpleType(vals), nullable: vals.length < body.length, ...(vals.length > 0 ? { sample: String(vals[0]) } : {}) };
     }),
     probedAt,
@@ -288,13 +306,14 @@ export function matrixToSchema(matrix: unknown[][], probedAt = new Date().toISOS
 
 export function matrixToRows(matrix: unknown[][], limit: number): Record<string, unknown>[] {
   if (!Array.isArray(matrix) || matrix.length < 2) return [];
-  const header = (matrix[0] || []).map((h, i) => String(h ?? '').trim() || ('列' + (i + 1)));
+  const idxs = effectiveColumnIndices(matrix);
+  const header = matrix[0] || [];
   const out: Record<string, unknown>[] = [];
   for (const r of matrix.slice(1)) {
     if (!Array.isArray(r)) continue;
-    if (r.every((c) => c === '' || c === null || c === undefined)) continue;
+    if (idxs.every((i) => isBlankCell(r[i]))) continue;
     const o: Record<string, unknown> = {};
-    header.forEach((k, i) => { o[k] = r[i] ?? null; });
+    idxs.forEach((i) => { o[String(header[i] ?? '').trim() || ('列' + (i + 1))] = r[i] ?? null; });
     out.push(o);
     if (out.length >= limit) break;
   }

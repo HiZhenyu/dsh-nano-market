@@ -131,3 +131,13 @@ test("removeSource: 注册表行删除（幂等）", async () => {
     assert.deepEqual((await s.listSources()).map((x) => x.id), ["local-a"]);
   } finally { cleanup(d); }
 });
+test("writeProfile/readProfile: displayName 可读表名往返不丢失", async () => {
+  const d = tmpDir();
+  try {
+    const s = new DataVoiceStore(d);
+    const doc = { ...sampleDoc(), displayName: "商品库存表 Sheet1" };
+    await s.writeProfile("default", doc);
+    const got = await s.readProfile("default", doc.source, doc.table);
+    assert.equal(got && got.displayName, "商品库存表 Sheet1");
+  } finally { cleanup(d); }
+});

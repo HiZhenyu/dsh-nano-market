@@ -6,7 +6,7 @@
 // 不做装配 runtime、不做审批；schema 漂移本地零动作（快照仅上下文缓存，§15）。
 import z from "@deepseek-ai/schemastery";
 import { isVolatile } from "@deepseek-ai/cosmokit";
-import { readFile, rename } from "node:fs/promises";
+import { readFile, readdir, rename } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -183,34 +183,67 @@ export function apply(ctx: any, config: any = {}) {
   };
   let lastProbeNonce = Number(readField('probeNonce') || 0);
   const seenSourceIds = new Set<string>();
-  // 启动后不预填 seenSourceIds：让启动后的首次扫描对每个源跑一次 listTables+懒建档（已有档案不重写，无表的源自动补探，失败原因记入 probeErrors）
-  let probing = false;
-  const runAutoProbe = async (explicitId?: string, refreshExisting = false) => {
-    if (probing || disposed) return;
-    probing = true;
+  void store.listSources().then((l) => { for (const s of l) seenSourceIds.add(s.id); }).catch(() => {});
+  let probingBg = false;
+  const manualInflight = new Set<string>();
+
+  // 手动刷新（点「刷新表」/「刷新 schema」）：不走全局后台锁、永不丢弃；同一源并发去重即可（档案写入有 store 串行锁）
+  const runManualProbe = async (targetId: string, tableKey: string) => {
+    if (disposed) return;
+    const scopeKey = tableKey.includes("||") ? tableKey : targetId;
+    if (!scopeKey || manualInflight.has(scopeKey)) return;
+    manualInflight.add(scopeKey);
     try {
-      const singleKey = refreshExisting ? String(readField('probeTableKey') || '') : '';
-      if (singleKey.includes('||')) {
-        const parts = singleKey.split('||');
-        await refreshTableProfile(store, plain.activeTenant, parts[0], parts.slice(1).join('||'));
-        delete probeErrors[parts[0]];
-        await sync();
-        return;
-      }
+      if (tableKey.includes("||")) {
+        const parts = tableKey.split("||");
+        const sid = parts[0]; const tid = parts.slice(1).join("||");
+        await refreshTableProfile(store, plain.activeTenant, sid, tid);
+        delete probeErrors[sid];
+      } else if (targetId) {
+        await refreshSourceTables(store, plain.activeTenant, targetId, async () => {});
+        delete probeErrors[targetId];
+      } else { return; }
+    } catch (e) {
+      const sid = targetId || tableKey.split("||")[0];
+      if (sid) probeErrors[sid] = { message: (e as Error)?.message || String(e), code: (e as { code?: string })?.code, at: new Date().toISOString() };
+    } finally {
+      manualInflight.delete(scopeKey);
+      await sync().catch(() => {});
+    }
+  };
+
+  // 后台自动补探：只在启动后或发现新源时运行，仅针对未见过或无表的源
+  const runAutoProbe = async () => {
+    if (probingBg || disposed) return;
+    probingBg = true;
+    try {
       const list = await store.listSources();
-      const targets = explicitId ? [explicitId] : list.filter((s) => !seenSourceIds.has(s.id)).map((s) => s.id);
-      for (const id of targets) { seenSourceIds.add(id); }
+      const rootDir = path.join(store.dataDir, "workspaces", plain.activeTenant, "sources");
+      const targets: string[] = [];
+      for (const s of list) {
+        if (!seenSourceIds.has(s.id)) { seenSourceIds.add(s.id); targets.push(s.id); continue; }
+        try {
+          const dirs = await readdir(path.join(rootDir, s.id, "tables"), { withFileTypes: true });
+          if (!dirs.some((d) => d.isDirectory())) targets.push(s.id);
+        } catch { targets.push(s.id); }
+      }
       for (const id of targets) {
         try {
-          if (explicitId && refreshExisting) await refreshSourceTables(store, plain.activeTenant, id, async () => {});
-          else await probeSourceTables(store, plain.activeTenant, id, async () => {});
+          await probeSourceTables(store, plain.activeTenant, id, async () => {});
           delete probeErrors[id];
         } catch (e) {
-          probeErrors[id] = { message: (e as Error).message || String(e), code: (e as { code?: string }).code, at: new Date().toISOString() };
+          probeErrors[id] = { message: (e as Error)?.message || String(e), code: (e as { code?: string })?.code, at: new Date().toISOString() };
         }
       }
-      await sync();
-    } catch { /* best effort */ } finally { probing = false; }
+      if (targets.length) await sync();
+    } catch { /* best effort */ } finally { probingBg = false; }
+  };
+
+  const checkNewSourcesBg = async () => {
+    try {
+      const list = await store.listSources();
+      if (list.some((s) => !seenSourceIds.has(s.id))) await runAutoProbe();
+    } catch { /* best effort */ }
   };
   const fsSetup = createFeishuSetup({
     dataDir: store.dataDir,
@@ -287,19 +320,19 @@ export function apply(ctx: any, config: any = {}) {
           const nonce = readScanNonce();
           const scanRequested = nonce !== lastScanNonce;
           lastScanNonce = nonce;
-          const pNonce = Number(readField('probeNonce') || 0);
+          const pNonce = Number(readField("probeNonce") || 0);
           const probeRequested = pNonce !== lastProbeNonce;
           lastProbeNonce = pNonce;
           if (probeRequested) {
-            const target = String(readField('probeSourceId') || '');
+            const target = String(readField("probeSourceId") || "");
+            const tKey = String(readField("probeTableKey") || "");
             scheduleSync(false);
-            setTimeout(() => { void runAutoProbe(target || undefined, true); }, 300);
+            setTimeout(() => { void runManualProbe(target, tKey); }, 120);
             return;
           }
           if (scanRequested) { scheduleSync(false); setTimeout(() => { void runDiscovery(true); }, 300); return; }
           scheduleSync(false);
-          setTimeout(() => { void runAutoProbe(); }, 500);
-        });
+          setTimeout(() => { void checkNewSourcesBg(); }, 400);        });
         if (typeof off === 'function') unsubs.push(off as () => void);
       } catch { /* 老宿主无该事件则跳过 */ }
     }
