@@ -256,13 +256,13 @@ export class DataVoiceStore {
   /** 全局串行写链：跨 HMR 模块实例唯一（挂在 globalThis，参照 connect-lark globalThis 链注释，防 nested transactions）。 */
   writeChain: Promise<void>;
 
-  /** config 驱动模式（v2）：注册表 = config.sources，写操作经 onPersist 回调落到 configEditor。 */
-  private sourcesOverride: SourceConfig[] | null;
+  /** config 驱动模式（v2）：注册表 = config.sources（volatile 实时 getter），写操作经 onPersist 回调落到 configEditor。 */
+  private getSources: (() => SourceConfig[]) | null;
   private onPersist: ((sources: SourceConfig[]) => Promise<void>) | null;
 
-  constructor(dataDir?: string, options?: { sources?: SourceConfig[]; onPersist?: (sources: SourceConfig[]) => Promise<void> }) {
+  constructor(dataDir?: string, options?: { getSources?: () => SourceConfig[]; onPersist?: (sources: SourceConfig[]) => Promise<void> }) {
     this.dataDir = path.resolve(dataDir && dataDir.trim() !== '' ? dataDir : path.join(homedir(), '.datavoice'));
-    this.sourcesOverride = Array.isArray(options?.sources) ? options.sources.map((s) => ({ ...s })) : null;
+    this.getSources = typeof options?.getSources === 'function' ? options.getSources : null;
     this.onPersist = typeof options?.onPersist === 'function' ? options.onPersist : null;
     // 改名迁移（data-voice → data-voice，2026-12-26）：旧目录存在且新目录缺席时整体改名一次。
     // 幂等：迁移后旧路径不存在，二次装载直接跳过；显式 dataDir 不触发（用户明确指定了落点）。
@@ -299,7 +299,7 @@ export class DataVoiceStore {
 
   listSources(): Promise<SourceConfig[]> {
     return this.chain(async () => {
-      if (this.sourcesOverride) return this.sourcesOverride.map((s) => ({ ...s }));
+      if (this.getSources) return this.getSources().map((s) => ({ ...s }));
       return readRegistry(this.dataDir);
     });
   }
@@ -336,10 +336,11 @@ export class DataVoiceStore {
       ...(cfg.probeOk !== undefined ? { probeOk: Boolean(cfg.probeOk) } : {}),
     };
     return this.chain(async () => {
-      if (this.sourcesOverride) {
-        if (this.sourcesOverride.some((s) => s.id === id)) throw new DataVoiceError('dup-id', '源 id 已注册: ' + id);
-        this.sourcesOverride.push(entry);
-        await this.onPersist?.(this.sourcesOverride);
+      if (this.getSources) {
+        const sources = this.getSources();
+        if (sources.some((s) => s.id === id)) throw new DataVoiceError('dup-id', '源 id 已注册: ' + id);
+        sources.push(entry);
+        await this.onPersist?.(sources);
         return entry;
       }
       const sources = await readRegistry(this.dataDir);
@@ -353,12 +354,11 @@ export class DataVoiceStore {
   async removeSource(id: string): Promise<void> {
     const safe = checkId(id, 'sourceId');
     return this.chain(async () => {
-      if (this.sourcesOverride) {
-        const next = this.sourcesOverride.filter((s) => s.id !== safe);
-        if (next.length === this.sourcesOverride.length) return; // 幂等
-        this.sourcesOverride.length = 0;
-        this.sourcesOverride.push(...next);
-        await this.onPersist?.(this.sourcesOverride);
+      if (this.getSources) {
+        const sources = this.getSources();
+        const next = sources.filter((s) => s.id !== safe);
+        if (next.length === sources.length) return; // 幂等
+        await this.onPersist?.(next);
         return;
       }
       const sources = await readRegistry(this.dataDir);

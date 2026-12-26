@@ -242,12 +242,12 @@ var DataVoiceStore = class {
 	dataDir;
 	/** 全局串行写链：跨 HMR 模块实例唯一（挂在 globalThis，参照 connect-lark globalThis 链注释，防 nested transactions）。 */
 	writeChain;
-	/** config 驱动模式（v2）：注册表 = config.sources，写操作经 onPersist 回调落到 configEditor。 */
-	sourcesOverride;
+	/** config 驱动模式（v2）：注册表 = config.sources（volatile 实时 getter），写操作经 onPersist 回调落到 configEditor。 */
+	getSources;
 	onPersist;
 	constructor(dataDir, options) {
 		this.dataDir = path.resolve(dataDir && dataDir.trim() !== "" ? dataDir : path.join(homedir(), ".datavoice"));
-		this.sourcesOverride = Array.isArray(options?.sources) ? options.sources.map((s) => ({ ...s })) : null;
+		this.getSources = typeof options?.getSources === "function" ? options.getSources : null;
 		this.onPersist = typeof options?.onPersist === "function" ? options.onPersist : null;
 		const target = this.dataDir;
 		if (!dataDir || dataDir.trim() === "") {
@@ -281,7 +281,7 @@ var DataVoiceStore = class {
 	}
 	listSources() {
 		return this.chain(async () => {
-			if (this.sourcesOverride) return this.sourcesOverride.map((s) => ({ ...s }));
+			if (this.getSources) return this.getSources().map((s) => ({ ...s }));
 			return readRegistry(this.dataDir);
 		});
 	}
@@ -311,10 +311,11 @@ var DataVoiceStore = class {
 			...cfg.probeOk !== void 0 ? { probeOk: Boolean(cfg.probeOk) } : {}
 		};
 		return this.chain(async () => {
-			if (this.sourcesOverride) {
-				if (this.sourcesOverride.some((s) => s.id === id)) throw new DataVoiceError("dup-id", "源 id 已注册: " + id);
-				this.sourcesOverride.push(entry);
-				await this.onPersist?.(this.sourcesOverride);
+			if (this.getSources) {
+				const sources = this.getSources();
+				if (sources.some((s) => s.id === id)) throw new DataVoiceError("dup-id", "源 id 已注册: " + id);
+				sources.push(entry);
+				await this.onPersist?.(sources);
 				return entry;
 			}
 			const sources = await readRegistry(this.dataDir);
@@ -327,12 +328,11 @@ var DataVoiceStore = class {
 	async removeSource(id) {
 		const safe = checkId(id, "sourceId");
 		return this.chain(async () => {
-			if (this.sourcesOverride) {
-				const next = this.sourcesOverride.filter((s) => s.id !== safe);
-				if (next.length === this.sourcesOverride.length) return;
-				this.sourcesOverride.length = 0;
-				this.sourcesOverride.push(...next);
-				await this.onPersist?.(this.sourcesOverride);
+			if (this.getSources) {
+				const sources = this.getSources();
+				const next = sources.filter((s) => s.id !== safe);
+				if (next.length === sources.length) return;
+				await this.onPersist?.(next);
 				return;
 			}
 			const sources = await readRegistry(this.dataDir);
@@ -1270,7 +1270,7 @@ const Config = z.object({
 		params: z.any(),
 		tags: z.array(z.string()).default([]),
 		createdAt: z.string()
-	})).default([])
+	})).default([]).volatile()
 });
 function plainConfig(config) {
 	const out = {};
@@ -1307,7 +1307,10 @@ function apply(ctx, config = {}) {
 		if (legacy.length > 0) seedSources = legacy;
 	} catch {}
 	const storeOptions = configEditorReady ? {
-		sources: seedSources,
+		getSources: () => {
+			const latest = plainConfig(config).sources;
+			return latest.length > 0 ? latest : seedSources;
+		},
 		onPersist: async (next) => {
 			await ctx.configEditor.edit(entryId, (current) => ({
 				...current,

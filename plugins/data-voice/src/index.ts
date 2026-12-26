@@ -35,7 +35,7 @@ export const Config = z.object({
     params: z.any(),
     tags: z.array(z.string()).default([]),
     createdAt: z.string(),
-  })).default([]),
+  })).default([]).volatile(), // volatile = 热更新字段（settings.update 写通道要求）
 });
 
 // 宿主 configEditor 值可能是 volatile 包装（cosmokit）：归一为普通值再读（connect-lark plainConfig 同款）。
@@ -105,8 +105,12 @@ export function apply(ctx: any, config: any = {}) {
       if (legacy.length > 0) seedSources = legacy;
     } catch { /* 无旧文件：空注册表 */ }
   }
+  // 实时源读取：volatile config 每次解包返回最新值；空则回落 legacy 种子（自然迁移）
   const storeOptions = configEditorReady
-    ? { sources: seedSources as never, onPersist: async (next: Array<Record<string, unknown>>) => {
+    ? { getSources: () => {
+        const latest = plainConfig(config).sources as Array<Record<string, unknown>>;
+        return latest.length > 0 ? latest as never : seedSources as never;
+      }, onPersist: async (next: Array<Record<string, unknown>>) => {
         await ctx.configEditor.edit(entryId, (current: Record<string, unknown>) => ({ ...current, sources: next }));
       } }
     : undefined;
