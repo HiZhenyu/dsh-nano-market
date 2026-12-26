@@ -12,7 +12,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { DataVoiceStore } from "./store.js";
 import { probeSource } from "./probes.js";
-import { registerDataVoiceTools, probeSourceTables } from "./tools.js";
+import { registerDataVoiceTools, probeSourceTables, refreshSourceTables, refreshTableProfile } from "./tools.js";
 import { writeIndexSnapshots } from "./snapshot.js";
 import { discoverLocalDatabases, type DbCandidate } from "./db-discovery.js";
 import { resolveLinkInfo, type LinkResolution } from "./adapters/remote-links.js";
@@ -46,6 +46,8 @@ export const Config = z.object({
   // 面板粘贴链接自动识别：写入 resolveUrl 并递增 resolveNonce → 宿主解析后写回快照 linkResolution
   resolveUrl: z.string().default('').volatile(),
   resolveNonce: z.number().default(0).volatile(),
+  // 非空（sourceId||tableId）时单表刷新 schema；为空则刷新整个源的表结构
+  probeTableKey: z.string().default('').volatile(),
 });
 
 // 宿主 configEditor 值可能是 volatile 包装（cosmokit）：归一为普通值再读（connect-lark plainConfig 同款）。
@@ -87,7 +89,7 @@ export { discoverLocalDatabases, ensureLocalPgCluster } from "./db-discovery.js"
 export { resolveLinkInfo, parseDataLink, resolveLarkLink, normalizeLarkValue, matrixToSchema, matrixToRows, larkBaseAdapter, larkSheetAdapter, gwsSheetAdapter } from "./adapters/remote-links.js";
 export { probeSource } from "./probes.js";
 export type { ProbeResult } from "./probes.js";
-export { createDataVoiceTools, registerDataVoiceTools, probeSourceTables } from "./tools.js";
+export { createDataVoiceTools, registerDataVoiceTools, probeSourceTables, refreshSourceTables, refreshTableProfile } from "./tools.js";
 export type { DataVoiceToolDef, DataVoiceToolsDeps } from "./tools.js";
 
 export function apply(ctx: any, config: any = {}) {
@@ -174,15 +176,25 @@ export function apply(ctx: any, config: any = {}) {
   const seenSourceIds = new Set<string>();
   void store.listSources().then((l) => { for (const s of l) seenSourceIds.add(s.id); }).catch(() => {});
   let probing = false;
-  const runAutoProbe = async (explicitId?: string) => {
+  const runAutoProbe = async (explicitId?: string, refreshExisting = false) => {
     if (probing || disposed) return;
     probing = true;
     try {
+      const singleKey = refreshExisting ? String(readField('probeTableKey') || '') : '';
+      if (singleKey.includes('||')) {
+        const parts = singleKey.split('||');
+        await refreshTableProfile(store, plain.activeTenant, parts[0], parts.slice(1).join('||'));
+        await sync();
+        return;
+      }
       const list = await store.listSources();
       const targets = explicitId ? [explicitId] : list.filter((s) => !seenSourceIds.has(s.id)).map((s) => s.id);
       for (const id of targets) { seenSourceIds.add(id); }
       for (const id of targets) {
-        try { await probeSourceTables(store, plain.activeTenant, id, sync); } catch { /* 源暂不可达不阻塞其它源 */ }
+        try {
+          if (explicitId && refreshExisting) await refreshSourceTables(store, plain.activeTenant, id, sync);
+          else await probeSourceTables(store, plain.activeTenant, id, sync);
+        } catch { /* 源暂不可达不阻塞其它源 */ }
       }
       if (targets.length) await sync();
     } catch { /* best effort */ } finally { probing = false; }
@@ -233,7 +245,7 @@ export function apply(ctx: any, config: any = {}) {
           if (probeRequested) {
             const target = String(readField('probeSourceId') || '');
             scheduleSync(false);
-            setTimeout(() => { void runAutoProbe(target || undefined); }, 300);
+            setTimeout(() => { void runAutoProbe(target || undefined, true); }, 300);
             return;
           }
           if (scanRequested) { scheduleSync(false); setTimeout(() => { void runDiscovery(true); }, 300); return; }

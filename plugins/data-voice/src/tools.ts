@@ -342,6 +342,36 @@ export async function probeSourceTables(store: DataVoiceStore, tenant: string, s
   return done;
 }
 
+/** 刷新单表 schema 快照（标签/规则不动），供面板一键刷新与工具复用。 */
+export async function refreshTableProfile(store: DataVoiceStore, tenant: string, sourceId: string, tableId: string): Promise<void> {
+  const cfg = await findSource(store, sourceId);
+  const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
+  const now = new Date().toISOString();
+  const existing = await store.readProfile(tenant, cfg.id, tableId);
+  const doc: ProfileDoc = {
+    source: cfg.id, table: tableId, updatedAt: now, schemaSnapshot: schema,
+    tags: existing ? existing.tags : [], access: accessText(cfg.kind),
+    freshness: now, rules: existing ? existing.rules : [],
+  };
+  await store.writeProfile(tenant, doc);
+}
+
+/** 刷新一个数据源的全部表：新表懒建档、已有表重探 schema（标签/规则保留）。 */
+export async function refreshSourceTables(store: DataVoiceStore, tenant: string, sourceId: string, sync?: () => Promise<void>): Promise<number> {
+  const cfg = await findSource(store, sourceId);
+  const refs = await getAdapter(cfg.kind).listTables(cfg);
+  let done = 0;
+  for (const ref of refs) {
+    if (done >= LIST_TABLES_LIMIT) break;
+    const existing = await store.readProfile(tenant, cfg.id, ref.tableId).catch(() => null);
+    if (!existing) await ensureProfile(store, tenant, cfg, ref.tableId);
+    else await refreshTableProfile(store, tenant, cfg.id, ref.tableId).catch(() => undefined);
+    done++;
+  }
+  await sync?.();
+  return done;
+}
+
 export function registerDataVoiceTools(
   ctx: { tools?: { register?: (def: unknown) => (() => void) | void }; logger?: { warn?: (m: string) => void } },
   deps: DataVoiceToolsDeps,

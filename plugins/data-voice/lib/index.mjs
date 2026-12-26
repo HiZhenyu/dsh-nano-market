@@ -2184,6 +2184,38 @@ async function probeSourceTables(store, tenant, sourceId, sync) {
 	await sync?.();
 	return done;
 }
+/** 刷新单表 schema 快照（标签/规则不动），供面板一键刷新与工具复用。 */
+async function refreshTableProfile(store, tenant, sourceId, tableId) {
+	const cfg = await findSource(store, sourceId);
+	const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
+	const now = (/* @__PURE__ */ new Date()).toISOString();
+	const existing = await store.readProfile(tenant, cfg.id, tableId);
+	const doc = {
+		source: cfg.id,
+		table: tableId,
+		updatedAt: now,
+		schemaSnapshot: schema,
+		tags: existing ? existing.tags : [],
+		access: accessText(cfg.kind),
+		freshness: now,
+		rules: existing ? existing.rules : []
+	};
+	await store.writeProfile(tenant, doc);
+}
+/** 刷新一个数据源的全部表：新表懒建档、已有表重探 schema（标签/规则保留）。 */
+async function refreshSourceTables(store, tenant, sourceId, sync) {
+	const cfg = await findSource(store, sourceId);
+	const refs = await getAdapter(cfg.kind).listTables(cfg);
+	let done = 0;
+	for (const ref of refs) {
+		if (done >= LIST_TABLES_LIMIT) break;
+		if (!await store.readProfile(tenant, cfg.id, ref.tableId).catch(() => null)) await ensureProfile(store, tenant, cfg, ref.tableId);
+		else await refreshTableProfile(store, tenant, cfg.id, ref.tableId).catch(() => void 0);
+		done++;
+	}
+	await sync?.();
+	return done;
+}
 function registerDataVoiceTools(ctx, deps) {
 	const disposers = [];
 	for (const def of createDataVoiceTools(deps)) {
@@ -2531,7 +2563,8 @@ const Config = z.object({
 	probeSourceId: z.string().default("").volatile(),
 	probeNonce: z.number().default(0).volatile(),
 	resolveUrl: z.string().default("").volatile(),
-	resolveNonce: z.number().default(0).volatile()
+	resolveNonce: z.number().default(0).volatile(),
+	probeTableKey: z.string().default("").volatile()
 });
 function plainConfig(config) {
 	const out = {};
@@ -2624,15 +2657,23 @@ function apply(ctx, config = {}) {
 		for (const s of l) seenSourceIds.add(s.id);
 	}).catch(() => {});
 	let probing = false;
-	const runAutoProbe = async (explicitId) => {
+	const runAutoProbe = async (explicitId, refreshExisting = false) => {
 		if (probing || disposed) return;
 		probing = true;
 		try {
+			const singleKey = refreshExisting ? String(readField("probeTableKey") || "") : "";
+			if (singleKey.includes("||")) {
+				const parts = singleKey.split("||");
+				await refreshTableProfile(store, plain.activeTenant, parts[0], parts.slice(1).join("||"));
+				await sync();
+				return;
+			}
 			const list = await store.listSources();
 			const targets = explicitId ? [explicitId] : list.filter((s) => !seenSourceIds.has(s.id)).map((s) => s.id);
 			for (const id of targets) seenSourceIds.add(id);
 			for (const id of targets) try {
-				await probeSourceTables(store, plain.activeTenant, id, sync);
+				if (explicitId && refreshExisting) await refreshSourceTables(store, plain.activeTenant, id, sync);
+				else await probeSourceTables(store, plain.activeTenant, id, sync);
 			} catch {}
 			if (targets.length) await sync();
 		} catch {} finally {
@@ -2697,7 +2738,7 @@ function apply(ctx, config = {}) {
 				const target = String(readField("probeSourceId") || "");
 				scheduleSync(false);
 				setTimeout(() => {
-					runAutoProbe(target || void 0);
+					runAutoProbe(target || void 0, true);
 				}, 300);
 				return;
 			}
@@ -2728,4 +2769,4 @@ function apply(ctx, config = {}) {
 		} catch {}
 	};
 }
-export { Config, DataVoiceError, DataVoiceStore, apply, createDataVoiceTools, demoAdapter, discoverLocalDatabases, ensureLocalPgCluster, getAdapter, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, registerDataVoiceTools, resolveLarkLink, resolveLinkInfo, sqliteAdapter };
+export { Config, DataVoiceError, DataVoiceStore, apply, createDataVoiceTools, demoAdapter, discoverLocalDatabases, ensureLocalPgCluster, getAdapter, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveLarkLink, resolveLinkInfo, sqliteAdapter };
