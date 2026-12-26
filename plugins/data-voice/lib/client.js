@@ -712,22 +712,22 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
           key: tag, active: selectedTags.includes(tag),
           onClick: () => setDraft((prev) => { const cur = Array.isArray(prev.tags) ? prev.tags : []; return { ...prev, tags: cur.includes(tag) ? cur.filter((x) => x !== tag) : cur.concat([tag]) }; }),
         }, tag))),
-      React.createElement('div', { style: { display: 'flex', gap: '6px', marginTop: '8px', maxWidth: '320px' } },
-        React.createElement('input', {
-          className: 'dv-in', style: { fontSize: '12px', padding: '5px 10px' }, value: tagInput, placeholder: '自定义标签，回车添加',
+      React.createElement("div", { style: { display: "flex", gap: "6px", marginTop: "8px", alignItems: "center", maxWidth: "286px" } },
+        React.createElement("input", {
+          className: "dv-in dv-tag-in", value: tagInput, placeholder: "输入标签，回车添加",
           onChange: (e) => setTagInput(e.target.value),
           onKeyDown: (e) => {
-            if (e.key !== 'Enter') return;
+            if (e.key !== "Enter") return;
             e.preventDefault(); const v = tagInput.trim().slice(0, 20); if (!v) return;
             setDraft((prev) => { const cur = Array.isArray(prev.tags) ? prev.tags : []; return { ...prev, tags: cur.includes(v) ? cur : cur.concat([v]) }; });
-            setTagInput('');
+            setTagInput("");
           },
         }),
-        React.createElement('button', { type: 'button', className: 'dv-sub-btn dv-sub-sm', style: { whiteSpace: 'nowrap', flexShrink: 0, minWidth: '54px' }, onClick: () => {
+        React.createElement("button", { type: "button", className: "dv-tag-add-btn", onClick: () => {
           const v = tagInput.trim().slice(0, 20); if (!v) return;
           setDraft((prev) => { const cur = Array.isArray(prev.tags) ? prev.tags : []; return { ...prev, tags: cur.includes(v) ? cur : cur.concat([v]) }; });
-          setTagInput('');
-        } }, '添加'),
+          setTagInput("");
+        } }, "添加"),
       ),
     ),
     formErr ? React.createElement('div', { style: { marginTop: '10px', fontSize: '12px', color: 'var(--dsw-alias-label-error, #ef4444)' } }, formErr) : null,
@@ -973,6 +973,9 @@ function apply(ctx) {
       '.dv-db-opt-on,.dv-db-opt-on:hover{border-color:#4f8cff;background:rgba(79,140,255,0.06)}',
       '.dv-link-btn{padding:3px 8px;border:0;border-radius:6px;background:transparent;color:#3b82f6;font:inherit;font-size:12px;cursor:pointer}',
       '.dv-link-btn:hover{background:rgba(59,130,246,0.08)}',
+      '.dv-tag-in{width:228px!important;flex:0 0 228px;height:30px;min-height:30px;padding:4px 10px!important;font-size:12px!important;line-height:20px;border-radius:8px}',
+      '.dv-tag-add-btn{flex:0 0 54px;width:54px;height:30px;padding:0;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,rgba(15,23,42,0.12));background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-secondary,#64748b);font:inherit;font-size:12px;line-height:28px;text-align:center;white-space:nowrap;cursor:pointer;box-sizing:border-box}',
+      '.dv-tag-add-btn:hover{border-color:#93c5fd;color:#2563eb;background:#eff6ff}',
       '.dv-primary-btn{padding:7px 16px;border-radius:9px;border:0;background:#3b82f6;color:#ffffff;font:inherit;font-size:13px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(59,130,246,0.25);transition:background .15s,opacity .15s;white-space:nowrap}',
       '.dv-primary-btn:hover{background:#2563eb}',
       '.dv-primary-btn:disabled{opacity:0.55;cursor:default}',
