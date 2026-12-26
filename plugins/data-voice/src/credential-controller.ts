@@ -10,7 +10,7 @@ import {
   discoverCredentials, loadAuthSettings, saveAuthSettings, saveExternalRef, writeSecretJson,
   ensureHiddenDir, getHiddenCredDir, getCredentialsDataDir, clearTokenCaches,
   readCredentialFileSync, extractFeishuFromObj, extractGoogleFromObj, getFeishuTenantToken,
-  getGoogleAccessToken, resolveFeishuAuth, resolveGoogleAuth, maskSecret,
+  getGoogleAccessToken, resolveFeishuAuth, resolveGoogleAuth, maskSecret, readShellEnv,
   type KeyMap,
 } from "./credentials.js";
 import type { FeishuSafeOption, GoogleSafeOption } from "./credentials.js";
@@ -178,6 +178,7 @@ export function createCredentialController(deps: Deps) {
       return;
     }
     if (action === "import-file") {
+      const pendingUrlResolve = String(cmd.urlToResolve || "").trim();
       const platform = cmd.platform === "feishu" ? "feishu" : "google";
       const filePath = String(cmd.filePath || "").trim().replace(/^~\//, process.env.HOME + "/");
       const mode = cmd.mode === "reference" ? "reference" : "import";
@@ -204,7 +205,7 @@ export function createCredentialController(deps: Deps) {
             await buildAndPublish();
             oauthFlow = { status: "idle", message: "已保存 OAuth 客户端配置到隐藏目录（该文件不含 refresh_token），正在为你发起 Google Sheets 授权…" };
             await buildAndPublish();
-            void handleOne(JSON.stringify({ action: "start-google-oauth", clientId: ex.client_id, clientSecret: ex.client_secret, label })).catch(() => {});
+            void handleOne(JSON.stringify({ action: "start-google-oauth", clientId: ex.client_id, clientSecret: ex.client_secret, label, ...(pendingUrlResolve ? { urlToResolve: pendingUrlResolve } : {}) })).catch(() => {});
             return;
           }
           await writeSecretJson(path.join(getHiddenCredDir(dir), "google", id + ".json"), { ...ex, id, label, createdAt: new Date().toISOString() });
@@ -215,6 +216,10 @@ export function createCredentialController(deps: Deps) {
       await buildAndPublish();
       void testAndPublish(platform, id).catch(() => {});
       await deps.onCredentialChanged(platform);
+      // 在添加页原地导入凭据的场景：自动把当前待读取链接再解析一次
+      if (pendingUrlResolve && deps.resolveLink && deps.onResolvedLink) {
+        try { const lr = await deps.resolveLink(pendingUrlResolve); await deps.onResolvedLink(lr); } catch { }
+      }
       return;
     }
     if (action === "start-google-oauth") {
@@ -222,13 +227,27 @@ export function createCredentialController(deps: Deps) {
       // client_id/secret 来源链：显式参数 → 指定 client 文件 → gws client_secret.json → 环境变量 / rc
       let clientId = String(cmd.clientId || "").trim();
       let clientSecret = String(cmd.clientSecret || "").trim();
+      // 次选：当前选中的 Google 凭据自身携带的 OAuth client（oauth 或 oauth-client 类型）
+      if (!clientId || !clientSecret) {
+        try {
+          const sel = await resolveGoogleAuth(dir);
+          if (sel.mode === "oauth" || sel.mode === "oauth-client-only") {
+            clientId = clientId || sel.clientId; clientSecret = clientSecret || sel.clientSecret;
+          }
+        } catch { }
+      }
       const gwsCs = path.join(process.env.HOME || "", ".config", "gws", "client_secret.json");
       if ((!clientId || !clientSecret) && existsSync(gwsCs)) {
         try { const cs = JSON.parse(await readFile(gwsCs, "utf8")); const n = cs.installed || cs.web || cs; clientId = clientId || n.client_id || ""; clientSecret = clientSecret || n.client_secret || ""; } catch { }
       }
       if (!clientId || !clientSecret) {
-        const envMod = await import("./credentials.js");
-        const sh = envMod.readShellEnv();
+        const adcP = path.join(process.env.HOME || "", ".config", "gcloud", "application_default_credentials.json");
+        if (existsSync(adcP)) {
+          try { const ad = JSON.parse(await readFile(adcP, "utf8")); clientId = clientId || ad.client_id || ""; clientSecret = clientSecret || ad.client_secret || ""; } catch { }
+        }
+      }
+      if (!clientId || !clientSecret) {
+        const sh = readShellEnv();
         clientId = clientId || sh.vars.GOOGLE_OAUTH_CLIENT_ID || "";
         clientSecret = clientSecret || sh.vars.GOOGLE_OAUTH_CLIENT_SECRET || "";
       }
@@ -322,7 +341,14 @@ export function createCredentialController(deps: Deps) {
         })();
       });
     });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    // 固定回调端口 19876 优先（便于用户在 Google 控制台预登记 redirect_uri），被占用自动回落随机端口
+    const tryListen = (port: number) => new Promise<boolean>((resolve) => {
+      const onErr = () => { resolve(false); };
+      server.once("error", onErr);
+      server.listen(port, "127.0.0.1", () => { server.off("error", onErr); resolve(true); });
+    });
+    const okFixed = await tryListen(19876);
+    if (!okFixed) await tryListen(0);
     const addr = server.address();
     const port = typeof addr === "object" && addr ? addr.port : 0;
     redirectUri = "http://127.0.0.1:" + port + "/oauth2callback";

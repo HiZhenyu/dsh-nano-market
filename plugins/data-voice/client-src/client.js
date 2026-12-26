@@ -932,27 +932,85 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
 
   const gsAuthorizing = !!(cs && cs.oauthFlow && cs.oauthFlow.status === "authorizing" && cs.oauthFlow.verificationUrl);
   const googleLinkFailed = !!(isGoogleLink && linkMeta && linkMeta.url === draft.url.trim() && !linkMeta.ok);
+  const noGoogleOAuthClient = !!(cs && cs.google && cs.google.hasClientForOAuth === false);
+  const oauthRedirectUri = (() => {
+    if (!gsAuthorizing) return "http://127.0.0.1:19876/oauth2callback";
+    try { return new URL(cs.oauthFlow.verificationUrl).searchParams.get("redirect_uri") || "http://127.0.0.1:19876/oauth2callback"; } catch { return "http://127.0.0.1:19876/oauth2callback"; }
+  })();
   async function startInlineGoogleAuth(urlForLink) {
     setLinkMeta(null); setFormErr("");
     await runCred({ action: "start-google-oauth", urlToResolve: String(urlForLink || "").trim() || undefined });
   }
+  const extLink = (href, label) => React.createElement("a", { href, target: "_blank", rel: "noreferrer", style: { color: "#2563eb", textDecoration: "none", borderBottom: "1px solid rgba(37,99,235,0.35)" } }, label);
+
+  const googleWizardBlock = React.createElement("div", { style: { marginTop: "10px", padding: "11px 12px", borderRadius: "9px", background: "var(--dsw-alias-bg-base, #fff)", border: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.08))", fontSize: "12px" } },
+    React.createElement("div", { style: { fontWeight: 600, marginBottom: "6px", color: "var(--dsw-alias-label-primary)" } }, "没有现成 OAuth 客户端？按下面 3 步创建一个（约 1 分钟）"),
+    React.createElement("div", { style: { lineHeight: 1.75, color: "var(--dsw-alias-label-secondary)", fontSize: "11.5px" } },
+      React.createElement("div", null, "1. ", extLink("https://console.cloud.google.com/apis/library/sheets.googleapis.com", "去启用 Google Sheets API ↗"), "（先在页面顶部选中或新建一个项目）"),
+      React.createElement("div", null, "2. ", extLink("https://console.cloud.google.com/auth/overview", "去配置 OAuth 同意屏幕 ↗"), "（选外部/External；测试模式下把自己的 Google 邮箱加入「测试用户」）"),
+      React.createElement("div", null, "3. ", extLink("https://console.cloud.google.com/apis/credentials", "去创建 OAuth 客户端 ID ↗"), "（创建凭据 → OAuth 客户端 ID → 应用类型选「桌面应用 Desktop app」→ 下载 JSON）"),
+    ),
+    React.createElement("div", { style: { display: "flex", gap: "6px", marginTop: "9px" } },
+      React.createElement("input", {
+        className: "dv-in", value: cf.gWizardPath || "", placeholder: "粘贴刚下载的 client_secret_…json 文件路径（也可拖入）",
+        style: { fontSize: "11.5px", height: "31px" },
+        onChange: (e) => updCf({ gWizardPath: e.target.value }),
+        onDrop: (e) => { e.preventDefault(); const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]; if (f) updCf({ gWizardPath: f.path || f.name || "" }); },
+        onDragOver: (e) => e.preventDefault(),
+      }),
+      React.createElement(Btn, { variant: "primary", size: "sm", style: { flexShrink: 0, height: "31px", fontSize: "11.5px" }, disabled: !(cf.gWizardPath || "").trim(), onClick: () => {
+        runCred({ action: "import-file", platform: "google", filePath: cf.gWizardPath, mode: "import", label: "自建 OAuth 客户端", urlToResolve: draft.url.trim() });
+        updCf({ gWizardPath: "" });
+      } }, "导入 JSON 并授权"),
+    ),
+    React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "7px" } }, "导入后自动打开浏览器完成授权，凭据只保存在插件隐藏目录。若控制台要求填回调地址，可用：http://127.0.0.1:19876/oauth2callback"),
+    React.createElement("div", { style: { marginTop: "7px", display: "flex", gap: "6px", flexWrap: "wrap" } },
+      React.createElement("input", { className: "dv-in", value: cf.oCid, placeholder: "或手填 client_id", style: { fontSize: "11px", height: "29px", flex: 1, minWidth: "120px" }, onChange: (e) => updCf({ oCid: e.target.value }) }),
+      React.createElement("input", { type: "password", className: "dv-in", value: cf.oSecret, placeholder: "client_secret", style: { fontSize: "11px", height: "29px", flex: 1, minWidth: "110px" }, onChange: (e) => updCf({ oSecret: e.target.value }) }),
+      React.createElement(Btn, { variant: "outline", size: "sm", style: { height: "29px", fontSize: "11px" }, disabled: !cf.oCid.trim() || !cf.oSecret.trim(), onClick: () => {
+        runCred({ action: "start-google-oauth", clientId: cf.oCid.trim(), clientSecret: cf.oSecret.trim(), urlToResolve: draft.url.trim() });
+      } }, "用此客户端授权"),
+    ),
+  );
+
+  const googleSaBlock = React.createElement("div", { style: { marginTop: "8px", padding: "10px 12px", borderRadius: "9px", background: "var(--dsw-alias-bg-base, #fff)", border: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.08))", fontSize: "11.5px" } },
+    React.createElement("div", { style: { ...small, fontSize: "11px", marginBottom: "6px" } }, "适合公司/服务账号方式：导入 service_account.json 后，把目标表格的「共享」权限开给服务账号邮箱即可。"),
+    React.createElement("div", { style: { display: "flex", gap: "6px" } },
+      React.createElement("input", { className: "dv-in", value: cf.saPath || "", placeholder: "service_account.json 路径", style: { fontSize: "11.5px", height: "30px" }, onChange: (e) => updCf({ saPath: e.target.value }) }),
+      React.createElement(Btn, { variant: "outline", size: "sm", style: { height: "30px", fontSize: "11.5px", flexShrink: 0 }, disabled: !(cf.saPath || "").trim(), onClick: () => {
+        runCred({ action: "import-file", platform: "google", filePath: cf.saPath, mode: "import", label: "服务账号", urlToResolve: draft.url.trim() });
+        updCf({ saPath: "" });
+      } }, "导入服务账号"),
+    ),
+  );
 
   const googleAuthInline = isGoogleLink && (googleLinkFailed || gsAuthorizing) ? React.createElement("div", { className: "dv-clean-card", style: { marginTop: "10px", padding: "12px 13px", background: "var(--dsw-alias-bg-layer-2, #f8fafc)", borderRadius: "10px", border: "1px solid rgba(59,130,246,0.2)" } },
     gsAuthorizing
-      ? React.createElement("div", { style: { display: "flex", gap: "12px", alignItems: "center" } },
-          renderQr(cs.oauthFlow.qrDataUrl),
-          React.createElement("div", { style: { minWidth: 0 } },
-            React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "请在刚打开的 Google 页面里登录授权"),
-            React.createElement("div", { style: { marginTop: "8px" } },
-              React.createElement("a", { className: "dv-primary-btn", href: cs.oauthFlow.verificationUrl, target: "_blank", rel: "noreferrer", style: { display: "inline-block", textDecoration: "none", fontSize: "12px", padding: "6px 12px" } }, "在浏览器中授权 Google Sheets")),
-            React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "也可用手机/另一台设备扫码；授权成功后这里自动填入标题"))
+      ? React.createElement("div", null,
+          React.createElement("div", { style: { display: "flex", gap: "12px", alignItems: "center" } },
+            renderQr(cs.oauthFlow.qrDataUrl),
+            React.createElement("div", { style: { minWidth: 0 } },
+              React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "请在刚打开的 Google 页面里登录授权"),
+              React.createElement("div", { style: { marginTop: "8px" } },
+                React.createElement("a", { className: "dv-primary-btn", href: cs.oauthFlow.verificationUrl, target: "_blank", rel: "noreferrer", style: { display: "inline-block", textDecoration: "none", fontSize: "12px", padding: "6px 12px" } }, "在浏览器中授权 Google Sheets")),
+              React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "也可扫码；授权成功后这里自动填入标题"))
+          ),
+          React.createElement("div", { style: { marginTop: "8px", fontSize: "10.5px", color: "var(--dsw-alias-label-tertiary)", display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" } },
+            React.createElement("span", null, "回调地址：" + oauthRedirectUri),
+            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "10.5px", padding: "1px 4px" }, onClick: () => { try { navigator.clipboard.writeText(oauthRedirectUri); } catch { } } }, "复制"))
         )
       : React.createElement("div", null,
           React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "这个 Google 表格需要账号授权才能读取"),
-          React.createElement("div", { style: { ...small, fontSize: "11.5px", marginTop: "4px" } }, "点一下会自动打开 Google 登录页，授权后这里自动拉出所有 sheet"),
+          React.createElement("div", { style: { ...small, fontSize: "11.5px", marginTop: "4px" } }, "点一下自动打开 Google 登录页，授权后这里自动拉出所有 sheet"),
           React.createElement("div", { style: { display: "flex", gap: "8px", alignItems: "center", marginTop: "10px", flexWrap: "wrap" } },
             React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => startInlineGoogleAuth(draft.url) }, "一键授权 Google Sheets"),
-            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)" }, onClick: () => setShowSettings(true) }, "手动设置 Token")),
+            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)" }, onClick: () => setShowSettings(true) }, "手动粘贴 Token")),
+          React.createElement("div", { style: { display: "flex", gap: "12px", marginTop: "6px", flexWrap: "wrap" } },
+            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11.5px", padding: "1px 0", color: noGoogleOAuthClient ? "#2563eb" : undefined, fontWeight: noGoogleOAuthClient ? 600 : 400 }, onClick: () => updCf({ gWizardOpen: !(cf.gWizardOpen !== undefined ? cf.gWizardOpen : noGoogleOAuthClient) }) },
+              ((cf.gWizardOpen !== undefined ? cf.gWizardOpen : noGoogleOAuthClient) ? "收起客户端创建指引 ▲" : (noGoogleOAuthClient ? "当前环境无 OAuth 客户端？查看 3 步创建指引 ▼" : "没有 OAuth 客户端？查看 3 步创建指引 ▼"))),
+            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11.5px", padding: "1px 0", color: "var(--dsw-alias-label-secondary)" }, onClick: () => updCf({ saOpen: !cf.saOpen }) }, "服务账号 JSON？")),
+          (cf.gWizardOpen !== undefined ? cf.gWizardOpen : noGoogleOAuthClient) ? googleWizardBlock : null,
+          cf.saOpen ? googleSaBlock : null,
           cs && cs.oauthFlow && cs.oauthFlow.status === "error" && cs.oauthFlow.message ? React.createElement("div", { style: { marginTop: "6px", fontSize: "11.5px", color: "#d97706" } }, cs.oauthFlow.message) : null
         )
   ) : null;
@@ -1024,7 +1082,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
             ) : React.createElement("div", { style: small }, "该源内暂未发现表格"),
           )
         : React.createElement("div", { style: { padding: "18px 12px", textAlign: "center", fontSize: "12px", color: "var(--dsw-alias-label-tertiary)" } },
-            curCand ? ("已选好「" + candSummaryText() + "」——点右下角「预览」拉取它的表与样本数据看看") : "在上方三栏任选一栏填写或点选后，即可在这里预览");
+            curCand ? ("已选好「" + candSummaryText() + "」——点上方「预览」拉取它的表与样本数据看看") : "在上方三栏任选一栏填写或点选后，即可在这里预览");
 
   const nativeDirDialog = (() => {
     try {
@@ -1289,13 +1347,13 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
             React.createElement("div", { style: { marginLeft: "auto", display: "flex", gap: "10px", alignItems: "center" } },
               React.createElement(Btn, { variant: "outline", onClick: runCandidatePreview, disabled: pvBusy || !curCand || !!draftDupSource(), style: { minWidth: "84px" } }, pvBusy ? "预览中…" : "预览"),
               React.createElement(Btn, { variant: "ghost", onClick: () => { setShowForm(false); setFormErr(""); } }, "取消"),
-              React.createElement(Btn, { variant: "primary", onClick: submitSource, disabled: saveState === "saving" || !submitReady() }, saveState === "saving" ? "正在添加…" : (draftDupSource() ? "已接入" : "＋ 添加数据源")),
+              React.createElement(Btn, { variant: "primary", onClick: submitSource, disabled: saveState === "saving" || !submitReady() }, saveState === "saving" ? "正在保存…" : (draftDupSource() ? "已保存" : "保存数据源")),
             ),
           ),
           React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", padding: "8px 0 10px", flexWrap: "wrap" } },
             formErr
               ? React.createElement("span", { style: { fontSize: "12px", color: "#ef4444" } }, formErr)
-              : React.createElement("span", { style: small }, draftDupSource() ? "该源已接入，无需重复添加" : (submitReady() ? "可以预览确认内容，也可以直接添加" : "先在三栏中选择或填写一项即可预览/添加")),
+              : React.createElement("span", { style: small }, draftDupSource() ? "该源已接入，无需重复添加" : (submitReady() ? "点「预览」拉取表数据，确认后点「保存数据源」" : "先在三栏中选择或填写一项即可预览/添加")),
             React.createElement("span", { style: { ...small, fontSize: "11px", marginLeft: "auto" } }, "只读拉取表结构与样本，不会写入或修改源数据"),
           ),
           previewBody,
@@ -1395,7 +1453,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
         React.createElement("div", { style: { fontSize: "12.5px", color: "var(--dsw-alias-label-tertiary, #94a3b8)", marginTop: "3px" } }, "接入本地与在线数据，在输入框用 @ 引用分析"),
       ),
       React.createElement("div", { style: { marginLeft: "auto", display: "flex", alignItems: "center", gap: "10px" } },
-        saveState === "saved" ? React.createElement(TagC, { tone: "success" }, "已添加 ✓") : null,
+        saveState === "saved" ? React.createElement(TagC, { tone: "success" }, "已保存 ✓") : null,
         React.createElement(Btn, { variant: "outline", size: "sm", onClick: () => { setShowSettings(true); setFormErr(""); } }, "⚙ 凭据设置"),
       ),
     ),

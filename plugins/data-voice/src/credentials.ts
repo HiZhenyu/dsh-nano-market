@@ -252,6 +252,8 @@ export async function discoverCredentials(dataDir?: string, force = false): Prom
         if (rec.kind === "oauth" || (rec.refresh_token && rec.client_id)) {
           const sc = rec.scopes ? (Array.isArray(rec.scopes) ? rec.scopes.join(" ") : String(rec.scopes)) : "";
           google.push({ id, label: String(rec.label || "插件内 Google OAuth"), category: "hidden-oauth", categoryLabel: "插件凭据库 · OAuth", sourceDetail: "插件隐藏目录 · 自动刷新 token", scopes: sc || undefined, hasSheetsScope: sc ? sc.includes("spreadsheets") : undefined });
+        } else if (rec.kind === "oauth-client" || (rec.client_id && rec.client_secret && !rec.refresh_token)) {
+          google.push({ id, label: String(rec.label || "OAuth 客户端配置"), category: "oauth-client", categoryLabel: "OAuth 客户端（待授权）", sourceDetail: "插件隐藏目录 · 需一键授权获取 token" });
         } else if (rec.kind === "service_account" || rec.client_email) {
           google.push({ id, label: String(rec.label || "服务账号 " + rec.client_email), category: "service-account", categoryLabel: "插件凭据库 · 服务账号", sourceDetail: "服务账号 JSON（需将表格分享给该邮箱）", clientEmail: String(rec.client_email || "") });
         } else if (rec.kind === "api-key" || rec.apiKey) {
@@ -324,6 +326,10 @@ export async function discoverCredentials(dataDir?: string, force = false): Prom
       feishu.push({ id: "env-app:" + feiIdKey, label: "环境变量 AppID（" + maskSecret(appId) + "）", category: "env-app", categoryLabel: src + " 环境变量", maskedAppId: maskSecret(appId), sourceDetail: src + " 中的 " + feiIdKey + " / " + secKey });
     }
   }
+  const gcloudAdc = path.join(homedir(), ".config", "gcloud", "application_default_credentials.json");
+  if (existsSync(gcloudAdc)) {
+    google.push({ id: "gcloud-adc:default", label: "gcloud 默认应用凭证（ADC）", category: "gcloud-file", categoryLabel: "gcloud ADC 文件", sourceDetail: gcloudAdc + "（其默认 scope 不含 Sheets，选中可读性以测试为准）", filePath: gcloudAdc, hasSheetsScope: false });
+  }
   const googleCredsPath = env.vars.GOOGLE_APPLICATION_CREDENTIALS;
   if (googleCredsPath && existsSync(googleCredsPath)) {
     google.push({ id: "env-file:GAPC", label: "环境变量指定的 Google 凭据文件", category: "env-file", categoryLabel: "GOOGLE_APPLICATION_CREDENTIALS", sourceDetail: googleCredsPath, filePath: googleCredsPath });
@@ -355,6 +361,11 @@ export async function discoverCredentials(dataDir?: string, force = false): Prom
       const cs = JSON.parse(await readFile(path.join(gwsDir, "client_secret.json"), "utf8"));
       const cid = (cs.installed || cs.web || cs).client_id;
       if (cid) googleOAuthClient = { clientIdMasked: maskSecret(String(cid)), source: "~/.config/gws/client_secret.json" };
+    } catch { }
+  } else if (existsSync(gcloudAdc)) {
+    try {
+      const ad = JSON.parse(await readFile(gcloudAdc, "utf8"));
+      if (ad.client_id && ad.client_secret) googleOAuthClient = { clientIdMasked: maskSecret(String(ad.client_id)), source: "gcloud ADC 客户端" };
     } catch { }
   }
 
@@ -427,6 +438,10 @@ export async function resolveGoogleAuth(dataDir: string | undefined, optionId?: 
     if (id.startsWith("env-apikey:")) {
       const k = id.slice("env-apikey:".length);
       if (env.vars[k]) return { mode: "api-key", apiKey: env.vars[k] };
+    }
+    if (id === "gcloud-adc:default") {
+      const p = path.join(homedir(), ".config", "gcloud", "application_default_credentials.json");
+      if (existsSync(p)) return buildFromExtracted(extractGoogleFromObj(readCredentialFileSync(p)), id);
     }
     if (id === "env-file:GAPC" && env.vars.GOOGLE_APPLICATION_CREDENTIALS) {
       const obj = readCredentialFileSync(env.vars.GOOGLE_APPLICATION_CREDENTIALS);

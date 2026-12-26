@@ -12,17 +12,6 @@ import { promisify } from "node:util";
 import crypto from "node:crypto";
 import net from "node:net";
 import http from "node:http";
-// \0rolldown/runtime.js
-var __defProp = Object.defineProperty;
-var __exportAll = (all, no_symbols) => {
-	let target = {};
-	for (var name in all) __defProp(target, name, {
-		get: all[name],
-		enumerable: true
-	});
-	if (!no_symbols) __defProp(target, Symbol.toStringTag, { value: "Module" });
-	return target;
-};
 // src/types.ts
 /** 领域错误：code 区分失败类型（dup-id / bad-id / bad-table / corrupt…），detail 是人类可读上下文。 */
 var DataVoiceError = class extends Error {
@@ -691,31 +680,6 @@ const pgAdapter = {
 	}
 };
 // src/credentials.ts
-var credentials_exports = /* @__PURE__ */ __exportAll({
-	clearTokenCaches: () => clearTokenCaches,
-	configureCredentials: () => configureCredentials,
-	discoverCredentials: () => discoverCredentials,
-	ensureHiddenDir: () => ensureHiddenDir,
-	extractByKeyPath: () => extractByKeyPath,
-	extractFeishuFromObj: () => extractFeishuFromObj,
-	extractGoogleFromObj: () => extractGoogleFromObj,
-	feishuDirectApi: () => feishuDirectApi,
-	getCredentialsDataDir: () => getCredentialsDataDir,
-	getFeishuTenantToken: () => getFeishuTenantToken,
-	getGoogleAccessToken: () => getGoogleAccessToken,
-	getHiddenCredDir: () => getHiddenCredDir,
-	listLarkProfiles: () => listLarkProfiles,
-	loadAuthSettings: () => loadAuthSettings,
-	maskSecret: () => maskSecret,
-	parseDotenvText: () => parseDotenvText,
-	readCredentialFileSync: () => readCredentialFileSync,
-	readShellEnv: () => readShellEnv,
-	resolveFeishuAuth: () => resolveFeishuAuth,
-	resolveGoogleAuth: () => resolveGoogleAuth,
-	saveAuthSettings: () => saveAuthSettings,
-	saveExternalRef: () => saveExternalRef,
-	writeSecretJson: () => writeSecretJson
-});
 const execFileP$4 = promisify(execFile);
 let configuredDataDir = "";
 function configureCredentials(dataDir) {
@@ -983,7 +947,14 @@ async function discoverCredentials(dataDir, force = false) {
 					scopes: sc || void 0,
 					hasSheetsScope: sc ? sc.includes("spreadsheets") : void 0
 				});
-			} else if (rec.kind === "service_account" || rec.client_email) google.push({
+			} else if (rec.kind === "oauth-client" || rec.client_id && rec.client_secret && !rec.refresh_token) google.push({
+				id,
+				label: String(rec.label || "OAuth 客户端配置"),
+				category: "oauth-client",
+				categoryLabel: "OAuth 客户端（待授权）",
+				sourceDetail: "插件隐藏目录 · 需一键授权获取 token"
+			});
+			else if (rec.kind === "service_account" || rec.client_email) google.push({
 				id,
 				label: String(rec.label || "服务账号 " + rec.client_email),
 				category: "service-account",
@@ -1098,6 +1069,16 @@ async function discoverCredentials(dataDir, force = false) {
 			});
 		}
 	}
+	const gcloudAdc = path.join(homedir(), ".config", "gcloud", "application_default_credentials.json");
+	if (existsSync(gcloudAdc)) google.push({
+		id: "gcloud-adc:default",
+		label: "gcloud 默认应用凭证（ADC）",
+		category: "gcloud-file",
+		categoryLabel: "gcloud ADC 文件",
+		sourceDetail: gcloudAdc + "（其默认 scope 不含 Sheets，选中可读性以测试为准）",
+		filePath: gcloudAdc,
+		hasSheetsScope: false
+	});
 	const googleCredsPath = env.vars.GOOGLE_APPLICATION_CREDENTIALS;
 	if (googleCredsPath && existsSync(googleCredsPath)) google.push({
 		id: "env-file:GAPC",
@@ -1139,6 +1120,13 @@ async function discoverCredentials(dataDir, force = false) {
 		if (cid) googleOAuthClient = {
 			clientIdMasked: maskSecret(String(cid)),
 			source: "~/.config/gws/client_secret.json"
+		};
+	} catch {}
+	else if (existsSync(gcloudAdc)) try {
+		const ad = JSON.parse(await readFile(gcloudAdc, "utf8"));
+		if (ad.client_id && ad.client_secret) googleOAuthClient = {
+			clientIdMasked: maskSecret(String(ad.client_id)),
+			source: "gcloud ADC 客户端"
 		};
 	} catch {}
 	return {
@@ -1273,6 +1261,10 @@ async function resolveGoogleAuth(dataDir, optionId) {
 				mode: "api-key",
 				apiKey: env.vars[k]
 			};
+		}
+		if (id === "gcloud-adc:default") {
+			const p = path.join(homedir(), ".config", "gcloud", "application_default_credentials.json");
+			if (existsSync(p)) return buildFromExtracted(extractGoogleFromObj(readCredentialFileSync(p)), id);
 		}
 		if (id === "env-file:GAPC" && env.vars.GOOGLE_APPLICATION_CREDENTIALS) return buildFromExtracted(extractGoogleFromObj(readCredentialFileSync(env.vars.GOOGLE_APPLICATION_CREDENTIALS)), id);
 		const ref = (await readExternalRefs(hiddenDir)).find((r) => r.id === id);
@@ -4225,6 +4217,7 @@ function createCredentialController(deps) {
 			return;
 		}
 		if (action === "import-file") {
+			const pendingUrlResolve = String(cmd.urlToResolve || "").trim();
 			const platform = cmd.platform === "feishu" ? "feishu" : "google";
 			const filePath = String(cmd.filePath || "").trim().replace(/^~\//, process.env.HOME + "/");
 			const mode = cmd.mode === "reference" ? "reference" : "import";
@@ -4278,7 +4271,8 @@ function createCredentialController(deps) {
 						action: "start-google-oauth",
 						clientId: ex.client_id,
 						clientSecret: ex.client_secret,
-						label
+						label,
+						...pendingUrlResolve ? { urlToResolve: pendingUrlResolve } : {}
 					})).catch(() => {});
 					return;
 				}
@@ -4294,6 +4288,10 @@ function createCredentialController(deps) {
 			await buildAndPublish();
 			testAndPublish(platform, id).catch(() => {});
 			await deps.onCredentialChanged(platform);
+			if (pendingUrlResolve && deps.resolveLink && deps.onResolvedLink) try {
+				const lr = await deps.resolveLink(pendingUrlResolve);
+				await deps.onResolvedLink(lr);
+			} catch {}
 			return;
 		}
 		if (action === "start-google-oauth") {
@@ -4305,6 +4303,13 @@ function createCredentialController(deps) {
 			}
 			let clientId = String(cmd.clientId || "").trim();
 			let clientSecret = String(cmd.clientSecret || "").trim();
+			if (!clientId || !clientSecret) try {
+				const sel = await resolveGoogleAuth(dir);
+				if (sel.mode === "oauth" || sel.mode === "oauth-client-only") {
+					clientId = clientId || sel.clientId;
+					clientSecret = clientSecret || sel.clientSecret;
+				}
+			} catch {}
 			const gwsCs = path.join(process.env.HOME || "", ".config", "gws", "client_secret.json");
 			if ((!clientId || !clientSecret) && existsSync(gwsCs)) try {
 				const cs = JSON.parse(await readFile(gwsCs, "utf8"));
@@ -4313,7 +4318,15 @@ function createCredentialController(deps) {
 				clientSecret = clientSecret || n.client_secret || "";
 			} catch {}
 			if (!clientId || !clientSecret) {
-				const sh = (await Promise.resolve().then(() => credentials_exports)).readShellEnv();
+				const adcP = path.join(process.env.HOME || "", ".config", "gcloud", "application_default_credentials.json");
+				if (existsSync(adcP)) try {
+					const ad = JSON.parse(await readFile(adcP, "utf8"));
+					clientId = clientId || ad.client_id || "";
+					clientSecret = clientSecret || ad.client_secret || "";
+				} catch {}
+			}
+			if (!clientId || !clientSecret) {
+				const sh = readShellEnv();
 				clientId = clientId || sh.vars.GOOGLE_OAUTH_CLIENT_ID || "";
 				clientSecret = clientSecret || sh.vars.GOOGLE_OAUTH_CLIENT_SECRET || "";
 			}
@@ -4455,7 +4468,17 @@ function createCredentialController(deps) {
 				})();
 			});
 		});
-		await new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+		const tryListen = (port) => new Promise((resolve) => {
+			const onErr = () => {
+				resolve(false);
+			};
+			server.once("error", onErr);
+			server.listen(port, "127.0.0.1", () => {
+				server.off("error", onErr);
+				resolve(true);
+			});
+		});
+		if (!await tryListen(19876)) await tryListen(0);
 		const addr = server.address();
 		redirectUri = "http://127.0.0.1:" + (typeof addr === "object" && addr ? addr.port : 0) + "/oauth2callback";
 		const authUrl = "https://accounts.google.com/o/oauth2/v2/auth?client_id=" + encodeURIComponent(clientId) + "&redirect_uri=" + encodeURIComponent(redirectUri) + "&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fspreadsheets.readonly&access_type=offline&prompt=consent&state=" + encodeURIComponent(stateParam);
