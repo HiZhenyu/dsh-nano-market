@@ -530,6 +530,56 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     setTagInput("");
   };
 
+  const cleanSourceRow = (s) => ({
+    id: s.id, kind: s.kind, name: s.name, visibility: s.visibility,
+    owner: s.owner || "current-user", params: s.params || {}, tags: s.tags || [], createdAt: s.createdAt || "",
+  });
+  // 当前用户判定：本机用户（/Users/<name>/ 中的 name、rocky）与 current-user 均视为本人
+  const currentUserNames = () => {
+    const names = new Set(["current-user"]);
+    for (const s of sources) {
+      const v = String((s.params && (s.params.rootPath || s.params.dbPath)) || "");
+      if (v.indexOf("/Users/") === 0) { const parts = v.split("/"); if (parts[2]) names.add(parts[2]); }
+    }
+    return names;
+  };
+  const isSelfOwner = (s) => {
+    if (!s) return false;
+    const o = String(s.owner || "current-user");
+    return currentUserNames().has(o);
+  };
+  // 权限规则：个人→公共所有人可改；公共→个人仅添加者本人可改（UI 与逻辑双拦截）
+  const canChangeVisibility = (s, nextVis) => {
+    if (!s) return false;
+    const cur = s.visibility === "shared" ? "shared" : "personal";
+    if (cur === nextVis) return false;
+    if (nextVis === "shared") return true;
+    return isSelfOwner(s); // shared -> personal 必须本人是添加者
+  };
+  const changeSourceVisibility = async (s, nextVis) => {
+    if (!writer || !s) return;
+    if (!canChangeVisibility(s, nextVis)) {
+      setFormErr("无权修改：只有该数据源的添加者才能把公共改为个人");
+      setTimeout(() => setFormErr(""), 3000);
+      return;
+    }
+    setFormErr("");
+    const next = sources.map((x) => x.id === s.id ? Object.assign(cleanSourceRow(x), { visibility: nextVis }) : cleanSourceRow(x));
+    // 乐观更新快照，让界面立即切换
+    setIndex((prev) => {
+      if (!prev) return prev;
+      const ns = (prev.sources || []).map((x) => x.id === s.id ? Object.assign({}, x, { visibility: nextVis }) : x);
+      return Object.assign({}, prev, { sources: ns });
+    });
+    try {
+      await writer.save(next);
+      [600, 1600, 3200].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
+    } catch (e) {
+      setFormErr("修改可见范围失败：" + String((e && e.message) || e));
+      setTimeout(() => loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }), 600);
+    }
+  };
+
   const submitSource = async () => {
     if (!writer) return;
     const cand = buildDraftCandidate();
@@ -911,7 +961,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                     pt.columns.slice(0, 20).map((cn) => React.createElement(TagC, { key: cn, tone: "neutral" }, cn)),
                     pt.columns.length > 20 ? React.createElement("span", { style: small }, "+" + (pt.columns.length - 20)) : null) : null,
                   rows.length > 0 && hdrs.length > 0
-                    ? React.createElement("div", { style: { overflowX: "auto", borderRadius: "8px", border: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.07))" } },
+                    ? React.createElement("div", { className: "dv-preview-scroll", style: { overflowX: "auto", overflowY: "auto", maxHeight: "270px", borderRadius: "8px", border: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.07))" } },
                         React.createElement("table", { className: "dv-preview-table" },
                           React.createElement("thead", null, React.createElement("tr", null, hdrs.map((h) => React.createElement("th", { key: h, title: h }, h)))),
                           React.createElement("tbody", null, rows.map((row, ri) => React.createElement("tr", { key: ri },
@@ -973,24 +1023,26 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
             ),
           ),
         ),
-        // 底部预览区
-        React.createElement("div", { className: "dv-clean-card", style: { marginTop: "14px", padding: "15px 18px" } },
-          React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px", flexWrap: "wrap" } },
-            React.createElement("span", { style: { fontSize: "13.5px", fontWeight: 600 } }, "预览"),
-            React.createElement("span", { style: { ...small, fontSize: "12px" } }, "当前对象：" + candSummaryText()),
-            React.createElement("span", { style: { ...small, fontSize: "11.5px", marginLeft: "auto" } }, "只读拉取表结构与样本，不会写入或修改源数据"),
-          ),
-          previewBody,
-          React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "10px", marginTop: "14px", paddingTop: "13px", borderTop: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.08))" } },
-            formErr
-              ? React.createElement("span", { style: { fontSize: "12px", color: "#ef4444" } }, formErr)
-              : React.createElement("span", { style: small }, draftDupSource() ? "该源已接入，无需重复添加" : (submitReady() ? "可以预览确认内容，也可以直接添加" : "先在三栏中选择或填写一项即可预览/添加")),
+        // 预览区（操作按钮固定在最上方，位置不随下方表行数变化）
+        React.createElement("div", { className: "dv-clean-card", style: { marginTop: "14px", padding: "14px 18px 16px" } },
+          React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap", paddingBottom: "12px", borderBottom: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.08))" } },
+            React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", minWidth: 0 } },
+              React.createElement("span", { style: { fontSize: "13.5px", fontWeight: 600 } }, "预览"),
+              React.createElement("span", { style: { ...small, fontSize: "12px" } }, "当前对象：" + candSummaryText()),
+            ),
             React.createElement("div", { style: { marginLeft: "auto", display: "flex", gap: "10px", alignItems: "center" } },
               React.createElement(Btn, { variant: "outline", onClick: runCandidatePreview, disabled: pvBusy || !curCand || !!draftDupSource(), style: { minWidth: "84px" } }, pvBusy ? "预览中…" : "预览"),
               React.createElement(Btn, { variant: "ghost", onClick: () => { setShowForm(false); setFormErr(""); } }, "取消"),
               React.createElement(Btn, { variant: "primary", onClick: submitSource, disabled: saveState === "saving" || !submitReady() }, saveState === "saving" ? "正在添加…" : (draftDupSource() ? "已接入" : "＋ 添加数据源")),
             ),
           ),
+          React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", padding: "8px 0 10px", flexWrap: "wrap" } },
+            formErr
+              ? React.createElement("span", { style: { fontSize: "12px", color: "#ef4444" } }, formErr)
+              : React.createElement("span", { style: small }, draftDupSource() ? "该源已接入，无需重复添加" : (submitReady() ? "可以预览确认内容，也可以直接添加" : "先在三栏中选择或填写一项即可预览/添加")),
+            React.createElement("span", { style: { ...small, fontSize: "11px", marginLeft: "auto" } }, "只读拉取表结构与样本，不会写入或修改源数据"),
+          ),
+          previewBody,
         ),
       ),
     );
@@ -1166,6 +1218,30 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                     React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "7px", marginBottom: "12px", flexWrap: "wrap" } },
                       React.createElement("span", { style: { fontSize: "15px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, viewSrc.name || viewSrc.id),
                       React.createElement(TagC, { tone: "neutral" }, kindShort(viewSrc.kind)),
+                      React.createElement("span", { style: { display: "inline-flex", alignItems: "center", gap: "4px", marginLeft: "4px", paddingLeft: "10px", borderLeft: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.1))" }, title: "可见范围规则：个人改公共所有人都可以；公共改个人只有添加者本人可以" },
+                        React.createElement("span", { style: { ...small, fontSize: "11.5px", marginRight: "2px" } }, "范围"),
+                        (() => {
+                          const isPersonal = viewSrc.visibility !== "shared";
+                          const canToPersonal = isPersonal || canChangeVisibility(viewSrc, "personal");
+                          return React.createElement("button", {
+                            type: "button",
+                            className: "dv-vis-pill" + (isPersonal ? " dv-vis-pill-on" : "") + (!isPersonal && !canToPersonal ? " dv-vis-pill-lock" : ""),
+                            title: isPersonal ? "当前为个人（仅自己可见）" : (canToPersonal ? "点击改为个人（仅自己可见）" : "仅添加者可把公共改为个人（非你添加的公共源不可改为个人）"),
+                            disabled: isPersonal || !canToPersonal,
+                            onClick: () => { if (!isPersonal && canToPersonal) changeSourceVisibility(viewSrc, "personal"); },
+                          }, isPersonal ? "个人 ✓" : "个人");
+                        })(),
+                        (() => {
+                          const isShared = viewSrc.visibility === "shared";
+                          return React.createElement("button", {
+                            type: "button",
+                            className: "dv-vis-pill" + (isShared ? " dv-vis-pill-on" : ""),
+                            title: isShared ? "当前为公共（团队共享，所有人可见）" : "点击改为公共（团队共享，所有人都可以把个人改为公共）",
+                            disabled: isShared,
+                            onClick: () => { if (!isShared) changeSourceVisibility(viewSrc, "shared"); },
+                          }, isShared ? "公共 ✓" : "公共");
+                        })(),
+                      ),
                       (viewSrc.tags || []).map((tg) => React.createElement(TagC, { key: tg, tone: "quiet" }, tg)),
                       React.createElement("div", { style: { marginLeft: "auto" } },
                         React.createElement(Btn, { variant: "ghost", size: "sm", disabled: scanningSrc, onClick: () => refreshSourceNow(viewSrc.id) }, scanningSrc ? "刷新中…" : "↻ 刷新表")),
@@ -1424,6 +1500,12 @@ function apply(ctx) {
       '.dv-add-entry-btn:hover{background:rgba(59,130,246,0.12);border-color:rgba(59,130,246,0.45)}',
       '.dv-form-band{display:grid;grid-template-columns:minmax(180px,1.05fr) minmax(180px,0.85fr) minmax(280px,1.7fr);gap:16px;align-items:start}',
       '@media (max-width:1200px){.dv-add-cols{grid-template-columns:1fr}.dv-form-band{grid-template-columns:1fr}}',
+      '.dv-vis-pill{height:24px;padding:0 10px;border-radius:999px;border:1px solid transparent;background:transparent;color:var(--dsw-alias-label-secondary,#64748b);font:inherit;font-size:11.5px;line-height:22px;cursor:pointer;transition:all .14s}',
+      '.dv-vis-pill:hover:not(:disabled){border-color:rgba(59,130,246,0.35);color:#2563eb}',
+      '.dv-vis-pill:disabled{cursor:default}',
+      '.dv-vis-pill-on{background:rgba(59,130,246,0.11)!important;color:#2563eb!important;font-weight:600}',
+      '.dv-vis-pill-lock{background:rgba(148,163,184,0.08)!important;color:#cbd5e1!important;cursor:not-allowed!important}',
+      '.dv-preview-scroll thead th{position:sticky;top:0;z-index:1;box-shadow:0 1px 0 rgba(15,23,42,0.06)}',
       '.dv-primary-btn{padding:7px 16px;border-radius:9px;border:0;background:#3b82f6;color:#ffffff;font:inherit;font-size:13px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(59,130,246,0.25);transition:background .15s,opacity .15s;white-space:nowrap}',
       '.dv-primary-btn:hover{background:#2563eb}',
       '.dv-primary-btn:disabled{opacity:0.55;cursor:default}',

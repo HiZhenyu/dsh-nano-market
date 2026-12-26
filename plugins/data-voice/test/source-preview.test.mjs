@@ -13,5 +13,5 @@ test("buildCandidatePreview(demo) 真实列出 demo 三张表、字段名与前 
   assert.equal(r.tables.length, 3);
   assert.ok(r.tables[0].columns.length > 0, "应返回列名");
   assert.ok(r.tables[0].sampleRows.length > 0, "应返回真实样本行");
-  assert.ok(r.tables[0].sampleRows.length <= 3);
+  assert.ok(r.tables[0].sampleRows.length <= 5);
 });

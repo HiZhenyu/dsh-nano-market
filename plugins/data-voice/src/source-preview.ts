@@ -45,12 +45,12 @@ export async function buildCandidatePreview(kind: SourceKind, params: Record<str
     const slice = refs.slice(0, 12);
     const tables: CandidatePreviewTable[] = await Promise.all(slice.map(async (ref) => {
       const schema = await adapter.describeSchema(cfg, ref.tableId).catch(() => null);
-      const rows = await adapter.sampleRows(cfg, ref.tableId, 3).catch(() => []);
+      const rows = await adapter.sampleRows(cfg, ref.tableId, 5).catch(() => []);
       return {
         tableId: ref.tableId,
         displayName: ref.displayName || ref.tableId,
         columns: schema ? schema.columns.map((c) => c.name).slice(0, 24) : [],
-        sampleRows: sanitizePreviewRows(rows, 3),
+        sampleRows: sanitizePreviewRows(rows, 5),
       };
     }));
     return { key, ok: true, kind, typeLabel, totalTables: refs.length, tables, ...(refs.length > 12 ? { truncated: true } : {}), updatedAt: now };
