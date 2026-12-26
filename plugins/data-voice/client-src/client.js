@@ -179,27 +179,22 @@ function sourcesFieldDefinition(field) {
 
 // 面板写通道：configForms get(ENTRY) → SettingsFormModel → edit+save（connect-lark 设置页同型）
 function createSourcesWriter(ctx) {
+  // 写通道 v2：ctx.remote.settings.update（官方 remote，无 configForms writable 栅栏）。
+  // settings.update(ns, patch, expectedRevision) 把 patch 合并进 data-voice 的用户配置节。
+  const getSettings = () => {
+    try {
+      const s = typeof ctx.get === "function" ? ctx.get("remote.settings") : (ctx.remote && ctx.remote.settings);
+      return s && typeof s.update === "function" ? s : null;
+    } catch { return null; }
+  };
   const dbg = (m) => { try { window.__DV_WRITER_DBG__ = (window.__DV_WRITER_DBG__ || []).concat(m); } catch { } };
-  if (!ctx.configForms || typeof ctx.configForms.get !== "function") { dbg("no configForms service: " + typeof ctx.configForms); return null; }
-  let scope;
-  try { scope = ctx.configForms.get(ENTRY); } catch (error) { dbg("get(" + ENTRY + ") threw: " + (error && error.message)); return null; }
-  if (!scope) { dbg("get(" + ENTRY + ") returned falsy"); return null; }
-  let form;
-  try { form = new P.SettingsFormModel(scope, [{ path: "sources", kind: "json" }].map(sourcesFieldDefinition)); }
-  catch (error) { dbg("SettingsFormModel threw: " + (error && error.message)); return null; }
-  dbg("writer ready");
-  try { const snap = scope.getSnapshot(); window.__DV_SCOPE__ = { writable: snap.writable, value: snap.value, keys: Object.keys(snap) }; } catch (e) { window.__DV_SCOPE__ = { err: String(e) }; }
+  const settings = getSettings();
+  if (!settings) { dbg("remote.settings.update 不可用"); return null; }
+  dbg("writer ready (settings.update)");
   return {
-    current() {
-      try {
-        const value = scope.getSnapshot().value;
-        return Array.isArray(value && value.sources) ? value.sources : [];
-      } catch { return []; }
-    },
     async save(next) {
-      form.actions().edit("sources", JSON.stringify(next, null, 2));
-      const result = await form.actions().save();
-      if (result && result.ok === false) throw new Error(result.error && result.error.message || "save failed");
+      const res = await settings.update("data-voice", { sources: next }, undefined);
+      if (res && res.ok === false) throw new Error(res.error && res.error.message || "settings.update 被拒绝");
     },
   };
 }
@@ -222,26 +217,33 @@ function DataVoicePanel(ctx, writer) {
   const [formErr, setFormErr] = React.useState("");
   const [saveState, setSaveState] = React.useState("idle"); // idle | saving | saved
   const [confirmId, setConfirmId] = React.useState(null);
-  const [draft, setDraft] = React.useState({ id: "", kind: "local", name: "", visibility: "personal", owner: "current-user", rootPath: "", dbPath: "", tags: "" });
+  const [draft, setDraft] = React.useState({ mode: "local", id: "", kind: "local", name: "", visibility: "personal", owner: "current-user", rootPath: "", dbPath: "", url: "", tags: "" });
 
   const submitSource = async () => {
     if (!writer) return;
     const id = draft.id.trim();
     if (!/^[A-Za-z0-9_.-]+$/.test(id)) { setFormErr(t("badId")); return; }
     // 基座合并：config.sources 非空用它；为空（文件模式首存）用索引快照里的现有源——
-    // 首次保存即把旧注册表整体迁入 config（宿主侧迁移因 HMR 事务死锁已移除）
-    const configList = writer.current();
+    // 整体写入：现有注册表（索引快照反映）+ 新源 → settings.update 落 config
     const indexSources = (index && Array.isArray(index.sources)) ? index.sources : [];
-    const list = configList.length > 0 ? configList : indexSources.map((s) => ({
+    const list = indexSources.map((s) => ({
       id: s.id, kind: s.kind, name: s.name, visibility: s.visibility,
       owner: s.owner || "current-user", params: s.params || {}, tags: s.tags || [], createdAt: s.createdAt || "",
     }));
     if (list.some((s) => s.id === id)) { setFormErr(t("dupId")); return; }
     const params = {};
-    if (draft.kind === "local" && draft.rootPath.trim()) params.rootPath = draft.rootPath.trim();
-    if (draft.kind === "sqlite" && draft.dbPath.trim()) params.dbPath = draft.dbPath.trim();
+    let kind = draft.mode === "link" ? "lark-base" : draft.mode;
+    if (draft.mode === "link" && draft.url.trim()) {
+      params.url = draft.url.trim();
+      const u = draft.url.toLowerCase();
+      if (u.includes("docs.google.com")) kind = "gws-sheet";
+      else if (u.includes("/base/")) kind = "lark-base";
+      else if (u.includes("/sheets/") || u.includes("/wiki/")) kind = "lark-sheet";
+    }
+    if (draft.mode === "local" && draft.rootPath.trim()) params.rootPath = draft.rootPath.trim();
+    if (draft.mode === "db" && draft.dbPath.trim()) params.dbPath = draft.dbPath.trim();
     const entry = {
-      id, kind: draft.kind, name: draft.name.trim() || id, visibility: draft.visibility,
+      id, kind, name: draft.name.trim() || id, visibility: draft.visibility,
       owner: draft.owner.trim() || "current-user", params,
       tags: draft.tags.split(/[,，]/).map((x) => x.trim()).filter(Boolean),
       createdAt: new Date().toISOString(),
@@ -380,28 +382,29 @@ function DataVoicePanel(ctx, writer) {
       onChange: (e) => setDraft({ ...draft, [key]: e.target.value }),
       ...(extra || {}),
     }));
+  // 添加表单 v2：入口模式并存切换（segmented）+ 控件区分（切换式优先，下拉只用于长列表）
+  const segBtn = (key, label) => React.createElement("button", {
+    key, className: "dv-seg" + (draft.mode === key ? " dv-seg-on" : ""),
+    onClick: () => setDraft({ ...draft, mode: key, kind: key === "link" ? "lark-base" : key }),
+  }, label);
   const formCard = showForm ? React.createElement("div", { className: "dv-card", style: { margin: "12px 0", cursor: "default", padding: "14px 16px" } },
-    React.createElement("div", { style: { fontWeight: 700, marginBottom: "4px" } }, t("formTitle")),
+    React.createElement("div", { style: { display: "flex", gap: "6px", marginBottom: "10px" } }, [
+      ["demo", "📊 示例数据"], ["local", "📁 文件夹·文件"], ["db", "🗄 本地数据库"], ["link", "🔗 链接"],
+    ].map(([key, label]) => segBtn(key, label))),
+    draft.mode === "link" ? input("🔗 数据源链接（飞书多维表格 / 飞书电子表格 / Google Sheets 链接，粘贴后自动识别类型）", "url", "https://xxx.feishu.cn/base/…") : null,
+    draft.mode === "local" ? input(t("formPathLocal"), "rootPath", "/path/to/folder-or-file.csv") : null,
+    draft.mode === "db" ? input(t("formPathSqlite"), "dbPath", "/path/to/db.sqlite") : null,
+    draft.mode === "demo" ? React.createElement("div", { style: { ...small, padding: "4px 0 8px" } }, "内置示例数据无需任何配置，直接登记即可使用。") : null,
     input(t("formId"), "id", "local-sales"),
     React.createElement("div", { style: { ...small, marginTop: "2px" } }, t("formIdHint")),
     input(t("formName"), "name", "销售本地文件"),
-    React.createElement("label", { style: { display: "block", marginTop: "8px" } },
-      React.createElement("div", { style: { ...small, marginBottom: "3px" } }, t("formKind")),
-      React.createElement("select", {
-        className: "dv-input", value: draft.kind,
-        onChange: (e) => setDraft({ ...draft, kind: e.target.value }),
-      }, KIND_ENUM.filter((k) => k === "demo" || k === "local" || k === "sqlite").map((k) =>
-        React.createElement("option", { key: k, value: k }, KIND_LABEL[k] || k)))),
-    React.createElement("label", { style: { display: "block", marginTop: "8px" } },
+    React.createElement("div", { style: { marginTop: "8px" } },
       React.createElement("div", { style: { ...small, marginBottom: "3px" } }, t("formVisibility")),
-      React.createElement("select", {
-        className: "dv-input", value: draft.visibility,
-        onChange: (e) => setDraft({ ...draft, visibility: e.target.value }),
-      },
-        React.createElement("option", { value: "personal" }, t("visPersonal")),
-        React.createElement("option", { value: "shared" }, t("visShared")))),
-    draft.kind === "local" ? input(t("formPathLocal"), "rootPath", "/path/to/folder-or-file.csv") : null,
-    draft.kind === "sqlite" ? input(t("formPathSqlite"), "dbPath", "/path/to/db.sqlite") : null,
+      React.createElement("div", { style: { display: "flex", gap: "6px" } },
+        [["personal", t("visPersonal")], ["shared", t("visShared")]].map(([v, label]) => React.createElement("button", {
+          key: v, className: "dv-seg" + (draft.visibility === v ? " dv-seg-on" : ""),
+          onClick: () => setDraft({ ...draft, visibility: v }),
+        }, label)))),
     input(t("formOwner"), "owner", "current-user"),
     input(t("formTags"), "tags", "订单, 财务"),
     React.createElement("div", { style: { ...small, marginTop: "2px" } }, t("formTags")),
@@ -596,6 +599,9 @@ function apply(ctx) {
       ".dv-btn-primary:disabled{opacity:0.5;cursor:default}",
       ".dv-btn-danger{border-color:rgba(239,68,68,0.5);color:#ef4444;padding:2px 8px;font-size:11px}",
       ".dv-btn-danger:hover{background:rgba(239,68,68,0.12)}",
+      ".dv-seg{padding:6px 14px;border-radius:8px;border:1px solid rgba(127,127,127,0.35);background:transparent;color:inherit;font:inherit;font-size:13px;cursor:pointer}",
+      ".dv-seg:hover{background:rgba(127,127,127,0.08)}",
+      ".dv-seg-on{border-color:#3b82f6;color:#3b82f6;background:rgba(59,130,246,0.08);font-weight:600}",
     ].join("\n");
     document.head.appendChild(style);
     return () => style.remove();
