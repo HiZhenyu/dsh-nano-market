@@ -91,6 +91,7 @@ export { demoAdapter } from "./adapters/demo.js";
 export { sqliteAdapter } from "./adapters/sqlite.js";
 export { pgAdapter, parseCsv as parsePgCsv } from "./adapters/pg.js";
 export { discoverLocalDatabases, ensureLocalPgCluster } from "./db-discovery.js";
+export { setPreview, getPreview, sanitizePreviewRows } from "./preview-cache.js";
 export { createFeishuSetup } from "./feishu-setup.js";
 export type { FeishuSetupState } from "./feishu-setup.js";
 export { resolveLinkInfo, parseDataLink, resolveLarkLink, normalizeLarkValue, matrixToSchema, matrixToRows, larkBaseAdapter, larkSheetAdapter, gwsSheetAdapter } from "./adapters/remote-links.js";

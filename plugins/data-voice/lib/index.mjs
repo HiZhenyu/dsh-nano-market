@@ -1820,7 +1820,35 @@ function getAdapter(kind) {
 	if (!a) throw new DataVoiceError("not-supported", "源类型 " + kind + " 暂未实现（支持 demo/local/sqlite/pg/lark-base/lark-sheet/gws-sheet）");
 	return a;
 }
+// src/preview-cache.ts
+const cache = /* @__PURE__ */ new Map();
+const MAX_KEYS = 600;
+function sanitizePreviewRows(rows, maxRows = 5) {
+	if (!Array.isArray(rows)) return [];
+	const out = [];
+	for (const r of rows.slice(0, maxRows)) {
+		if (!r || typeof r !== "object") continue;
+		const o = {};
+		for (const [k, v] of Object.entries(r)) if (v === null || v === void 0) o[k] = null;
+		else if (typeof v === "number" || typeof v === "boolean") o[k] = v;
+		else o[k] = String(typeof v === "object" ? JSON.stringify(v) : v).slice(0, 80);
+		out.push(o);
+	}
+	return out;
+}
+function setPreview(sourceId, tableId, rows) {
+	const key = sourceId + "\0" + tableId;
+	if (cache.size >= MAX_KEYS && !cache.has(key)) {
+		const first = cache.keys().next();
+		if (!first.done) cache.delete(first.value);
+	}
+	cache.set(key, rows);
+}
+function getPreview(sourceId, tableId) {
+	return cache.get(sourceId + "\0" + tableId);
+}
 // src/tools.ts
+/** 懒建档（§13 验收 3）：无档案表 → describeSchema + writeProfile（schemaSnapshot + tags=[]）。 */
 const LIST_TABLES_LIMIT = 200;
 function accessText(kind) {
 	switch (kind) {
@@ -1839,11 +1867,17 @@ async function findSource(store, sourceId) {
 	if (!cfg) throw new DataVoiceError("not-found", "数据源未注册: " + sourceId + "（先登记，或用 datavoice_list_sources 看现有源）");
 	return cfg;
 }
-/** 懒建档（§13 验收 3）：无档案表 → describeSchema + writeProfile（schemaSnapshot + tags=[]）。 */
+async function fillPreviewCache(adapter, cfg, tableId) {
+	try {
+		const rows = await adapter.sampleRows(cfg, tableId, 5);
+		setPreview(cfg.id, tableId, sanitizePreviewRows(rows, 5));
+	} catch {}
+}
 async function ensureProfile(store, tenant, cfg, tableId, displayName) {
 	const existing = await store.readProfile(tenant, cfg.id, tableId);
 	if (existing) return existing;
-	const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
+	const adapter = getAdapter(cfg.kind);
+	const schema = await adapter.describeSchema(cfg, tableId);
 	const now = (/* @__PURE__ */ new Date()).toISOString();
 	const doc = {
 		source: cfg.id,
@@ -1856,6 +1890,7 @@ async function ensureProfile(store, tenant, cfg, tableId, displayName) {
 		freshness: now,
 		rules: []
 	};
+	await fillPreviewCache(adapter, cfg, tableId);
 	await store.writeProfile(tenant, doc);
 	return doc;
 }
@@ -2235,6 +2270,7 @@ async function refreshTableProfile(store, tenant, sourceId, tableId, displayName
 		freshness: now,
 		rules: existing ? existing.rules : []
 	};
+	await fillPreviewCache(getAdapter(cfg.kind), cfg, tableId);
 	await store.writeProfile(tenant, doc);
 }
 /** 刷新一个数据源的全部表：新表懒建档、已有表重探 schema（标签/规则保留）。 */
@@ -2283,6 +2319,7 @@ async function readAllProfiles(store, tenant, sources) {
 		for (const tableId of tableIds) {
 			const doc = await store.readProfile(tenant, cfg.id, tableId).catch(() => null);
 			if (!doc) continue;
+			const pv = getPreview(cfg.id, tableId);
 			out.push({
 				sourceId: cfg.id,
 				sourceName: cfg.name,
@@ -2293,7 +2330,8 @@ async function readAllProfiles(store, tenant, sources) {
 				displayName: doc.displayName || (doc.table === tableId ? tableId : doc.table),
 				tags: doc.tags,
 				probedAt: doc.schemaSnapshot?.probedAt ?? doc.freshness ?? doc.updatedAt,
-				columns: doc.schemaSnapshot?.columns
+				columns: doc.schemaSnapshot?.columns,
+				...pv && pv.length ? { previewRows: pv } : {}
 			});
 		}
 	}
@@ -3335,4 +3373,4 @@ function apply(ctx, config = {}) {
 		} catch {}
 	};
 }
-export { Config, DataVoiceError, DataVoiceStore, apply, createDataVoiceTools, createFeishuSetup, demoAdapter, discoverLocalDatabases, ensureLocalPgCluster, getAdapter, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveLarkLink, resolveLinkInfo, sqliteAdapter };
+export { Config, DataVoiceError, DataVoiceStore, apply, createDataVoiceTools, createFeishuSetup, demoAdapter, discoverLocalDatabases, ensureLocalPgCluster, getAdapter, getPreview, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveLarkLink, resolveLinkInfo, sanitizePreviewRows, setPreview, sqliteAdapter };

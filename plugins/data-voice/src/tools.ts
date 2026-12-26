@@ -51,6 +51,15 @@ async function findSource(store: DataVoiceStore, sourceId: string): Promise<Sour
 }
 
 /** 懒建档（§13 验收 3）：无档案表 → describeSchema + writeProfile（schemaSnapshot + tags=[]）。 */
+import { setPreview, sanitizePreviewRows } from './preview-cache.js';
+
+async function fillPreviewCache(adapter: ReturnType<typeof getAdapter>, cfg: SourceConfig, tableId: string): Promise<void> {
+  try {
+    const rows = await adapter.sampleRows(cfg, tableId, 5);
+    setPreview(cfg.id, tableId, sanitizePreviewRows(rows, 5));
+  } catch { /* 样本预览失败不影响 schema 建档 */ }
+}
+
 async function ensureProfile(store: DataVoiceStore, tenant: string, cfg: SourceConfig, tableId: string, displayName?: string): Promise<ProfileDoc> {
   const existing = await store.readProfile(tenant, cfg.id, tableId);
   if (existing) return existing;
@@ -68,6 +77,7 @@ async function ensureProfile(store: DataVoiceStore, tenant: string, cfg: SourceC
     freshness: now,
     rules: [],
   };
+  await fillPreviewCache(adapter, cfg, tableId);
   await store.writeProfile(tenant, doc);
   return doc;
 }
@@ -356,6 +366,7 @@ export async function refreshTableProfile(store: DataVoiceStore, tenant: string,
     tags: existing ? existing.tags : [], access: accessText(cfg.kind),
     freshness: now, rules: existing ? existing.rules : [],
   };
+  await fillPreviewCache(getAdapter(cfg.kind), cfg, tableId);
   await store.writeProfile(tenant, doc);
 }
 

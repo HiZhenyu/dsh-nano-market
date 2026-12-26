@@ -10,6 +10,7 @@ import type { SourceConfig } from './types.js';
 import type { DbCandidate } from './db-discovery.js';
 import type { LinkResolution } from './adapters/remote-links.js';
 import type { FeishuSetupState } from './feishu-setup.js';
+import { getPreview } from './preview-cache.js';
 
 export interface DataVoiceIndexEntry {
   sourceId: string; sourceName: string; kind: string;
@@ -17,6 +18,8 @@ export interface DataVoiceIndexEntry {
   tableId: string; displayName: string; tags: string[]; probedAt: string;
   /** 面板档案视图所需：schema 快照列（name/type/nullable/sample） */
   columns?: { name: string; type: string; nullable: boolean; sample?: string }[];
+  /** 前 5 行样本预览（探 schema 时缓存写入，面板「数据预览」展示） */
+  previewRows?: Array<Record<string, unknown>>;
 }
 
 export interface DataVoiceIndexSnapshot {
@@ -50,12 +53,14 @@ async function readAllProfiles(store: DataVoiceStore, tenant: string, sources: S
     for (const tableId of tableIds) {
       const doc = await store.readProfile(tenant, cfg.id, tableId).catch(() => null);
       if (!doc) continue;
+      const pv = getPreview(cfg.id, tableId);
       out.push({
         sourceId: cfg.id, sourceName: cfg.name, kind: cfg.kind,
         visibility: cfg.visibility, owner: cfg.owner,
         tableId, displayName: doc.displayName || (doc.table === tableId ? tableId : doc.table),
         tags: doc.tags, probedAt: doc.schemaSnapshot?.probedAt ?? doc.freshness ?? doc.updatedAt,
         columns: doc.schemaSnapshot?.columns,
+        ...(pv && pv.length ? { previewRows: pv } : {}),
       });
     }
   }

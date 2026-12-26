@@ -637,98 +637,100 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   };
 
   // 过滤与多维度分组（归属 / 类型 / 标签）
-  const filteredSources = !q ? sources : sources.filter((s) => {
+  const [facet, setFacet] = React.useState("all");
+  const previewAskedRef = React.useRef(new Set());
+
+  // 分面筛选定义（归属 / 类型 / 标签），只展示本机真实存在的非零分类
+  const buildFacets = () => {
+    const mk = (key, label, match) => ({ key, label, match, count: sources.filter(match).length });
+    if (groupMode === "kind") {
+      return [
+        { key: "all", label: "全部类型", match: () => true, count: sources.length },
+        mk("local", "本地文件 / 目录", (s) => s.kind === "local"),
+        mk("sqlite", "SQLite", (s) => s.kind === "sqlite"),
+        mk("pg", "PostgreSQL", (s) => s.kind === "pg"),
+        mk("lark", "飞书表格", (s) => s.kind === "lark-sheet" || s.kind === "lark-base"),
+        mk("gws-sheet", "Google 表格", (s) => s.kind === "gws-sheet"),
+        mk("demo", "示例数据", (s) => s.kind === "demo"),
+      ].filter((d) => d.key === "all" || d.count > 0);
+    }
+    if (groupMode === "tag") {
+      const tags = [];
+      for (const s of sources) for (const tg of (s.tags || [])) if (!tags.includes(tg)) tags.push(tg);
+      tags.sort();
+      const out = [{ key: "all", label: "全部标签", match: () => true, count: sources.length }];
+      for (const tg of tags) out.push(mk("tag:" + tg, tg, (s) => (s.tags || []).includes(tg)));
+      out.push(mk("__none", "未打标签", (s) => !(s.tags && s.tags.length)));
+      return out.filter((d) => d.key === "all" || d.count > 0);
+    }
+    return [
+      { key: "all", label: "全部归属", match: () => true, count: sources.length },
+      mk("personal", "个人", (s) => s.visibility !== "shared"),
+      mk("shared", "团队共享", (s) => s.visibility === "shared"),
+    ];
+  };
+  const facetDefs = buildFacets();
+  const activeFacet = facetDefs.find((d) => d.key === facet) || facetDefs[0];
+
+  const filteredSources = sources.filter(activeFacet.match).filter((s) => {
+    if (!q) return true;
     if (String(s.name || "").toLowerCase().includes(q)) return true;
     if (metaSub(s).toLowerCase().includes(q)) return true;
     if ((s.tags || []).some((tg) => String(tg).toLowerCase().includes(q))) return true;
     return tables.some((x) => x.sourceId === s.id && (String(x.displayName || "").toLowerCase().includes(q) || String(x.tableId || "").toLowerCase().includes(q)));
   });
-  const buildGroups = () => {
-    if (groupMode === "vis") {
-      return [
-        { label: "个人", items: filteredSources.filter((s) => s.visibility !== "shared") },
-        { label: "团队共享", items: filteredSources.filter((s) => s.visibility === "shared") },
-      ];
-    }
-    if (groupMode === "kind") {
-      const buckets = [
-        { label: "本地文件夹 / 文件", match: (s) => s.kind === "local" },
-        { label: "SQLite 数据库", match: (s) => s.kind === "sqlite" },
-        { label: "PostgreSQL 数据库", match: (s) => s.kind === "pg" },
-        { label: "飞书表格（电子表格 / 多维）", match: (s) => s.kind === "lark-sheet" || s.kind === "lark-base" },
-        { label: "Google 表格", match: (s) => s.kind === "gws-sheet" },
-        { label: "示例数据", match: (s) => s.kind === "demo" },
-        { label: "其他", match: (s) => !["local", "sqlite", "pg", "lark-sheet", "lark-base", "gws-sheet", "demo"].includes(s.kind) },
-      ];
-      return buckets.map((b) => ({ label: b.label, items: filteredSources.filter(b.match) }));
-    }
-    const tags = [];
-    for (const s of filteredSources) for (const tg of (s.tags || [])) if (!tags.includes(tg)) tags.push(tg);
-    tags.sort();
-    const out = tags.map((tg) => ({ label: "标签 · " + tg, items: filteredSources.filter((s) => (s.tags || []).includes(tg)) }));
-    out.push({ label: "未打标签", items: filteredSources.filter((s) => !(s.tags && s.tags.length)) });
-    return out;
-  };
-  const sourceGroups = buildGroups();
+
+  const viewSrc = (activeSrc && filteredSources.some((s) => s.id === activeSrc.id)) ? activeSrc : (filteredSources[0] || null);
+  const wsTables = viewSrc ? tables.filter((x) => x.sourceId === viewSrc.id) : [];
+  const wsTable = viewSrc ? (wsTables.find((x) => x.tableId === tbl) || wsTables[0] || null) : null;
+
+  // 选中表若还没有样本预览，自动请求一次该表刷新（仅一次，不重复轮询打库）
+  React.useEffect(() => {
+    if (!wsTable || !writer || !writer.refreshTable) return;
+    if (Array.isArray(wsTable.previewRows) && wsTable.previewRows.length) return;
+    const key = wsTable.sourceId + "::" + wsTable.tableId;
+    if (previewAskedRef.current.has(key)) return;
+    previewAskedRef.current.add(key);
+    writer.refreshTable(wsTable.sourceId, wsTable.tableId).then(() => {
+      [1500, 3200].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
+    }).catch(() => undefined);
+  }, [wsTable && wsTable.sourceId, wsTable && wsTable.tableId, wsTable && Array.isArray(wsTable.previewRows) && wsTable.previewRows.length > 0]);
+
   const matchedTablesAcross = q ? tables.filter((x) => {
     return String(x.displayName || "").toLowerCase().includes(q) || String(x.tableId || "").toLowerCase().includes(q)
       || String(x.sourceName || "").toLowerCase().includes(q) || (x.tags || []).some((tg) => String(tg).toLowerCase().includes(q));
   }) : [];
 
-  const tableItem = (x, withSourceName) => {
-    const active2 = activeTbl && activeTbl.tableId === x.tableId && effSrc && activeTbl.sourceId === effSrc.id;
-    const cleanC = cleanCols(x.columns);
-    const colsLabel = x.columns ? (cleanC.length ? cleanC.length + " 列" : null) : null;
+  // 源行：紧凑侧栏式行（不截断中文名）
+  const SourceRow = (s) => {
+    const count = tables.filter((x) => x.sourceId === s.id).length;
+    const on = viewSrc && viewSrc.id === s.id;
     return React.createElement("div", {
-      key: x.sourceId + ":" + x.tableId,
-      className: "dv-tbl-item" + (active2 ? " dv-tbl-active" : ""),
-      onClick: () => {
-        if (withSourceName) { setSrc(x.sourceId); setTbl(x.tableId); setQuery(""); }
-        else setTbl(active2 ? null : x.tableId);
-      },
-      style: { minWidth: 0 },
+      key: s.id,
+      className: "dv-src-row" + (on ? " dv-src-row-on" : ""),
+      title: (s.name || s.id) + ((s.tags && s.tags.length) ? " · " + s.tags.join(" / ") : ""),
+      onClick: () => { setSrc(s.id); setTbl(null); setConfirmId(null); },
     },
-      React.createElement("span", { style: { color: "var(--dsw-alias-label-tertiary, #94a3b8)", display: "inline-flex", flexShrink: 0 } }, dvKindIcon("sheet", 15)),
-      React.createElement("span", { className: "dv-ellipsis", style: { flex: 1, minWidth: 0, fontSize: "13.5px", fontWeight: active2 ? 600 : 500, color: "var(--dsw-alias-label-primary, #0f172a)" } }, x.displayName || x.tableId),
-      withSourceName ? React.createElement(TagC, { tone: "quiet" }, x.sourceName || x.sourceId) : null,
-      (x.tags || []).slice(0, 2).map((tag) => React.createElement(TagC, { key: tag, tone: "quiet" }, tag)),
-      colsLabel ? React.createElement("span", { style: { ...small, flexShrink: 0 } }, colsLabel) : null,
-      React.createElement("span", { style: { color: "var(--dsw-alias-label-tertiary, #94a3b8)", fontSize: "15px", flexShrink: 0 } }, "›"),
+      React.createElement("div", { className: "dv-icon-tile", style: { width: "30px", height: "30px", borderRadius: "8px", ...dvKindTint(s.kind) } }, dvKindIcon(s.kind, 15)),
+      React.createElement("div", { style: { flex: 1, minWidth: 0 } },
+        React.createElement("div", { className: "dv-ellipsis", style: { fontSize: "13px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)" } }, s.name || s.id),
+        React.createElement("div", { className: "dv-ellipsis", style: { ...small, fontSize: "11px", marginTop: "2px" } }, metaSub(s)),
+      ),
+      React.createElement("span", { style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary, #94a3b8)", flexShrink: 0 } }, count + " 表"),
+      React.createElement("div", { className: "dv-del-wrap", onClick: (e) => e.stopPropagation() },
+        confirmId === s.id
+          ? React.createElement("button", { className: "dv-mini-danger", onClick: () => deleteSource(s.id) }, "确认删除")
+          : React.createElement("button", { className: "dv-icon-btn dv-src-del-btn", title: "移除数据源", onClick: () => deleteSource(s.id) }, "×"),
+      ),
     );
   };
 
-  const profileCard = (() => {
-    if (!activeTbl || q) return null;
-    const cols = cleanCols(activeTbl.columns);
-    return React.createElement("div", { className: "dv-clean-card", style: { marginTop: "14px", padding: "15px 18px", minWidth: 0 } },
-      React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px", flexWrap: "wrap" } },
-        React.createElement("span", { style: { fontSize: "14px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)" } }, activeTbl.displayName || activeTbl.tableId),
-        React.createElement("span", { style: { ...small } }, (effSrc && effSrc.name ? effSrc.name + " · " : "") + cols.length + " 个字段"),
-        React.createElement("div", { style: { marginLeft: "auto" } },
-          React.createElement(Btn, { variant: "outline", size: "sm", disabled: refreshingTbl, onClick: () => refreshOneTable(activeTbl.sourceId, activeTbl.tableId) }, refreshingTbl ? "刷新中…" : "↻ 刷新 schema")),
-      ),
-      cols.length > 0
-        ? React.createElement("div", { style: { overflowX: "auto" } },
-            React.createElement("table", { className: "dv-schema-table", style: { tableLayout: "fixed" } },
-              React.createElement("colgroup", null,
-                React.createElement("col", { key: "c0", style: { width: "32%" } }),
-                React.createElement("col", { key: "c1", style: { width: "16%" } }),
-                React.createElement("col", { key: "c2", style: { width: "10%" } }),
-                React.createElement("col", { key: "c3", style: { width: "42%" } }),
-              ),
-              React.createElement("thead", null, React.createElement("tr", null, ["列名", "类型", "可空", "示例"].map((h) => React.createElement("th", { key: h }, h)))),
-              React.createElement("tbody", null, cols.map((c) => React.createElement("tr", { key: c.name },
-                React.createElement("td", { className: "dv-ellipsis", title: c.name, style: { fontWeight: 500 } }, c.name),
-                React.createElement("td", { className: "dv-ellipsis" }, React.createElement(TagC, { tone: "neutral" }, c.type)),
-                React.createElement("td", { style: { color: "var(--dsw-alias-label-tertiary)" } }, c.nullable ? "✓" : "—"),
-                React.createElement("td", { className: "dv-sample-cell dv-ellipsis", title: String(c.sample !== undefined && c.sample !== null ? c.sample : "") }, String(c.sample !== undefined && c.sample !== null ? c.sample : "")),
-              ))),
-            ),
-            React.createElement("div", { style: { ...small, marginTop: "10px" } }, "最后探查：" + fmtTime(activeTbl.probedAt)),
-          )
-        : React.createElement("div", { style: { ...small, padding: "8px 0" } }, "暂无字段信息，点右上角「刷新 schema」获取"),
-    );
-  })();
+  const field = (label, key, placeholder, onValue) => React.createElement("div", { key, style: { marginTop: "12px" } },
+    label ? React.createElement("div", { style: { fontSize: "12px", fontWeight: 500, color: "var(--dsw-alias-label-secondary, #64748b)", marginBottom: "6px" } }, label) : null,
+    React.createElement("input", {
+      className: "dv-in", value: draft[key] || "", placeholder: placeholder || "",
+      onChange: (e) => { if (onValue) onValue(e.target.value); else setDraft((prev) => ({ ...prev, [key]: e.target.value })); },
+    }));
 
   const submitReady = () => {
     if (draftDupSource()) return false;
@@ -737,12 +739,6 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (draft.mode === "link") return !!draft.url.trim() && !!(linkMeta && linkMeta.ok && linkMeta.url === draft.url.trim());
     return false;
   };
-  const field = (label, key, placeholder, onValue) => React.createElement("div", { key, style: { marginTop: "12px" } },
-    label ? React.createElement("div", { style: { fontSize: "12px", fontWeight: 500, color: "var(--dsw-alias-label-secondary, #64748b)", marginBottom: "6px" } }, label) : null,
-    React.createElement("input", {
-      className: "dv-in", value: draft[key] || "", placeholder: placeholder || "",
-      onChange: (e) => { if (onValue) onValue(e.target.value); else setDraft((prev) => ({ ...prev, [key]: e.target.value })); },
-    }));
 
   const dupNotice = (dup) => dup ? React.createElement("div", { style: { marginTop: "6px", fontSize: "12px", color: "#0284c7", background: "rgba(14,165,233,0.08)", padding: "6px 10px", borderRadius: "8px" } },
     "已接入过，无需重复选择：当前已接入为「" + (dup.name || dup.id) + "」") : null;
@@ -751,7 +747,6 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const primaryLink = (href, label) => React.createElement("a", { className: "dv-primary-btn", href, target: "_blank", rel: "noreferrer", style: { display: "inline-block", textDecoration: "none", fontSize: "12px", padding: "6px 12px" } }, label);
   const scopeApplyUrl = (fs && fs.scopeApplyUrl) || "";
 
-  // 本地数据库候选：已接入的灰显标「已接入」且不可重复选择
   const dbPickerView = React.createElement("div", { style: { marginTop: "12px" } },
     React.createElement("div", { style: { display: "flex", alignItems: "center", marginBottom: "10px" } },
       React.createElement("span", { style: { fontSize: "12px", fontWeight: 500, color: "var(--dsw-alias-label-secondary, #64748b)" } }, "本机检测到 " + dbCandidates.length + " 个数据库，点击未接入的选择"),
@@ -809,7 +804,6 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
           ? React.createElement("div", { style: { marginTop: "8px", fontSize: "12px", color: "#d97706" } }, "暂未识别该链接，请检查链接是否完整可访问")
           : null
   ) : null;
-
   const feishuCard = showFsCard ? React.createElement("div", { className: "dv-clean-card", style: { marginTop: "10px", padding: "13px 14px", background: "var(--dsw-alias-bg-layer-2, #f8fafc)", borderRadius: "12px" } },
     fsAuthorizing
       ? React.createElement("div", { style: { display: "flex", gap: "14px", alignItems: "center" } },
@@ -904,31 +898,27 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     } catch { return null; }
   })();
 
-  // 浏览页权限/探表失败卡（不含新建表入口）
-  const probeErr = effSrc ? (index && index.probeErrors && index.probeErrors[effSrc.id]) : null;
-  const errIsLark = probeErr && (probeErr.code === "lark-permission" || probeErr.code === "lark-auth" || probeErr.code === "lark-missing" || (effSrc && (effSrc.kind === "lark-base" || effSrc.kind === "lark-sheet")));
+  const probeErr = viewSrc ? (index && index.probeErrors && index.probeErrors[viewSrc.id]) : null;
+  const errIsLark = probeErr && (probeErr.code === "lark-permission" || probeErr.code === "lark-auth" || probeErr.code === "lark-missing" || (viewSrc && (viewSrc.kind === "lark-base" || viewSrc.kind === "lark-sheet")));
   const probeErrCard = probeErr && !q ? React.createElement("div", { className: "dv-clean-card", style: { padding: "16px 18px", borderRadius: "12px", border: "1px solid rgba(245,158,11,0.3)", background: "rgba(245,158,11,0.04)" } },
     React.createElement("div", { style: { fontSize: "13.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } },
-      errIsLark ? ("已读到《" + (effSrc.name || "") + "》的标题，还差读取表格内容的权限") : "暂时没能拉取到表"
-    ),
+      errIsLark ? ("已读到《" + (viewSrc.name || "") + "》的标题，还差读取表格内容的权限") : "暂时没能拉取到表"),
     React.createElement("div", { style: { fontSize: "12.5px", color: "var(--dsw-alias-label-secondary)", marginTop: "5px", lineHeight: 1.6 } },
-      errIsLark ? "授权飞书个人身份（或给应用勾选表格权限）后，会把里面的所有 sheet / 数据表自动全部拉回来。" : probeErr.message
-    ),
+      errIsLark ? "授权飞书个人身份（或给应用勾选表格权限）后，会把里面的所有 sheet / 数据表自动全部拉回来。" : probeErr.message),
     fsAuthorizing ? React.createElement("div", { style: { display: "flex", gap: "14px", alignItems: "center", marginTop: "12px", padding: "10px", borderRadius: "10px", background: "var(--dsw-alias-bg-base, #fff)" } },
       renderQr(fs.qrDataUrl),
       React.createElement("div", null,
         React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600 } }, fs.qrDataUrl ? "请用飞书 App 扫码或在浏览器确认" : "正在生成二维码…"),
         fs.verificationUrl ? React.createElement("div", { style: { marginTop: "8px" } }, primaryLink(fs.verificationUrl, "在浏览器中授权")) : null,
-        React.createElement("div", { style: { ...small, marginTop: "6px" } }, "授权后自动拉取全部表，无需手动操作")
-      )
+        React.createElement("div", { style: { ...small, marginTop: "6px" } }, "授权后自动拉取全部表，无需手动操作"))
     ) : null,
     React.createElement("div", { style: { display: "flex", gap: "10px", alignItems: "center", marginTop: "12px", flexWrap: "wrap" } },
-      !fsAuthorizing ? React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runFs("auth", (effSrc.params && effSrc.params.url) ? effSrc.params.url : "") }, "一键授权飞书并自动拉表") : null,
+      !fsAuthorizing ? React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runFs("auth", (viewSrc.params && viewSrc.params.url) ? viewSrc.params.url : "") }, "一键授权飞书并自动拉表") : null,
       errIsLark && scopeApplyUrl ? React.createElement("a", { className: "dv-sub-btn", href: scopeApplyUrl, target: "_blank", rel: "noreferrer", style: { textDecoration: "none", display: "inline-block", fontSize: "12.5px" } }, "去飞书后台勾选表格权限 ↗") : null
     )
   ) : null;
 
-  // 新建视图：只显示表单，不显示已有数据源列表（Requirement 7）
+  // 新建视图：全宽容器 + 居中表单，不显示已有数据源
   if (showForm) {
     return React.createElement("div", { className: "dv-panel-root", style: { padding: "22px 28px", width: "100%", maxWidth: "none", flex: "1 1 0%", minWidth: 0, height: "100%", overflowY: "auto", boxSizing: "border-box" } },
       nativeDirDialog,
@@ -942,13 +932,79 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     );
   }
 
-  const skeletonView = React.createElement("div", { style: { marginTop: "20px", display: "grid", gridTemplateColumns: "minmax(240px, 280px) minmax(0, 1fr)", gap: "24px" } },
+  // 选中表的字段结构 + 真实数据预览详情卡
+  const detailPane = (() => {
+    if (!wsTable) return null;
+    const cols = cleanCols(wsTable.columns);
+    const pv = Array.isArray(wsTable.previewRows) ? wsTable.previewRows : [];
+    const pvHeaders = (() => {
+      const keys = [];
+      if (cols.length) for (const c of cols) if (pv.some((r) => r && Object.prototype.hasOwnProperty.call(r, c.name))) keys.push(c.name);
+      for (const r of pv) if (r) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
+      return keys;
+    })();
+    return React.createElement("div", { style: { minWidth: 0 } },
+      React.createElement("div", { className: "dv-clean-card", style: { padding: "15px 18px", minWidth: 0 } },
+        React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px", flexWrap: "wrap" } },
+          React.createElement("span", { style: { fontSize: "14px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)" } }, wsTable.displayName || wsTable.tableId),
+          React.createElement("span", { style: small }, cols.length + " 个字段"),
+          (wsTable.tags || []).map((tg) => React.createElement(TagC, { key: tg, tone: "quiet" }, tg)),
+          React.createElement("div", { style: { marginLeft: "auto" } },
+            React.createElement(Btn, { variant: "outline", size: "sm", disabled: refreshingTbl, onClick: () => refreshOneTable(wsTable.sourceId, wsTable.tableId) }, refreshingTbl ? "刷新中…" : "↻ 刷新 schema")),
+        ),
+        cols.length > 0
+          ? React.createElement("div", { style: { overflowX: "auto" } },
+              React.createElement("table", { className: "dv-schema-table dv-detail-schema", style: { tableLayout: "fixed" } },
+                React.createElement("colgroup", null,
+                  React.createElement("col", { style: { width: "26%" } }),
+                  React.createElement("col", { style: { width: "16%" } }),
+                  React.createElement("col", { style: { width: "11%" } }),
+                  React.createElement("col", { style: { width: "47%" } })),
+                React.createElement("thead", null, React.createElement("tr", null, ["列名", "类型", "可空", "示例"].map((h) => React.createElement("th", { key: h }, h)))),
+                React.createElement("tbody", null, cols.map((c) => React.createElement("tr", { key: c.name },
+                  React.createElement("td", { className: "dv-ellipsis", title: c.name, style: { fontWeight: 500 } }, c.name),
+                  React.createElement("td", { className: "dv-ellipsis" }, React.createElement(TagC, { tone: "neutral" }, c.type)),
+                  React.createElement("td", { style: { color: "var(--dsw-alias-label-tertiary)" } }, c.nullable ? "✓" : "—"),
+                  React.createElement("td", { className: "dv-ellipsis", title: String(c.sample !== undefined && c.sample !== null ? c.sample : "") }, String(c.sample !== undefined && c.sample !== null ? c.sample : "")),
+                )))),
+          )
+          : React.createElement("div", { style: { ...small, padding: "8px 0" } }, "暂无字段信息，点右上角「刷新 schema」获取"),
+        // 样本数据预览区（填充满宽屏右侧横向空间，直接看真实内容）
+        React.createElement("div", { style: { marginTop: "16px", paddingTop: "14px", borderTop: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.07))" } },
+          React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "8px", flexWrap: "wrap" } },
+            React.createElement("span", { style: { fontSize: "13px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "数据预览"),
+            React.createElement("span", { style: small }, pv.length ? ("前 " + pv.length + " 行真实样本") : "正在读取样本"),
+            viewSrc ? React.createElement("span", { style: { ...small, marginLeft: "auto" } }, "在输入框 @ 引用「" + (viewSrc.name || "") + "」可直接提问分析") : null,
+          ),
+          pv.length > 0 && pvHeaders.length > 0
+            ? React.createElement("div", { style: { overflowX: "auto", borderRadius: "8px", border: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.07))" } },
+                React.createElement("table", { className: "dv-preview-table" },
+                  React.createElement("thead", null, React.createElement("tr", null, pvHeaders.map((h) => React.createElement("th", { key: h, title: h }, h)))),
+                  React.createElement("tbody", null, pv.map((row, ri) => React.createElement("tr", { key: ri },
+                    pvHeaders.map((h) => {
+                      const v = row ? row[h] : undefined;
+                      const empty = v === undefined || v === null || v === "";
+                      return React.createElement("td", { key: h, title: empty ? "" : String(v) },
+                        empty ? React.createElement("span", { style: { color: "var(--dsw-alias-label-tertiary, #94a3b8)" } }, v === "" ? "" : "NULL") : String(v));
+                    }),
+                  ))),
+                )
+              )
+            : React.createElement("div", { style: { ...small, padding: "8px 0" } }, "样本数据拉取中，几秒后自动显示（或点上方「刷新 schema」重试）"),
+          React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "10px" } }, "最后探查：" + fmtTime(wsTable.probedAt)),
+        ),
+      ),
+    );
+  })();
+
+  const skeletonView = React.createElement("div", { className: "dv-browse-grid" },
+    React.createElement("div", { className: "dv-skel", style: { height: "220px", borderRadius: "10px" } }),
     React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "8px" } },
-      [1, 2, 3].map((n) => React.createElement("div", { key: n, className: "dv-clean-card dv-skel", style: { height: "82px" } }))),
-    React.createElement("div", { className: "dv-clean-card dv-skel", style: { height: "200px" } }),
+      [1, 2, 3, 4].map((n) => React.createElement("div", { key: n, className: "dv-clean-card dv-skel", style: { height: "50px" } }))),
+    React.createElement("div", { className: "dv-clean-card dv-skel", style: { height: "280px" } }),
   );
 
-  return React.createElement("div", { className: "dv-panel-root", style: { padding: "22px 28px", width: "100%", maxWidth: "none", flex: "1 1 0%", minWidth: 0, height: "100%", overflowY: "auto", boxSizing: "border-box" } },
+  return React.createElement("div", { className: "dv-panel-root", style: { padding: "22px 26px", width: "100%", maxWidth: "none", flex: "1 1 0%", minWidth: 0, height: "100%", overflowY: "auto", boxSizing: "border-box" } },
     React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "12px" } },
       React.createElement("div", null,
         React.createElement("div", { style: { fontSize: "20px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)", letterSpacing: "-0.01em" } }, "数据源"),
@@ -968,25 +1024,50 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
             React.createElement("div", { style: { fontSize: "14px", fontWeight: 500, color: "var(--dsw-alias-label-secondary)" } }, "还没有数据源"),
             React.createElement("div", { style: { ...small, marginTop: "6px" } }, "点击右上角「＋ 添加数据源」接入第一个数据"),
           )
-        : React.createElement("div", { style: { display: "grid", gridTemplateColumns: "minmax(240px, 280px) minmax(0, 1fr)", gap: "24px", marginTop: "18px", alignItems: "start" } },
+        : React.createElement("div", { className: "dv-browse-grid" },
+            // 第 1 栏：分面筛选导航（归属 / 类型 / 标签）
+            React.createElement("div", { className: "dv-facet-col", style: { minWidth: 0 } },
+              React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "7px", paddingLeft: "2px" } }, "分组方式"),
+              React.createElement("div", { className: "dv-track", style: { display: "flex", width: "100%" } },
+                [["vis", "归属"], ["kind", "类型"], ["tag", "标签"]].map(([k, label]) => React.createElement("button", {
+                  key: k, type: "button", className: "dv-track-btn" + (groupMode === k ? " dv-track-on" : ""),
+                  style: { flex: 1, padding: "4px 4px", fontSize: "12px" },
+                  onClick: () => { setGroupMode(k); setFacet("all"); },
+                }, label))),
+              React.createElement("div", { style: { ...small, fontSize: "11.5px", marginTop: "14px", marginBottom: "6px", paddingLeft: "2px" } }, "分类筛选"),
+              React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "2px" } },
+                facetDefs.map((d) => React.createElement("button", {
+                  key: d.key, type: "button",
+                  className: "dv-facet-item" + (activeFacet.key === d.key ? " dv-facet-item-on" : ""),
+                  onClick: () => { setFacet(d.key); setTbl(null); },
+                },
+                  React.createElement("span", { className: "dv-ellipsis", title: d.label }, d.label),
+                  React.createElement("span", { className: "dv-facet-count" }, d.count),
+                )),
+              ),
+            ),
+            // 第 2 栏：紧凑源列表（完整源名 + 表数 + 简短副行）
             React.createElement("div", { style: { minWidth: 0 } },
-              React.createElement("div", { style: { position: "relative", marginBottom: "10px" } },
+              React.createElement("div", { style: { position: "relative", marginBottom: "8px" } },
                 React.createElement("input", {
-                  className: "dv-in dv-search-in", value: query, placeholder: "搜索名称、标签或表名…",
+                  className: "dv-in dv-search-in", value: query, placeholder: "搜索源 / 标签 / 表名…",
                   onChange: (e) => setQuery(e.target.value),
                 }),
-                query ? React.createElement("button", { type: "button", onClick: () => setQuery(""), style: { position: "absolute", right: "8px", top: "6px", width: "20px", height: "20px", border: 0, borderRadius: "50%", background: "rgba(100,116,139,0.15)", color: "var(--dsw-alias-label-secondary)", cursor: "pointer", fontSize: "12px", lineHeight: "20px", padding: 0 } }, "×") : null,
+                query ? React.createElement("button", { type: "button", onClick: () => setQuery(""), style: { position: "absolute", right: "7px", top: "6px", width: "20px", height: "20px", border: 0, borderRadius: "50%", background: "rgba(100,116,139,0.15)", color: "var(--dsw-alias-label-secondary)", cursor: "pointer", fontSize: "12px", lineHeight: "20px", padding: 0 } }, "×") : null,
               ),
-              React.createElement("div", { className: "dv-track", style: { display: "flex", marginBottom: "14px" } },
-                [["vis", "按归属"], ["kind", "按类型"], ["tag", "按标签"]].map(([k, label]) => React.createElement("button", {
-                  key: k, type: "button", className: "dv-track-btn" + (groupMode === k ? " dv-track-on" : ""),
-                  style: { flex: 1, padding: "5px 8px", fontSize: "12px" },
-                  onClick: () => setGroupMode(k),
-                }, label))),
+              React.createElement("div", { className: "dv-facet-select-wrap" },
+                React.createElement("select", { className: "dv-facet-select", value: groupMode, onChange: (e) => { setGroupMode(e.target.value); setFacet("all"); } },
+                  React.createElement("option", { value: "vis" }, "按归属"),
+                  React.createElement("option", { value: "kind" }, "按类型"),
+                  React.createElement("option", { value: "tag" }, "按标签")),
+                React.createElement("select", { className: "dv-facet-select", value: activeFacet.key, onChange: (e) => setFacet(e.target.value) },
+                  facetDefs.map((d) => React.createElement("option", { key: d.key, value: d.key }, d.label + "（" + d.count + "）"))),
+              ),
               filteredSources.length > 0
-                ? sourceGroups.map((g) => sourceGroup(g.label, g.items))
-                : React.createElement("div", { style: { ...small, padding: "14px 4px" } }, "没有匹配「" + query + "」的数据源"),
+                ? React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "6px" } }, filteredSources.map(SourceRow))
+                : React.createElement("div", { style: { ...small, padding: "14px 4px" } }, "没有匹配的源"),
             ),
+            // 第 3 栏：工作区（搜索跨源结果 或 表列表 + 字段/数据预览详情）
             React.createElement("div", { style: { minWidth: 0 } },
               q ? React.createElement("div", null,
                   React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px" } },
@@ -995,26 +1076,51 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                     React.createElement("button", { type: "button", className: "dv-link-btn", style: { marginLeft: "auto" }, onClick: () => setQuery("") }, "清除搜索"),
                   ),
                   matchedTablesAcross.length > 0
-                    ? React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "6px" } }, matchedTablesAcross.slice(0, 40).map((x) => tableItem(x, true)))
+                    ? React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "6px" } },
+                        matchedTablesAcross.slice(0, 30).map((x) => React.createElement("div", {
+                          key: x.sourceId + ":" + x.tableId, className: "dv-tbl-item",
+                          onClick: () => { setFacet("all"); setSrc(x.sourceId); setTbl(x.tableId); setQuery(""); },
+                        },
+                          React.createElement("span", { className: "dv-ellipsis", style: { flex: 1, fontSize: "13px", fontWeight: 500 } }, x.displayName || x.tableId),
+                          React.createElement(TagC, { tone: "quiet" }, x.sourceName || x.sourceId),
+                          React.createElement("span", { style: small }, (x.columns ? x.columns.length : 0) + " 列 ›"),
+                        )))
                     : React.createElement("div", { className: "dv-clean-card", style: { padding: "20px", textAlign: "center", fontSize: "12.5px", color: "var(--dsw-alias-label-tertiary)" } }, "没有找到匹配表名、源名或标签的表"),
                 )
-                : effSrc ? React.createElement(React.Fragment, null,
-                    React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px", flexWrap: "wrap" } },
-                      React.createElement("span", { style: { fontSize: "15px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, effSrc.name || effSrc.id),
-                      React.createElement(TagC, { tone: "neutral" }, activeTablesAll.length + " 张表"),
-                      (effSrc.tags || []).map((tg) => React.createElement(TagC, { key: tg, tone: "quiet" }, tg)),
+                : viewSrc ? React.createElement("div", { style: { minWidth: 0 } },
+                    React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "7px", marginBottom: "12px", flexWrap: "wrap" } },
+                      React.createElement("span", { style: { fontSize: "15px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, viewSrc.name || viewSrc.id),
+                      React.createElement(TagC, { tone: "neutral" }, kindShort(viewSrc.kind)),
+                      (viewSrc.tags || []).map((tg) => React.createElement(TagC, { key: tg, tone: "quiet" }, tg)),
                       React.createElement("div", { style: { marginLeft: "auto" } },
-                        React.createElement(Btn, { variant: "ghost", size: "sm", disabled: scanningSrc, onClick: () => refreshSourceNow(effSrc.id) }, scanningSrc ? "刷新中…" : "↻ 刷新表")),
+                        React.createElement(Btn, { variant: "ghost", size: "sm", disabled: scanningSrc, onClick: () => refreshSourceNow(viewSrc.id) }, scanningSrc ? "刷新中…" : "↻ 刷新表")),
                     ),
                     probeErrCard
                       ? probeErrCard
-                      : activeTablesAll.length > 0
-                        ? React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "6px" } }, activeTablesAll.map((x) => tableItem(x, false)))
+                      : wsTables.length > 0
+                        ? React.createElement("div", { className: "dv-ws-split" },
+                            React.createElement("div", { className: "dv-ws-tables", style: { maxHeight: "calc(100vh - 220px)", overflowY: "auto" } },
+                              React.createElement("div", { style: { ...small, fontSize: "11px", padding: "4px 8px 8px" } }, "共 " + wsTables.length + " 张表"),
+                              wsTables.map((x) => {
+                                const on = wsTable && wsTable.tableId === x.tableId;
+                                const colN = cleanCols(x.columns).length || (x.columns ? x.columns.length : 0);
+                                return React.createElement("div", {
+                                  key: x.tableId, className: "dv-ws-tbl-row" + (on ? " dv-ws-tbl-row-on" : ""),
+                                  title: x.displayName || x.tableId,
+                                  onClick: () => setTbl(x.tableId),
+                                },
+                                  React.createElement("span", { style: { color: "var(--dsw-alias-label-tertiary, #94a3b8)", display: "inline-flex", flexShrink: 0 } }, dvKindIcon("sheet", 14)),
+                                  React.createElement("span", { className: "dv-ellipsis", style: { flex: 1, minWidth: 0 } }, x.displayName || x.tableId),
+                                  colN ? React.createElement("span", { style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary, #94a3b8)", flexShrink: 0 } }, colN + " 列") : null,
+                                );
+                              }),
+                            ),
+                            detailPane,
+                          )
                         : React.createElement("div", { className: "dv-clean-card", style: { padding: "22px 20px", textAlign: "center", fontSize: "12.5px", color: "var(--dsw-alias-label-tertiary)", borderStyle: "dashed" } },
                             React.createElement("div", null, "暂未读到表（新接入的源后台会自动探测）"),
-                            React.createElement("div", { style: { marginTop: "8px" } }, React.createElement("button", { type: "button", className: "dv-link-btn", onClick: () => refreshSourceNow(effSrc.id) }, "立即重新探测")),
+                            React.createElement("div", { style: { marginTop: "8px" } }, React.createElement("button", { type: "button", className: "dv-link-btn", onClick: () => refreshSourceNow(viewSrc.id) }, "立即重新探测")),
                           ),
-                    profileCard,
                   )
                   : null,
             ),
@@ -1209,6 +1315,32 @@ function apply(ctx) {
       '.dv-search-in{height:32px!important;padding:5px 28px 5px 12px!important;font-size:12.5px!important;border-radius:8px!important}',
       '@keyframes dvSkel{0%,100%{opacity:.55}50%{opacity:1}}',
       '.dv-skel{background:var(--dsw-alias-bg-layer-2,#f1f5f9)!important;border-style:dashed!important;animation:dvSkel 1.4s ease-in-out infinite}',
+      '.dv-browse-grid{display:grid;grid-template-columns:164px 252px minmax(0,1fr);gap:18px;margin-top:18px;align-items:start}',
+      '.dv-facet-item{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 9px;border-radius:8px;font-family:inherit;font-size:12.5px;line-height:18px;color:var(--dsw-alias-label-secondary,#64748b);cursor:pointer;border:0;background:transparent;width:100%;text-align:left;transition:background .14s,color .14s}',
+      '.dv-facet-item:hover{background:var(--dsw-alias-bg-layer-2,#f8fafc)}',
+      '.dv-facet-item-on,.dv-facet-item-on:hover{background:rgba(79,140,255,0.10);color:#2563eb;font-weight:600}',
+      '.dv-facet-count{font-size:11px;color:var(--dsw-alias-label-tertiary,#94a3b8);font-weight:400;flex-shrink:0}',
+      '.dv-facet-item-on .dv-facet-count{color:#2563eb}',
+      '.dv-src-row{display:flex;align-items:center;gap:10px;padding:9px 11px;border-radius:11px;border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.07));background:var(--dsw-alias-bg-layer-1,#ffffff);cursor:pointer;position:relative;transition:background .14s,border-color .14s,box-shadow .14s}',
+      '.dv-src-row:hover{background:var(--dsw-alias-bg-layer-2,#f8fafc)}',
+      '.dv-src-row-on,.dv-src-row-on:hover{border-color:#4f8cff;background:rgba(79,140,255,0.06);box-shadow:0 0 0 2px rgba(79,140,255,0.08)}',
+      '.dv-src-del-btn{position:absolute;right:8px;top:50%;transform:translateY(-50%);background:var(--dsw-alias-bg-layer-1,#fff)!important;border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.1))!important;border-radius:6px;box-shadow:0 1px 3px rgba(15,23,42,0.08)}',
+      '.dv-src-row:hover .dv-src-del-btn{opacity:0.85}',
+      '.dv-facet-select-wrap{display:none;flex-direction:column;gap:6px;margin-bottom:8px}',
+      '.dv-facet-select{height:30px;padding:3px 8px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,rgba(15,23,42,0.12));background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px}',
+      '.dv-ws-split{display:grid;grid-template-columns:220px minmax(0,1fr);gap:16px;align-items:start}',
+      '.dv-ws-tables{background:var(--dsw-alias-bg-layer-1,#fff);border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.07));border-radius:12px;padding:7px}',
+      '.dv-ws-tbl-row{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:8px;cursor:pointer;font-size:13px;color:var(--dsw-alias-label-primary,#1e293b);transition:background .14s,color .14s}',
+      '.dv-ws-tbl-row:hover{background:var(--dsw-alias-bg-layer-2,#f8fafc)}',
+      '.dv-ws-tbl-row-on,.dv-ws-tbl-row-on:hover{background:rgba(79,140,255,0.11);color:#2563eb;font-weight:600}',
+      '.dv-preview-table{border-collapse:collapse;font-size:12px;min-width:100%}',
+      '.dv-preview-table th{text-align:left;font-weight:500;font-size:11.5px;color:var(--dsw-alias-label-secondary,#64748b);padding:6px 10px;background:var(--dsw-alias-bg-layer-2,#f8fafc);border-bottom:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.08));white-space:nowrap}',
+      '.dv-preview-table td{padding:6px 10px;border-bottom:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.05));color:var(--dsw-alias-label-primary,#1e293b);white-space:nowrap;max-width:240px;overflow:hidden;text-overflow:ellipsis}',
+      '.dv-detail-schema th{white-space:nowrap;padding:6px 8px}',
+      '.dv-detail-schema td{padding:6px 8px}',
+      '@media (max-width:1580px){.dv-browse-grid{grid-template-columns:148px 238px minmax(0,1fr)}.dv-ws-split{grid-template-columns:200px minmax(0,1fr)}}',
+      '@media (max-width:1180px){.dv-browse-grid{grid-template-columns:244px minmax(0,1fr)}.dv-facet-col{display:none}.dv-facet-select-wrap{display:flex}}',
+      '@media (max-width:960px){.dv-ws-split{grid-template-columns:1fr}.dv-ws-tables{max-height:210px!important}}',
       '.dv-primary-btn{padding:7px 16px;border-radius:9px;border:0;background:#3b82f6;color:#ffffff;font:inherit;font-size:13px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(59,130,246,0.25);transition:background .15s,opacity .15s;white-space:nowrap}',
       '.dv-primary-btn:hover{background:#2563eb}',
       '.dv-primary-btn:disabled{opacity:0.55;cursor:default}',
