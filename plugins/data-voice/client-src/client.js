@@ -1,4 +1,5 @@
 // data-voice client v2：左侧栏入口 + 数据源面板 + @ 引用浮层。
+try { window.__DV_LOAD__ = (window.__DV_LOAD__ || 0) + 1; } catch { }
 // 数据通道（DESIGN.md「client 通道实测」）：
 //   host 把索引快照写 <dataDir>/index.json + 每个注册工作区根 .datavoice/index.json；
 //   client 经 ctx.remote.session.list() 找会话 → 其 cwd → ctx.remote.workspaceFiles.read(
@@ -10,6 +11,7 @@ const inject = ["slots", "locale", "remote", "configForms"];
 const NS = "data-voice.panel";
 const PACKAGE = "@oh-summy/data-voice";
 const PANEL_ID = "dataVoice";
+const ENTRY = "data-voice"; // cordis.patch.yml 的 entry id（configForms 写通道定位用）
 const POLL_MS = 10000;
 
 const zh = {
@@ -177,11 +179,16 @@ function sourcesFieldDefinition(field) {
 
 // 面板写通道：configForms get(ENTRY) → SettingsFormModel → edit+save（connect-lark 设置页同型）
 function createSourcesWriter(ctx) {
-  if (!ctx.configForms || typeof ctx.configForms.get !== "function") return null;
+  const dbg = (m) => { try { window.__DV_WRITER_DBG__ = (window.__DV_WRITER_DBG__ || []).concat(m); } catch { } };
+  if (!ctx.configForms || typeof ctx.configForms.get !== "function") { dbg("no configForms service: " + typeof ctx.configForms); return null; }
   let scope;
-  try { scope = ctx.configForms.get(ENTRY); } catch { return null; }
-  if (!scope) return null;
-  const form = new P.SettingsFormModel(scope, [{ path: "sources", kind: "json" }].map(sourcesFieldDefinition));
+  try { scope = ctx.configForms.get(ENTRY); } catch (error) { dbg("get(" + ENTRY + ") threw: " + (error && error.message)); return null; }
+  if (!scope) { dbg("get(" + ENTRY + ") returned falsy"); return null; }
+  let form;
+  try { form = new P.SettingsFormModel(scope, [{ path: "sources", kind: "json" }].map(sourcesFieldDefinition)); }
+  catch (error) { dbg("SettingsFormModel threw: " + (error && error.message)); return null; }
+  dbg("writer ready");
+  try { const snap = scope.getSnapshot(); window.__DV_SCOPE__ = { writable: snap.writable, value: snap.value, keys: Object.keys(snap) }; } catch (e) { window.__DV_SCOPE__ = { err: String(e) }; }
   return {
     current() {
       try {
@@ -221,7 +228,14 @@ function DataVoicePanel(ctx, writer) {
     if (!writer) return;
     const id = draft.id.trim();
     if (!/^[A-Za-z0-9_.-]+$/.test(id)) { setFormErr(t("badId")); return; }
-    const list = writer.current();
+    // 基座合并：config.sources 非空用它；为空（文件模式首存）用索引快照里的现有源——
+    // 首次保存即把旧注册表整体迁入 config（宿主侧迁移因 HMR 事务死锁已移除）
+    const configList = writer.current();
+    const indexSources = (index && Array.isArray(index.sources)) ? index.sources : [];
+    const list = configList.length > 0 ? configList : indexSources.map((s) => ({
+      id: s.id, kind: s.kind, name: s.name, visibility: s.visibility,
+      owner: s.owner || "current-user", params: s.params || {}, tags: s.tags || [], createdAt: s.createdAt || "",
+    }));
     if (list.some((s) => s.id === id)) { setFormErr(t("dupId")); return; }
     const params = {};
     if (draft.kind === "local" && draft.rootPath.trim()) params.rootPath = draft.rootPath.trim();
@@ -558,6 +572,8 @@ function DataVoicePopup(props, ctx) {
 }
 
 function apply(ctx) {
+  try { window.__DV_APPLY__ = (window.__DV_APPLY__ || 0) + 1; } catch { }
+  try {
   const t = ctx.locale.bind(NS);
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), "data-voice: dictionaries");
 
@@ -585,20 +601,31 @@ function apply(ctx) {
     return () => style.remove();
   }, "data-voice: panel styles");
 
+  // slots 注册统一带错误捕获：重复注册若抛错会静默回滚全部 slots（真机踩坑）。
+  const safeSlots = (slotName, makeReg, component) => ctx.effect(() => {
+    try {
+      return ctx.slots.inject(slotName, () => ctx.slots.register(makeReg(), component));
+    } catch (error) {
+      try { window.__DV_SLOT_ERR__ = (window.__DV_SLOT_ERR__ || []).concat(slotName + ": " + (error && error.message)); } catch { }
+    }
+  }, slotName);
+
   // 左侧栏入口（sidebar.panellist：id + order + label → 图标组件）
-  ctx.effect(() => ctx.slots.inject("sidebar.panellist", () => ctx.slots.register({
+  safeSlots("sidebar.panellist", () => ({
     name: "sidebar.panellist", id: PANEL_ID, order: 100, label: () => t("panel"), locale: NS,
-  }, DataVoiceIcon)), "data-voice: sidebar entry");
+  }), DataVoiceIcon);
 
   // 面板内容（main 槽 keyed = PANEL_ID；无 Session 绑定）
-  ctx.effect(() => ctx.slots.inject("main", () => ctx.slots.register({
+  safeSlots("main", () => ({
     name: "main", key: PANEL_ID, locale: NS,
-  }, (props) => DataVoicePanel(ctx, writer))), "data-voice: main panel");
+  }), (props) => DataVoicePanel(ctx, writer));
 
   // @ 浮层（composer input.overlay；session 级标准注入 useInput/inputActions）
-  // 注意：slots.register 的 name 必须等于被注入的槽位名（父槽 children 表声明的名字），
-  // 自造名会同步失败「slot … is not declared」（2026-12-26 真机实测）。
-  ctx.effect(() => ctx.slots.inject("conversation.input.overlay", () => ctx.slots.register({
+  safeSlots("conversation.input.overlay", () => ({
     name: "conversation.input.overlay", key: PACKAGE, locale: NS,
-  }, (props) => DataVoicePopup(props, ctx))), "data-voice: @ popup");
+  }), (props) => DataVoicePopup(props, ctx));
+  } catch (error) {
+    try { window.__DV_APPLY_ERR__ = (error && error.stack || String(error)); } catch { }
+    try { ctx?.logger?.warn?.("[data-voice] client apply 失败: " + (error && error.message)); } catch { }
+  }
 }
