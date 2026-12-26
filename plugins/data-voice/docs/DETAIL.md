@@ -12,7 +12,7 @@ Register sources from the sidebar panel or chat: local folders and files (CSV / 
 ### 2. @ references
 Type `@` in the composer to see and pick any registered source and table; the agent reads that table's profile (schema, tags, business rules) and fetches data on demand — no query code needed.
 
-### 3. Table profiles (self-evolving knowledge)
+### 3. Table profiles
 Every table gets a profile: schema snapshot, business tags, usage notes. Field meanings, join conventions and business semantics discovered during analysis flow back into the profile, so the next analysis of the same table starts smarter.
 
 ### 4. Multi-source
