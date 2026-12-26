@@ -17,6 +17,7 @@ import { writeIndexSnapshots } from "./snapshot.js";
 import { discoverLocalDatabases, type DbCandidate } from "./db-discovery.js";
 import { resolveLinkInfo, type LinkResolution } from "./adapters/remote-links.js";
 import { createFeishuSetup, type FeishuSetupState } from "./feishu-setup.js";
+import { buildCandidatePreview, type CandidatePreview } from "./source-preview.js";
 
 // configEditor：源注册表写回宿主配置的必经服务（未声明 inject 则 ctx.configEditor 为 undefined）
 export const inject = ["tools", "workspaceRegistry", "configEditor"];
@@ -53,6 +54,9 @@ export const Config = z.object({
   fsAction: z.string().default('').volatile(),
   fsNonce: z.number().default(0).volatile(),
   fsParam: z.string().default('').volatile(),
+  // 添加数据源底部「预览」：写入候选参数 JSON 并递增 previewNonce，宿主真实探表后写入快照 candidatePreview
+  previewCandidate: z.string().default('').volatile(),
+  previewNonce: z.number().default(0).volatile(),
 });
 
 // 宿主 configEditor 值可能是 volatile 包装（cosmokit）：归一为普通值再读（connect-lark plainConfig 同款）。
@@ -91,6 +95,8 @@ export { demoAdapter } from "./adapters/demo.js";
 export { sqliteAdapter } from "./adapters/sqlite.js";
 export { pgAdapter, parseCsv as parsePgCsv } from "./adapters/pg.js";
 export { discoverLocalDatabases, ensureLocalPgCluster } from "./db-discovery.js";
+export { buildCandidatePreview, candidatePreviewKey } from "./source-preview.js";
+export type { CandidatePreview } from "./source-preview.js";
 export { setPreview, getPreview, sanitizePreviewRows } from "./preview-cache.js";
 export { createFeishuSetup } from "./feishu-setup.js";
 export type { FeishuSetupState } from "./feishu-setup.js";
@@ -158,12 +164,13 @@ export function apply(ctx: any, config: any = {}) {
   let dbCandidates: DbCandidate[] = [];
   let linkResolution: LinkResolution | null = null;
   let feishuSetupState: FeishuSetupState | null = null;
+  let candidatePreviewState: CandidatePreview | null = null;
   const probeErrors: Record<string, { message: string; code?: string; at: string }> = {};
   const workspaceRoots = (): string[] => {
     try { return Array.from(new Set((ctx.workspaceRegistry?.list?.() ?? []).map((w: { path: string }) => String(w.path)))); } catch { return []; }
   };
   const sync = async () => {
-    await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState, probeErrors);
+    await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState, probeErrors, candidatePreviewState);
   };
   const toolDisposer = registerDataVoiceTools(ctx, { store, tenant: plain.activeTenant, sync });
   void sync().catch(() => {}); // 装配即刷一次快照（best effort）
@@ -270,6 +277,17 @@ export function apply(ctx: any, config: any = {}) {
   });
   let lastFsNonce = Number(readField('fsNonce') || 0);
   const initFsTimer = setTimeout(() => { void fsSetup.check().catch(() => {}); }, 1800);
+  let lastPreviewNonce = Number(readField('previewNonce') || 0);
+  const runCandidatePreview = async () => {
+    let spec: { kind?: string; params?: Record<string, string> } = {};
+    try { spec = JSON.parse(String(readField('previewCandidate') || '{}')); } catch { return; }
+    if (!spec || !spec.kind || !spec.params) return;
+    const nonceAtStart = Number(readField('previewNonce') || 0);
+    const res = await buildCandidatePreview(spec.kind as any, spec.params);
+    if (nonceAtStart !== Number(readField('previewNonce') || 0)) return; // 已发起新预览，丢弃旧结果
+    candidatePreviewState = res;
+    await sync();
+  };
   let lastResolveNonce = Number(readField('resolveNonce') || 0);
   const runLinkResolve = async () => {
     const url = String(readField('resolveUrl') || '').trim();
@@ -306,6 +324,11 @@ export function apply(ctx: any, config: any = {}) {
       try {
         const off = ctx.on(ev, (...args: unknown[]) => {
           if (ev === 'settings/document-updated' && args[0] !== undefined && String(args[0]) !== 'data-voice') return;
+          const pvN = Number(readField('previewNonce') || 0);
+          if (pvN !== lastPreviewNonce) {
+            lastPreviewNonce = pvN;
+            setTimeout(() => { void runCandidatePreview().catch(() => {}); }, 80);
+          }
           const fsN = Number(readField('fsNonce') || 0);
           if (fsN !== lastFsNonce) {
             lastFsNonce = fsN;

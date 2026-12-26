@@ -119,9 +119,21 @@ const en = {
   badId: "ID allows letters/digits/dots/dashes only",
 };
 
-// 模块级快照与位置缓存：重进面板立即渲染上次快照（不闪空状态），后台再静默拉最新
+// 模块级快照与位置缓存（含 sessionStorage 持久化）：刷新页面后再进面板第一帧即渲染，绝不闪骨架黑框
 let __dvLastIndexLoc = null;
 let __dvLastSnapshot = null;
+try {
+  const rawL = window.sessionStorage.getItem("datavoice:loc:v1");
+  if (rawL) { const l = JSON.parse(rawL); if (l && l.sessionId && l.abs) __dvLastIndexLoc = l; }
+  const rawS = window.sessionStorage.getItem("datavoice:snap:v1");
+  if (rawS) { const s = JSON.parse(rawS); if (s && Array.isArray(s.sources)) __dvLastSnapshot = s; }
+} catch { }
+function saveIndexCache() {
+  try {
+    if (__dvLastIndexLoc) window.sessionStorage.setItem("datavoice:loc:v1", JSON.stringify(__dvLastIndexLoc));
+    if (__dvLastSnapshot) window.sessionStorage.setItem("datavoice:snap:v1", JSON.stringify(__dvLastSnapshot));
+  } catch { }
+}
 
 async function loadIndex(ctx) {
   try {
@@ -140,7 +152,7 @@ async function loadIndex(ctx) {
     if (__dvLastIndexLoc) {
       try {
         const hit = parseOk(await wf.read(__dvLastIndexLoc.sessionId, __dvLastIndexLoc.abs, {}));
-        if (hit) { __dvLastSnapshot = hit; return hit; }
+        if (hit) { __dvLastSnapshot = hit; saveIndexCache(); return hit; }
       } catch { }
       __dvLastIndexLoc = null;
     }
@@ -165,11 +177,10 @@ async function loadIndex(ctx) {
     results.sort((a, b) => String(b.data.generatedAt || "").localeCompare(String(a.data.generatedAt || "")));
     __dvLastIndexLoc = { sessionId: results[0].s.sessionId, abs: results[0].abs };
     __dvLastSnapshot = results[0].data;
+    saveIndexCache();
     return __dvLastSnapshot;
   } catch { return __dvLastSnapshot || null; }
 }
-
-
 // ---- 侧边栏入口图标（logo 迷你版：三递进条 + 琥珀火花）----
 function DataVoiceIcon(props) {
   const size = props && props.size ? props.size : 18;
@@ -249,6 +260,10 @@ function createSourcesWriter(ctx) {
       const patch = { fsAction: action, fsParam: param || '', fsNonce: nonce };
       await settings.update('data-voice', patch, undefined);
       return nonce;
+    },
+    async previewCandidate(kind, params) {
+      const res = await settings.update("data-voice", { previewCandidate: JSON.stringify({ kind, params }), previewNonce: Date.now() }, undefined);
+      if (res && res.ok === false) throw new Error((res.error && res.error.message) || "preview settings.update 失败");
     },
     async resolveLink(url) {
       const nonce = Date.now();
@@ -459,9 +474,9 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (dupForCandidate(c)) return; // 已接入的数据库不可重复选
     setFormErr("");
     if (c.kind === "pg") {
-      setDraft((prev) => ({ ...prev, ...fillName(c.name, prev), dbSubKind: "pg", kind: "pg", pgHost: c.params.host || "127.0.0.1", pgPort: String(c.params.port || "5432"), pgUser: c.params.user || "", pgDatabase: c.params.database || "", dbPath: "", selectedDbId: c.id }));
+      setDraft((prev) => ({ ...prev, ...fillName(c.name, prev), mode: "db", dbSubKind: "pg", kind: "pg", pgHost: c.params.host || "127.0.0.1", pgPort: String(c.params.port || "5432"), pgUser: c.params.user || "", pgDatabase: c.params.database || "", dbPath: "", selectedDbId: c.id }));
     } else {
-      setDraft((prev) => ({ ...prev, ...fillName(c.name, prev), dbSubKind: "sqlite", kind: "sqlite", dbPath: c.params.dbPath || "", pgDatabase: "", selectedDbId: c.id }));
+      setDraft((prev) => ({ ...prev, ...fillName(c.name, prev), mode: "db", dbSubKind: "sqlite", kind: "sqlite", dbPath: c.params.dbPath || "", pgDatabase: "", selectedDbId: c.id }));
     }
   };
   const runDbScan = async () => {
@@ -497,7 +512,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     } catch (e) { setLinkResolving(false); }
   };
   const onLinkUrlChange = (v) => {
-    setDraft((prev) => ({ ...prev, url: v }));
+    setDraft((prev) => ({ ...prev, mode: v.trim() ? "link" : prev.mode, url: v }));
     setLinkMeta(null);
     if (linkTimerRef.current) clearTimeout(linkTimerRef.current);
     if (v.trim().indexOf("http") === 0) linkTimerRef.current = setTimeout(() => { triggerLinkResolve(v); }, 450);
@@ -524,6 +539,8 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
 
   const submitSource = async () => {
     if (!writer) return;
+    const cand = buildDraftCandidate();
+    if (!cand) { setFormErr("请先在三栏中选择或填写一项数据源"); return; }
     const dup = draftDupSource();
     if (dup) { setFormErr("该数据源已接入为「" + (dup.name || dup.id) + "」，无需重复添加"); return; }
     const list = sources.map((s) => ({
@@ -531,39 +548,11 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       owner: s.owner || "current-user", params: s.params || {}, tags: s.tags || [], createdAt: s.createdAt || "",
     }));
     const id = "src-" + Date.now().toString(36);
-    let kind = "local";
-    const params = {};
-    if (draft.mode === "local") {
-      if (!draft.rootPath.trim()) { setFormErr("请先选择文件夹/文件，或直接输入路径"); return; }
-      kind = "local"; params.rootPath = draft.rootPath.trim();
-    } else if (draft.mode === "db") {
-      if (!draft.selectedDbId) { setFormErr("请先点选一个数据库（灰色「已接入」的无需重复添加）"); return; }
-      if (draft.dbSubKind === "pg") {
-        if (!draft.pgDatabase.trim()) { setFormErr("请先点选一个 PostgreSQL 数据库"); return; }
-        kind = "pg";
-        params.host = (draft.pgHost || "127.0.0.1").trim(); params.port = String(draft.pgPort || "5432").trim();
-        params.database = draft.pgDatabase.trim();
-        if (draft.pgUser && draft.pgUser.trim()) params.user = draft.pgUser.trim();
-      } else {
-        if (!draft.dbPath.trim()) { setFormErr("请先点选一个 SQLite 数据库"); return; }
-        kind = "sqlite"; params.dbPath = draft.dbPath.trim();
-      }
-    } else if (draft.mode === "link") {
-      const u0 = draft.url.trim();
-      if (!u0) { setFormErr("请粘贴数据源链接"); return; }
-      if (!linkMeta || linkMeta.url !== u0) {
-        triggerLinkResolve(u0);
-        setFormErr("正在识别链接并拉取标题，请稍候一两秒再点添加");
-        return;
-      }
-      if (!linkMeta.ok) { setFormErr("链接暂未能读取权限，请按上方提示授权或开通权限后重试"); return; }
-      params.url = u0;
-      kind = linkMeta.kind || "lark-base";
-      if (linkMeta.appToken) params.appToken = linkMeta.appToken;
-      if (linkMeta.spreadsheetToken) params.spreadsheetToken = linkMeta.spreadsheetToken;
-    }
+    const params = Object.assign({}, cand.params);
+    const kind = cand.kind;
+    const autoName = params.database || basename(params.dbPath || params.rootPath || "") || (linkMeta && linkMeta.title) || id;
     const entry = {
-      id, kind, name: draft.name.trim() || (params.database || basename(params.dbPath || params.rootPath || String(u0 || params.url || ""))) || id,
+      id, kind, name: draft.name.trim() || autoName,
       visibility: draft.visibility, owner: draft.owner.trim() || "current-user", params,
       tags: selectedTags.slice(), createdAt: new Date().toISOString(),
     };
@@ -572,7 +561,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       await writer.save(list.concat([entry]));
       recentAddedRef.current[entry.id] = Date.now();
       setSaveState("saved"); setShowForm(false);
-      setSrc(entry.id); setTbl(null);
+      setSrc(entry.id); setTbl(null); setFacet("all");
       setDraft(blankDraft());
       setLinkMeta(null);
       [800, 2000, 4000, 7000, 11000].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
@@ -582,7 +571,6 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       setFormErr(t("saveFail") + ((error && error.message) ? error.message : String(error)));
     }
   };
-
   const deleteSource = async (id) => {
     if (!writer) return;
     if (confirmId !== id) { setConfirmId(id); setTimeout(() => setConfirmId((c) => (c === id ? null : c)), 3500); return; }
@@ -638,9 +626,11 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
 
   // 过滤与多维度分组（归属 / 类型 / 标签）
   const [facet, setFacet] = React.useState("all");
+  const [pvKey, setPvKey] = React.useState("");
+  const [pvBusy, setPvBusy] = React.useState(false);
+  const [pvSelTable, setPvSelTable] = React.useState(0);
   const previewAskedRef = React.useRef(new Set());
 
-  // 分面筛选定义（归属 / 类型 / 标签），只展示本机真实存在的非零分类
   const buildFacets = () => {
     const mk = (key, label, match) => ({ key, label, match, count: sources.filter(match).length });
     if (groupMode === "kind") {
@@ -684,7 +674,6 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const wsTables = viewSrc ? tables.filter((x) => x.sourceId === viewSrc.id) : [];
   const wsTable = viewSrc ? (wsTables.find((x) => x.tableId === tbl) || wsTables[0] || null) : null;
 
-  // 选中表若还没有样本预览，自动请求一次该表刷新（仅一次，不重复轮询打库）
   React.useEffect(() => {
     if (!wsTable || !writer || !writer.refreshTable) return;
     if (Array.isArray(wsTable.previewRows) && wsTable.previewRows.length) return;
@@ -701,7 +690,66 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       || String(x.sourceName || "").toLowerCase().includes(q) || (x.tags || []).some((tg) => String(tg).toLowerCase().includes(q));
   }) : [];
 
-  // 源行：紧凑侧栏式行（不截断中文名）
+  // 添加页候选预览：计算当前草稿对应的 { kind, params }
+  const candKeyOf = (kind, params) => {
+    const keys = Object.keys(params || {}).sort();
+    const sorted = {};
+    for (const k of keys) sorted[k] = params[k];
+    return JSON.stringify({ kind, params: sorted });
+  };
+  const buildDraftCandidate = () => {
+    if (draft.mode === "local") {
+      const rp = draft.rootPath.trim();
+      return rp ? { kind: "local", params: { rootPath: rp } } : null;
+    }
+    if (draft.mode === "db") {
+      if (draft.dbSubKind === "pg") {
+        if (!draft.pgDatabase.trim()) return null;
+        const p = { host: (draft.pgHost || "127.0.0.1").trim(), port: String(draft.pgPort || "5432").trim(), database: draft.pgDatabase.trim() };
+        if (draft.pgUser && draft.pgUser.trim()) p.user = draft.pgUser.trim();
+        return { kind: "pg", params: p };
+      }
+      return draft.dbPath.trim() ? { kind: "sqlite", params: { dbPath: draft.dbPath.trim() } } : null;
+    }
+    if (draft.mode === "link") {
+      const u = draft.url.trim();
+      if (!u) return null;
+      const known = linkMeta && linkMeta.ok && linkMeta.url === u;
+      const kind = known ? (linkMeta.kind || "lark-base") : (u.toLowerCase().includes("google") ? "gws-sheet" : "lark-sheet");
+      const p = { url: u };
+      if (known && linkMeta.spreadsheetToken) p.spreadsheetToken = linkMeta.spreadsheetToken;
+      if (known && linkMeta.appToken) p.appToken = linkMeta.appToken;
+      return { kind, params: p };
+    }
+    return null;
+  };
+  const curCand = buildDraftCandidate();
+  const curCandKey = curCand ? candKeyOf(curCand.kind, curCand.params) : "";
+  const candSummaryText = () => {
+    if (!curCand) return "尚未选择预览对象";
+    if (curCand.kind === "local") return "本地文件 · " + shortenPath(curCand.params.rootPath);
+    if (curCand.kind === "sqlite") return "SQLite · " + basename(curCand.params.dbPath);
+    if (curCand.kind === "pg") return "PostgreSQL · " + curCand.params.database;
+    return (curCand.kind === "gws-sheet" ? "Google 表格 · " : "飞书 · ") + draft.name.trim();
+  };
+
+  React.useEffect(() => {
+    const cp = index && index.candidatePreview;
+    if (cp && cp.key === pvKey && pvBusy) setPvBusy(false);
+  }, [index && index.candidatePreview, pvKey, pvBusy]);
+
+  const runCandidatePreview = async () => {
+    if (!writer || !writer.previewCandidate) return;
+    if (!curCand) { setFormErr("请先在三栏中选择或填写一个要预览的数据源"); return; }
+    if (draftDupSource()) { setFormErr("该数据源已接入过，无需重复预览添加"); return; }
+    setFormErr("");
+    setPvKey(curCandKey); setPvSelTable(0); setPvBusy(true);
+    try {
+      await writer.previewCandidate(curCand.kind, curCand.params);
+      [1200, 2500, 4200, 6500, 9500].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
+      setTimeout(() => setPvBusy(false), 16000);
+    } catch (e) { setPvBusy(false); setFormErr(String((e && e.message) || e)); }
+  };
   const SourceRow = (s) => {
     const count = tables.filter((x) => x.sourceId === s.id).length;
     const on = viewSrc && viewSrc.id === s.id;
@@ -725,61 +773,12 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     );
   };
 
-  const field = (label, key, placeholder, onValue) => React.createElement("div", { key, style: { marginTop: "12px" } },
-    label ? React.createElement("div", { style: { fontSize: "12px", fontWeight: 500, color: "var(--dsw-alias-label-secondary, #64748b)", marginBottom: "6px" } }, label) : null,
-    React.createElement("input", {
-      className: "dv-in", value: draft[key] || "", placeholder: placeholder || "",
-      onChange: (e) => { if (onValue) onValue(e.target.value); else setDraft((prev) => ({ ...prev, [key]: e.target.value })); },
-    }));
-
-  const submitReady = () => {
-    if (draftDupSource()) return false;
-    if (draft.mode === "local") return !!draft.rootPath.trim();
-    if (draft.mode === "db") return !!draft.selectedDbId && (draft.dbSubKind === "pg" ? !!draft.pgDatabase.trim() : !!draft.dbPath.trim());
-    if (draft.mode === "link") return !!draft.url.trim() && !!(linkMeta && linkMeta.ok && linkMeta.url === draft.url.trim());
-    return false;
-  };
-
-  const dupNotice = (dup) => dup ? React.createElement("div", { style: { marginTop: "6px", fontSize: "12px", color: "#0284c7", background: "rgba(14,165,233,0.08)", padding: "6px 10px", borderRadius: "8px" } },
-    "已接入过，无需重复选择：当前已接入为「" + (dup.name || dup.id) + "」") : null;
-
-  const renderQr = (dataUrl) => dataUrl ? React.createElement("img", { src: dataUrl, alt: "飞书授权二维码", style: { width: 124, height: 124, borderRadius: 8, border: "1px solid var(--dsw-alias-border-l1)", flexShrink: 0 } }) : null;
-  const primaryLink = (href, label) => React.createElement("a", { className: "dv-primary-btn", href, target: "_blank", rel: "noreferrer", style: { display: "inline-block", textDecoration: "none", fontSize: "12px", padding: "6px 12px" } }, label);
+  const submitReady = () => !!buildDraftCandidate() && !draftDupSource();
+  const dupNotice = (dup) => dup ? React.createElement("div", { style: { marginTop: "6px", fontSize: "12px", color: "#0284c7", background: "rgba(14,165,233,0.08)", padding: "5px 9px", borderRadius: "7px", fontSize: "11.5px" } },
+    "已接入为「" + (dup.name || dup.id) + "」，无需重复添加") : null;
+  const renderQr = (dataUrl) => dataUrl ? React.createElement("img", { src: dataUrl, alt: "飞书授权二维码", style: { width: 112, height: 112, borderRadius: 8, border: "1px solid var(--dsw-alias-border-l1)", flexShrink: 0 } }) : null;
+  const primaryLink = (href, label) => React.createElement("a", { className: "dv-primary-btn", href, target: "_blank", rel: "noreferrer", style: { display: "inline-block", textDecoration: "none", fontSize: "12px", padding: "5px 10px" } }, label);
   const scopeApplyUrl = (fs && fs.scopeApplyUrl) || "";
-
-  const dbPickerView = React.createElement("div", { style: { marginTop: "12px" } },
-    React.createElement("div", { style: { display: "flex", alignItems: "center", marginBottom: "10px" } },
-      React.createElement("span", { style: { fontSize: "12px", fontWeight: 500, color: "var(--dsw-alias-label-secondary, #64748b)" } }, "本机检测到 " + dbCandidates.length + " 个数据库，点击未接入的选择"),
-      React.createElement("div", { style: { marginLeft: "auto" } },
-        React.createElement("button", { type: "button", className: "dv-link-btn", disabled: scanning, onClick: runDbScan }, scanning ? "扫描中…" : "重新扫描")),
-    ),
-    dbCandidates.length > 0
-      ? React.createElement("div", { style: { maxHeight: "250px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "6px" } },
-          dbCandidates.map((c) => {
-            const isAdded = !!dupForCandidate(c);
-            const on = !isAdded && draft.selectedDbId === c.id;
-            return React.createElement("div", {
-              key: c.id,
-              className: "dv-db-opt" + (on ? " dv-db-opt-on" : "") + (isAdded ? " dv-db-opt-added" : ""),
-              onClick: () => { if (!isAdded) pickDbCandidate(c); },
-            },
-              React.createElement("div", { className: "dv-icon-tile", style: { width: "30px", height: "30px", borderRadius: "8px", ...dvKindTint(c.kind === "pg" ? "pg" : "sqlite") } }, dvKindIcon(c.kind === "pg" ? "pg" : "sqlite", 15)),
-              React.createElement("div", { style: { flex: 1, minWidth: 0 } },
-                React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "6px" } },
-                  React.createElement("span", { style: { fontSize: "13px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, c.name),
-                  React.createElement(TagC, { tone: "quiet" }, c.kind === "pg" ? "PostgreSQL" : "SQLite"),
-                ),
-                React.createElement("div", { className: "dv-ellipsis", style: { ...small, fontSize: "11.5px", marginTop: "2px" } }, c.kind === "pg" ? ("本机服务 · " + (c.params && c.params.port)) : shortenPath(c.sub || "")),
-              ),
-              isAdded
-                ? React.createElement(TagC, { tone: "quiet" }, "已接入")
-                : (on ? React.createElement("span", { style: { color: "#3b82f6", fontWeight: 700, fontSize: "14px" } }, "✓") : null),
-            );
-          }),
-        )
-      : React.createElement("div", { style: { padding: "16px 12px", textAlign: "center", color: "var(--dsw-alias-label-tertiary)", fontSize: "12px" } },
-          scanning ? "正在扫描本机数据库…" : "暂未自动发现数据库，点右上角「重新扫描」再试一次"),
-  );
 
   const uLower = draft.url.trim().toLowerCase();
   const isFeishuLink = uLower.indexOf("feishu") >= 0 || uLower.indexOf("larksuite") >= 0;
@@ -787,116 +786,222 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const feishuLinkFailed = !!(isFeishuLink && linkMeta && linkMeta.url === draft.url.trim() && !linkMeta.ok);
   const fsAuthorizing = !!(fs && fs.status === "authorizing");
   const fsInstalling = !!(fs && fs.status === "installing-cli");
-  const showFsCard = isFeishuLink && (feishuLinkFailed || fsAuthorizing || fsInstalling || (linkResolving && fs && fs.status === "need-cli"));
+  const showFsCard = isFeishuLink && (feishuLinkFailed || fsAuthorizing || fsInstalling);
 
-  const linkStatusView = draft.mode === "link" ? (
+  const linkStatusView = draft.url.trim() ? (
     linkResolving && !linkMeta
-      ? React.createElement("div", { style: { marginTop: "8px", fontSize: "12px", color: "#3b82f6" } }, "⟳ 正在识别链接并拉取标题…")
+      ? React.createElement("div", { style: { marginTop: "8px", fontSize: "12px", color: "#3b82f6" } }, "正在识别链接标题…")
       : linkMeta && linkMeta.ok
-        ? React.createElement("div", { style: { marginTop: "8px", padding: "9px 12px", borderRadius: "10px", background: "rgba(34,197,94,0.08)", fontSize: "12px" } },
+        ? React.createElement("div", { style: { marginTop: "8px", padding: "8px 10px", borderRadius: "9px", background: "rgba(34,197,94,0.08)", fontSize: "11.5px", lineHeight: 1.5 } },
             React.createElement("div", { style: { fontWeight: 600, color: "#16a34a" } }, "✓ " + (linkMeta.typeLabel || "") + " · " + (linkMeta.title || "")),
-            linkMeta.tableCount !== undefined ? React.createElement("div", { style: { opacity: 0.85, marginTop: "3px", color: "var(--dsw-alias-label-secondary)" } }, "共 " + linkMeta.tableCount + " 张表" + (linkMeta.previewTables && linkMeta.previewTables.length ? "：" + linkMeta.previewTables.join("、") : "")) : null)
+            linkMeta.tableCount !== undefined ? React.createElement("div", { style: { color: "var(--dsw-alias-label-secondary)", marginTop: "2px" } }, "共 " + linkMeta.tableCount + " 张表") : null)
         : linkMeta && !linkMeta.ok && isGoogleLink
-          ? React.createElement("div", { style: { marginTop: "8px", padding: "9px 12px", borderRadius: "10px", background: "rgba(245,158,11,0.08)", fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } },
-              React.createElement("div", null, "Google 表格暂未直接读取到（可设「知道链接可查看」，或在表格分享设置里放开权限）。"),
-              React.createElement("button", { type: "button", className: "dv-link-btn", style: { marginTop: "4px", paddingLeft: 0 }, onClick: () => triggerLinkResolve(draft.url) }, "重新识别"))
-        : linkMeta && !linkMeta.ok && !isFeishuLink
-          ? React.createElement("div", { style: { marginTop: "8px", fontSize: "12px", color: "#d97706" } }, "暂未识别该链接，请检查链接是否完整可访问")
+          ? React.createElement("div", { style: { marginTop: "8px", fontSize: "11.5px", color: "#d97706" } }, "Google 表格暂未直接读到，可点击底部「预览」重试或检查分享权限")
           : null
   ) : null;
-  const feishuCard = showFsCard ? React.createElement("div", { className: "dv-clean-card", style: { marginTop: "10px", padding: "13px 14px", background: "var(--dsw-alias-bg-layer-2, #f8fafc)", borderRadius: "12px" } },
+
+  const feishuCard = showFsCard ? React.createElement("div", { style: { marginTop: "8px", padding: "10px 12px", background: "var(--dsw-alias-bg-layer-2, #f8fafc)", borderRadius: "10px", fontSize: "12px" } },
     fsAuthorizing
-      ? React.createElement("div", { style: { display: "flex", gap: "14px", alignItems: "center" } },
+      ? React.createElement("div", { style: { display: "flex", gap: "10px", alignItems: "center" } },
           renderQr(fs.qrDataUrl),
           React.createElement("div", null,
-            React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, fs.qrDataUrl ? "请用飞书 App 扫码，或在浏览器确认授权" : "正在生成授权二维码…"),
-            fs.verificationUrl ? React.createElement("div", { style: { marginTop: "8px" } }, primaryLink(fs.verificationUrl, "在浏览器中授权")) : null,
-            React.createElement("div", { style: { ...small, marginTop: "6px" } }, "授权完成后会自动拉回该链接的所有表与标题"))
-        )
+            React.createElement("div", { style: { fontWeight: 600 } }, fs.qrDataUrl ? "扫码或浏览器授权后自动拉表" : "生成二维码中…"),
+            fs.verificationUrl ? React.createElement("div", { style: { marginTop: "6px" } }, primaryLink(fs.verificationUrl, "在浏览器授权")) : null))
       : fsInstalling
-        ? React.createElement("div", { style: { fontSize: "12.5px", color: "#3b82f6" } }, "⟳ 正在安装 lark-cli，装好后自动进入授权…")
-        : fs && fs.status === "need-cli"
-          ? React.createElement("div", null,
-              React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600 } }, "读取飞书表格需要先安装 lark-cli"),
-              React.createElement("div", { style: { ...small, marginTop: "4px" } }, "点击下方按钮一键安装，装完自动进入飞书授权"),
-              React.createElement("div", { style: { marginTop: "10px" } }, React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runFs("install-cli") }, "一键安装 lark-cli"))
-            )
-          : React.createElement("div", null,
-              React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 500, color: "var(--dsw-alias-label-primary)" } }, "当前还缺这个飞书文档的表格读取权限"),
-              React.createElement("div", { style: { ...small, marginTop: "4px" } }, "点「一键授权飞书」扫码确认后，会自动重新拉取该链接的所有 sheet / 数据表"),
-              React.createElement("div", { style: { display: "flex", gap: "10px", alignItems: "center", marginTop: "10px", flexWrap: "wrap" } },
-                React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runFs("auth", draft.url.trim()) }, "一键授权飞书"),
-                scopeApplyUrl ? React.createElement("a", { className: "dv-link-btn", href: scopeApplyUrl, target: "_blank", rel: "noreferrer", style: { textDecoration: "none" } }, "去后台勾选表格权限 ↗") : null
-              )
-            )
+        ? React.createElement("div", { style: { color: "#3b82f6" } }, "正在安装 lark-cli…")
+        : React.createElement("div", null,
+            React.createElement("div", { style: { color: "var(--dsw-alias-label-secondary)" } }, "缺飞书表格权限，授权后自动拉取所有 sheet"),
+            React.createElement("div", { style: { marginTop: "8px" } }, React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runFs("auth", draft.url.trim()) }, "一键授权飞书"))
+          )
   ) : null;
 
-  const formCard = React.createElement("div", { className: "dv-clean-card", style: { padding: "20px 22px" } },
-    React.createElement("div", { className: "dv-track" },
-      [["local", "本地文件夹 / 文件"], ["db", "本地数据库"], ["link", "在线表格链接"]].map(([key, label]) => React.createElement("button", {
-        key, type: "button", className: "dv-track-btn" + (draft.mode === key ? " dv-track-on" : ""),
-        onClick: () => {
-          setDraft((prev) => ({ ...prev, mode: key })); setFormErr("");
-          if (key === "db" && dbCandidates.length === 0) setTimeout(runDbScan, 150);
-        },
-      }, label))),
-    draft.mode === "local" ? React.createElement("div", null,
-      React.createElement("div", { style: { display: "flex", gap: "8px", alignItems: "flex-end", marginTop: "12px" } },
-        React.createElement("div", { style: { flex: 1 } }, field("本地路径（文件夹或 CSV / Excel / TSV / JSON 文件）", "rootPath", "选择或输入本地路径", (v) => {
-          const base = basename(v);
-          setDraft((prev) => ({ ...prev, rootPath: v, ...fillName(base, prev) })); setFormErr("");
-        })),
-        React.createElement("div", { style: { marginBottom: "1px" } }, React.createElement(Btn, { variant: "outline", style: { height: "36px" }, onClick: () => setPickOpen(true) }, "选择…")),
-      ),
-      dupNotice(findDupLocal(draft.rootPath)),
-    ) : null,
-    draft.mode === "db" ? React.createElement("div", null, dbPickerView, dupNotice(draft.selectedDbId ? draftDbDup() : null)) : null,
-    draft.mode === "link" ? React.createElement("div", null,
-      field("粘贴链接（飞书 wiki / base / sheets 或 Google Sheets）", "url", "https://…", onLinkUrlChange),
-      linkStatusView,
-      feishuCard,
-      dupNotice(draftUrlDup()),
-    ) : null,
-    field("显示名（留空自动使用文件 / 文档名）", "name", "自动带出名称，可修改"),
-    React.createElement("div", { style: { marginTop: "12px" } },
-      React.createElement("div", { style: { fontSize: "12px", fontWeight: 500, color: "var(--dsw-alias-label-secondary, #64748b)", marginBottom: "6px" } }, "可见范围"),
-      React.createElement("div", { style: { display: "flex", gap: "6px" } },
-        [["personal", "个人（仅自己）"], ["shared", "公共（团队共享）"]].map(([v, label]) => React.createElement(PillC, { key: v, active: draft.visibility === v, onClick: () => setDraft((prev) => ({ ...prev, visibility: v })) }, label)))),
-    React.createElement("div", { style: { marginTop: "12px" } },
-      React.createElement("div", { style: { fontSize: "12px", fontWeight: 500, color: "var(--dsw-alias-label-secondary, #64748b)", marginBottom: "6px" } }, "业务标签（可选）"),
-      React.createElement("div", { style: { display: "flex", gap: "6px", flexWrap: "wrap" } },
-        allTagChips.map((tag) => React.createElement(PillC, {
-          key: tag, active: selectedTags.includes(tag),
-          onClick: () => setDraft((prev) => { const cur = Array.isArray(prev.tags) ? prev.tags : []; return { ...prev, tags: cur.includes(tag) ? cur.filter((x) => x !== tag) : cur.concat([tag]) }; }),
-        }, tag))),
-      React.createElement("div", { style: { display: "flex", gap: "6px", marginTop: "8px", alignItems: "center", maxWidth: "286px" } },
-        React.createElement("input", {
-          className: "dv-in dv-tag-in", value: tagInput, placeholder: "输入标签，回车添加",
-          onChange: (e) => setTagInput(e.target.value),
-          onKeyDown: (e) => { if (e.key === "Enter") { e.preventDefault(); addTag(tagInput); } },
-        }),
-        React.createElement("button", { type: "button", className: "dv-tag-add-btn", onClick: () => addTag(tagInput) }, "添加"),
-      ),
+  // 并列三栏中的卡片头（点标题/圆点也可切换当前要添加的类型）
+  const addCardHead = (mode, iconKind, title, rightNode) => React.createElement("div", {
+    style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px", cursor: "pointer" },
+    onClick: () => { setDraft((prev) => ({ ...prev, mode })); setFormErr(""); },
+  },
+    React.createElement("span", { className: "dv-radio-dot" + (draft.mode === mode ? " dv-radio-on" : "") }),
+    React.createElement("span", { style: { fontSize: "13.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, title),
+    rightNode ? React.createElement("div", { style: { marginLeft: "auto" }, onClick: (e) => e.stopPropagation() }, rightNode) : null,
+  );
+
+  const addColLocal = React.createElement("div", { className: "dv-clean-card dv-add-card" + (draft.mode === "local" ? " dv-add-card-on" : "") },
+    addCardHead("local", "local", "本地文件夹 / 文件", null),
+    React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "5px" } }, "选择目录或单个数据文件（CSV / Excel / TSV / JSON）"),
+    React.createElement("div", { style: { display: "flex", gap: "6px" } },
+      React.createElement("input", {
+        className: "dv-in", value: draft.rootPath, placeholder: "路径或点击右侧选择…", style: { fontSize: "12px", height: "34px" },
+        onChange: (e) => { const v = e.target.value; setDraft((prev) => ({ ...prev, mode: "local", rootPath: v, ...fillName(basename(v), prev) })); setFormErr(""); },
+      }),
+      React.createElement(Btn, { variant: "outline", style: { height: "34px", padding: "0 11px", flexShrink: 0, fontSize: "12px" }, onClick: () => { setDraft((p) => ({ ...p, mode: "local" })); setPickOpen(true); } }, "选择…"),
     ),
-    formErr ? React.createElement("div", { style: { marginTop: "10px", fontSize: "12px", color: "var(--dsw-alias-label-error, #ef4444)" } }, formErr) : null,
-    React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "10px", marginTop: "18px" } },
-      React.createElement(Btn, { variant: "primary", onClick: submitSource, disabled: saveState === "saving" || !submitReady() }, saveState === "saving" ? "正在接入…" : (draftDupSource() ? "已接入，无需重复添加" : "接入数据源")),
-      React.createElement(Btn, { variant: "ghost", onClick: () => { setShowForm(false); setFormErr(""); } }, "取消"),
+    draft.rootPath ? React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "已选：" + shortenPath(draft.rootPath)) : React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "选好文件夹后点下方「预览」可看里面有哪些表"),
+    dupNotice(findDupLocal(draft.rootPath)),
+  );
+
+  const addColDb = React.createElement("div", { className: "dv-clean-card dv-add-card" + (draft.mode === "db" ? " dv-add-card-on" : "") },
+    addCardHead("db", "sqlite", "本地数据库",
+      React.createElement("button", { type: "button", className: "dv-link-btn", disabled: scanning, onClick: runDbScan, style: { fontSize: "12px" } }, scanning ? "扫描中…" : "重新扫描")),
+    React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "6px" } }, "本机检测到 " + dbCandidates.length + " 个，点击未接入的选择（灰色已接入）"),
+    React.createElement("div", { style: { maxHeight: "216px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "6px" } },
+      dbCandidates.length > 0
+        ? dbCandidates.map((c) => {
+            const isAdded = !!dupForCandidate(c);
+            const on = !isAdded && draft.mode === "db" && draft.selectedDbId === c.id;
+            return React.createElement("div", {
+              key: c.id, className: "dv-db-opt" + (on ? " dv-db-opt-on" : "") + (isAdded ? " dv-db-opt-added" : ""),
+              style: { padding: "7px 9px" },
+              onClick: () => { if (!isAdded) pickDbCandidate(c); },
+            },
+              React.createElement("div", { className: "dv-icon-tile", style: { width: "26px", height: "26px", borderRadius: "7px", ...dvKindTint(c.kind === "pg" ? "pg" : "sqlite") } }, dvKindIcon(c.kind === "pg" ? "pg" : "sqlite", 13)),
+              React.createElement("div", { style: { flex: 1, minWidth: 0 } },
+                React.createElement("div", { className: "dv-ellipsis", style: { fontSize: "12.5px", fontWeight: 600 } }, c.name),
+                React.createElement("div", { className: "dv-ellipsis", style: { ...small, fontSize: "11px" } }, c.kind === "pg" ? ("PostgreSQL · " + (c.params && c.params.port)) : shortenPath(c.sub || "")),
+              ),
+              isAdded ? React.createElement(TagC, { tone: "quiet" }, "已接入") : (on ? React.createElement("span", { style: { color: "#3b82f6", fontWeight: 700, fontSize: "13px" } }, "✓") : null),
+            );
+          })
+        : React.createElement("div", { style: { ...small, padding: "12px", textAlign: "center" } }, scanning ? "扫描中…" : "暂未发现数据库，点右上角重新扫描"),
     ),
   );
+
+  const addColLink = React.createElement("div", { className: "dv-clean-card dv-add-card" + (draft.mode === "link" ? " dv-add-card-on" : "") },
+    addCardHead("link", "sheet", "在线表格链接", null),
+    React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "5px" } }, "粘贴飞书 wiki / base / sheets 或 Google Sheets 链接"),
+    React.createElement("input", {
+      className: "dv-in", value: draft.url, placeholder: "https://…", style: { fontSize: "12px", height: "34px" },
+      onChange: (e) => { onLinkUrlChange(e.target.value); setFormErr(""); },
+      onFocus: () => { if (draft.url.trim()) setDraft((p) => ({ ...p, mode: "link" })); },
+    }),
+    linkStatusView,
+    feishuCard,
+    !linkStatusView && !feishuCard ? React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "粘贴后自动识别标题，也可点下方「预览」拉取全部表") : null,
+    dupNotice(draftUrlDup()),
+  );
+
+  // 底部预览区结果
+  const cp = (index && index.candidatePreview && curCand && index.candidatePreview.key === curCandKey) ? index.candidatePreview : null;
+  const previewBody = pvBusy
+    ? React.createElement("div", { style: { padding: "22px 10px", textAlign: "center", color: "#3b82f6", fontSize: "12.5px" } }, "正在连接数据源，读取表清单与样本数据…")
+    : cp && !cp.ok
+      ? React.createElement("div", { style: { padding: "12px 14px", borderRadius: "10px", background: "rgba(245,158,11,0.08)", fontSize: "12px", lineHeight: 1.6, color: "var(--dsw-alias-label-primary)" } },
+          React.createElement("div", { style: { fontWeight: 600 } }, "暂时读不到预览内容"),
+          React.createElement("div", { style: { color: "var(--dsw-alias-label-secondary)", marginTop: "3px", wordBreak: "break-word" } }, cp.error || "请检查路径、权限或链接分享设置"),
+          isFeishuLink ? React.createElement("div", { style: { marginTop: "8px" } }, React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runFs("auth", draft.url.trim()) }, "一键授权飞书")) : null,
+        )
+      : cp && cp.ok
+        ? React.createElement("div", null,
+            React.createElement("div", { style: { fontSize: "12px", color: "#16a34a", fontWeight: 500, marginBottom: "10px" } },
+              "✓ 共找到 " + cp.totalTables + " 张表" + (cp.truncated ? "（下方展示前 12 张）" : "") + " · " + cp.typeLabel),
+            cp.tables.length > 0 ? React.createElement("div", { className: "dv-ws-split" },
+              React.createElement("div", { className: "dv-ws-tables", style: { maxHeight: "260px", overflowY: "auto" } },
+                cp.tables.map((t, i) => React.createElement("div", {
+                  key: t.tableId, className: "dv-ws-tbl-row" + (i === Math.min(pvSelTable, cp.tables.length - 1) ? " dv-ws-tbl-row-on" : ""),
+                  title: t.displayName, onClick: () => setPvSelTable(i),
+                },
+                  React.createElement("span", { className: "dv-ellipsis", style: { flex: 1, minWidth: 0 } }, t.displayName || t.tableId),
+                  React.createElement("span", { style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)" } }, t.columns.length + " 列"),
+                )),
+              ),
+              (() => {
+                const pt = cp.tables[Math.min(pvSelTable, cp.tables.length - 1)];
+                if (!pt) return null;
+                const rows = pt.sampleRows || [];
+                const hdrs = (() => {
+                  const keys = [];
+                  for (const r of rows) for (const k of Object.keys(r || {})) if (!keys.includes(k)) keys.push(k);
+                  return keys;
+                })();
+                return React.createElement("div", { style: { minWidth: 0 } },
+                  React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, marginBottom: "6px" } }, pt.displayName || pt.tableId, React.createElement("span", { style: { ...small, fontWeight: 400, marginLeft: "8px" } }, pt.columns.length + " 个字段")),
+                  pt.columns.length > 0 ? React.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: "4px", marginBottom: "8px" } },
+                    pt.columns.slice(0, 20).map((cn) => React.createElement(TagC, { key: cn, tone: "neutral" }, cn)),
+                    pt.columns.length > 20 ? React.createElement("span", { style: small }, "+" + (pt.columns.length - 20)) : null) : null,
+                  rows.length > 0 && hdrs.length > 0
+                    ? React.createElement("div", { style: { overflowX: "auto", borderRadius: "8px", border: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.07))" } },
+                        React.createElement("table", { className: "dv-preview-table" },
+                          React.createElement("thead", null, React.createElement("tr", null, hdrs.map((h) => React.createElement("th", { key: h, title: h }, h)))),
+                          React.createElement("tbody", null, rows.map((row, ri) => React.createElement("tr", { key: ri },
+                            hdrs.map((h) => { const v = row ? row[h] : undefined; const empty = v === undefined || v === null || v === ""; return React.createElement("td", { key: h, title: empty ? "" : String(v) }, empty ? React.createElement("span", { style: { color: "#94a3b8" } }, "NULL") : String(v)); }),
+                          ))),
+                        )
+                      )
+                    : React.createElement("div", { style: small }, "该表暂无样本行"),
+                );
+              })(),
+            ) : React.createElement("div", { style: small }, "该源内暂未发现表格"),
+          )
+        : React.createElement("div", { style: { padding: "18px 12px", textAlign: "center", fontSize: "12px", color: "var(--dsw-alias-label-tertiary)" } },
+            curCand ? ("已选好「" + candSummaryText() + "」——点右下角「预览」拉取它的表与样本数据看看") : "在上方三栏任选一栏填写或点选后，即可在这里预览");
 
   const nativeDirDialog = (() => {
     try {
       if (typeof renderFactorySlot !== "function") return null;
       return renderFactorySlot("directory.browser.web", {
-        open: pickOpen && draft.mode === "local",
+        open: pickOpen,
         busy: false,
-        onPicked: (p) => { setDraft((prev) => ({ ...prev, rootPath: p, ...fillName(basename(p), prev) })); setPickOpen(false); setFormErr(""); },
+        onPicked: (p) => { setDraft((prev) => ({ ...prev, mode: "local", rootPath: p, ...fillName(basename(p), prev) })); setPickOpen(false); setFormErr(""); },
         onCancel: () => setPickOpen(false),
         onError: (msg) => { setPickOpen(false); setFormErr("目录选择失败：" + (msg || "")); },
       });
     } catch { return null; }
   })();
+
+  // 新建数据源视图：三种类型并列 + 公共设置带 + 底部预览与操作栏
+  if (showForm) {
+    return React.createElement("div", { className: "dv-panel-root", style: { padding: "20px 26px", width: "100%", maxWidth: "none", flex: "1 1 0%", minWidth: 0, height: "100%", overflowY: "auto", boxSizing: "border-box" } },
+      nativeDirDialog,
+      React.createElement("div", { style: { maxWidth: "1260px", margin: "0 auto" } },
+        React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "12px", marginBottom: "14px" } },
+          React.createElement("button", { type: "button", className: "dv-back-btn", style: { marginLeft: "-10px" }, onClick: () => { setShowForm(false); setFormErr(""); } }, "← 返回数据源"),
+          React.createElement("span", { style: { fontSize: "17px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)" } }, "添加数据源"),
+          React.createElement("span", { style: { ...small, fontSize: "12px" } }, "三种方式并列展示，在任意一栏操作即自动选中该类型"),
+        ),
+        React.createElement("div", { className: "dv-add-cols" }, addColLocal, addColDb, addColLink),
+        // 公共设置横排带
+        React.createElement("div", { className: "dv-clean-card", style: { marginTop: "14px", padding: "13px 16px" } },
+          React.createElement("div", { className: "dv-form-band" },
+            React.createElement("div", null,
+              React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "5px" } }, "显示名"),
+              React.createElement("input", { className: "dv-in", value: draft.name, placeholder: "自动使用名称，可修改", style: { height: "32px", fontSize: "12.5px" }, onChange: (e) => setDraft((prev) => ({ ...prev, name: e.target.value })) }),
+            ),
+            React.createElement("div", null,
+              React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "5px" } }, "可见范围"),
+              React.createElement("div", { style: { display: "flex", gap: "6px", height: "32px", alignItems: "center" } },
+                [["personal", "个人（仅自己）"], ["shared", "公共（共享）"]].map(([v, label]) => React.createElement(PillC, { key: v, active: draft.visibility === v, onClick: () => setDraft((prev) => ({ ...prev, visibility: v })) }, label))),
+            ),
+            React.createElement("div", null,
+              React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "5px" } }, "业务标签（可选）"),
+              React.createElement("div", { style: { display: "flex", gap: "5px", flexWrap: "wrap", alignItems: "center" } },
+                allTagChips.slice(0, 10).map((tag) => React.createElement(PillC, {
+                  key: tag, active: selectedTags.includes(tag),
+                  onClick: () => setDraft((prev) => { const cur = Array.isArray(prev.tags) ? prev.tags : []; return { ...prev, tags: cur.includes(tag) ? cur.filter((x) => x !== tag) : cur.concat([tag]) }; }),
+                }, tag))),
+            ),
+          ),
+        ),
+        // 底部预览区
+        React.createElement("div", { className: "dv-clean-card", style: { marginTop: "14px", padding: "15px 18px" } },
+          React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px", flexWrap: "wrap" } },
+            React.createElement("span", { style: { fontSize: "13.5px", fontWeight: 600 } }, "预览"),
+            React.createElement("span", { style: { ...small, fontSize: "12px" } }, "当前对象：" + candSummaryText()),
+            React.createElement("span", { style: { ...small, fontSize: "11.5px", marginLeft: "auto" } }, "只读拉取表结构与样本，不会写入或修改源数据"),
+          ),
+          previewBody,
+          React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "10px", marginTop: "14px", paddingTop: "13px", borderTop: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.08))" } },
+            formErr
+              ? React.createElement("span", { style: { fontSize: "12px", color: "#ef4444" } }, formErr)
+              : React.createElement("span", { style: small }, draftDupSource() ? "该源已接入，无需重复添加" : (submitReady() ? "可以预览确认内容，也可以直接添加" : "先在三栏中选择或填写一项即可预览/添加")),
+            React.createElement("div", { style: { marginLeft: "auto", display: "flex", gap: "10px", alignItems: "center" } },
+              React.createElement(Btn, { variant: "outline", onClick: runCandidatePreview, disabled: pvBusy || !curCand || !!draftDupSource(), style: { minWidth: "84px" } }, pvBusy ? "预览中…" : "预览"),
+              React.createElement(Btn, { variant: "ghost", onClick: () => { setShowForm(false); setFormErr(""); } }, "取消"),
+              React.createElement(Btn, { variant: "primary", onClick: submitSource, disabled: saveState === "saving" || !submitReady() }, saveState === "saving" ? "正在添加…" : (draftDupSource() ? "已接入" : "＋ 添加数据源")),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 
   const probeErr = viewSrc ? (index && index.probeErrors && index.probeErrors[viewSrc.id]) : null;
   const errIsLark = probeErr && (probeErr.code === "lark-permission" || probeErr.code === "lark-auth" || probeErr.code === "lark-missing" || (viewSrc && (viewSrc.kind === "lark-base" || viewSrc.kind === "lark-sheet")));
@@ -905,34 +1010,12 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       errIsLark ? ("已读到《" + (viewSrc.name || "") + "》的标题，还差读取表格内容的权限") : "暂时没能拉取到表"),
     React.createElement("div", { style: { fontSize: "12.5px", color: "var(--dsw-alias-label-secondary)", marginTop: "5px", lineHeight: 1.6 } },
       errIsLark ? "授权飞书个人身份（或给应用勾选表格权限）后，会把里面的所有 sheet / 数据表自动全部拉回来。" : probeErr.message),
-    fsAuthorizing ? React.createElement("div", { style: { display: "flex", gap: "14px", alignItems: "center", marginTop: "12px", padding: "10px", borderRadius: "10px", background: "var(--dsw-alias-bg-base, #fff)" } },
-      renderQr(fs.qrDataUrl),
-      React.createElement("div", null,
-        React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600 } }, fs.qrDataUrl ? "请用飞书 App 扫码或在浏览器确认" : "正在生成二维码…"),
-        fs.verificationUrl ? React.createElement("div", { style: { marginTop: "8px" } }, primaryLink(fs.verificationUrl, "在浏览器中授权")) : null,
-        React.createElement("div", { style: { ...small, marginTop: "6px" } }, "授权后自动拉取全部表，无需手动操作"))
-    ) : null,
     React.createElement("div", { style: { display: "flex", gap: "10px", alignItems: "center", marginTop: "12px", flexWrap: "wrap" } },
       !fsAuthorizing ? React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runFs("auth", (viewSrc.params && viewSrc.params.url) ? viewSrc.params.url : "") }, "一键授权飞书并自动拉表") : null,
       errIsLark && scopeApplyUrl ? React.createElement("a", { className: "dv-sub-btn", href: scopeApplyUrl, target: "_blank", rel: "noreferrer", style: { textDecoration: "none", display: "inline-block", fontSize: "12.5px" } }, "去飞书后台勾选表格权限 ↗") : null
     )
   ) : null;
 
-  // 新建视图：全宽容器 + 居中表单，不显示已有数据源
-  if (showForm) {
-    return React.createElement("div", { className: "dv-panel-root", style: { padding: "22px 28px", width: "100%", maxWidth: "none", flex: "1 1 0%", minWidth: 0, height: "100%", overflowY: "auto", boxSizing: "border-box" } },
-      nativeDirDialog,
-      React.createElement("div", { style: { maxWidth: "700px", margin: "0 auto" } },
-        React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "14px", marginBottom: "16px" } },
-          React.createElement("button", { type: "button", className: "dv-back-btn", style: { marginLeft: "-10px" }, onClick: () => { setShowForm(false); setFormErr(""); } }, "← 返回数据源"),
-          React.createElement("span", { style: { fontSize: "17px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)" } }, "添加数据源"),
-        ),
-        formCard,
-      ),
-    );
-  }
-
-  // 选中表的字段结构 + 真实数据预览详情卡
   const detailPane = (() => {
     if (!wsTable) return null;
     const cols = cleanCols(wsTable.columns);
@@ -969,9 +1052,8 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                 )))),
           )
           : React.createElement("div", { style: { ...small, padding: "8px 0" } }, "暂无字段信息，点右上角「刷新 schema」获取"),
-        // 样本数据预览区（填充满宽屏右侧横向空间，直接看真实内容）
         React.createElement("div", { style: { marginTop: "16px", paddingTop: "14px", borderTop: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.07))" } },
-          React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "8px", flexWrap: "wrap" } },
+          React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "8px" } },
             React.createElement("span", { style: { fontSize: "13px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "数据预览"),
             React.createElement("span", { style: small }, pv.length ? ("前 " + pv.length + " 行真实样本") : "正在读取样本"),
             viewSrc ? React.createElement("span", { style: { ...small, marginLeft: "auto" } }, "在输入框 @ 引用「" + (viewSrc.name || "") + "」可直接提问分析") : null,
@@ -997,11 +1079,11 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     );
   })();
 
-  const skeletonView = React.createElement("div", { className: "dv-browse-grid" },
-    React.createElement("div", { className: "dv-skel", style: { height: "220px", borderRadius: "10px" } }),
+  const skeletonView = React.createElement("div", { className: "dv-browse-grid", style: { border: 0 } },
+    React.createElement("div", { className: "dv-skel", style: { height: "220px", border: 0 } }),
     React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "8px" } },
-      [1, 2, 3, 4].map((n) => React.createElement("div", { key: n, className: "dv-clean-card dv-skel", style: { height: "50px" } }))),
-    React.createElement("div", { className: "dv-clean-card dv-skel", style: { height: "280px" } }),
+      [1, 2, 3, 4].map((n) => React.createElement("div", { key: n, className: "dv-skel", style: { height: "50px", borderRadius: "11px", border: 0 } }))),
+    React.createElement("div", { className: "dv-skel", style: { height: "280px", borderRadius: "14px", border: 0 } }),
   );
 
   return React.createElement("div", { className: "dv-panel-root", style: { padding: "22px 26px", width: "100%", maxWidth: "none", flex: "1 1 0%", minWidth: 0, height: "100%", overflowY: "auto", boxSizing: "border-box" } },
@@ -1010,22 +1092,22 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
         React.createElement("div", { style: { fontSize: "20px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)", letterSpacing: "-0.01em" } }, "数据源"),
         React.createElement("div", { style: { fontSize: "12.5px", color: "var(--dsw-alias-label-tertiary, #94a3b8)", marginTop: "3px" } }, "接入本地与在线数据，在输入框用 @ 引用分析"),
       ),
-      React.createElement("div", { style: { marginLeft: "auto", display: "flex", alignItems: "center", gap: "10px" } },
-        saveState === "saved" ? React.createElement(TagC, { tone: "success" }, "已添加 ✓") : null,
-        React.createElement(Btn, { variant: "primary", onClick: () => { setShowForm(true); setFormErr(""); if (draft.mode === "db" && dbCandidates.length === 0) setTimeout(runDbScan, 150); }, disabled: !writer }, "＋ 添加数据源"),
-      ),
+      saveState === "saved" ? React.createElement(TagC, { tone: "success" }, "已添加 ✓") : null,
     ),
-    formErr && !showForm ? React.createElement("div", { style: { marginTop: "8px", fontSize: "12px", color: "var(--dsw-alias-label-error, #ef4444)" } }, formErr) : null,
 
     !loaded && sources.length === 0
       ? skeletonView
       : sources.length === 0
-        ? React.createElement("div", { className: "dv-clean-card", style: { marginTop: "20px", padding: "36px 20px", textAlign: "center", borderStyle: "dashed" } },
-            React.createElement("div", { style: { fontSize: "14px", fontWeight: 500, color: "var(--dsw-alias-label-secondary)" } }, "还没有数据源"),
-            React.createElement("div", { style: { ...small, marginTop: "6px" } }, "点击右上角「＋ 添加数据源」接入第一个数据"),
+        ? React.createElement("div", { className: "dv-clean-card", style: { marginTop: "20px", padding: "24px 20px", borderRadius: "14px" } },
+            React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "16px", justifyContent: "space-between", flexWrap: "wrap" } },
+              React.createElement("div", null,
+                React.createElement("div", { style: { fontSize: "14px", fontWeight: 500, color: "var(--dsw-alias-label-primary)" } }, loaded ? "还没有数据源，从下面任意一种方式添加第一个" : "正在读取数据源…"),
+                React.createElement("div", { style: { ...small, marginTop: "5px" } }, "三种方式并列：本地文件夹 / 本地数据库 / 在线表格链接，选好后可先预览再添加"),
+              ),
+              React.createElement(Btn, { variant: "primary", onClick: () => { setShowForm(true); setFormErr(""); } }, "＋ 添加数据源"),
+            ),
           )
         : React.createElement("div", { className: "dv-browse-grid" },
-            // 第 1 栏：分面筛选导航（归属 / 类型 / 标签）
             React.createElement("div", { className: "dv-facet-col", style: { minWidth: 0 } },
               React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "7px", paddingLeft: "2px" } }, "分组方式"),
               React.createElement("div", { className: "dv-track", style: { display: "flex", width: "100%" } },
@@ -1046,9 +1128,10 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                 )),
               ),
             ),
-            // 第 2 栏：紧凑源列表（完整源名 + 表数 + 简短副行）
+            // 第 2 栏：源列表——「＋ 添加数据源」入口放在这里（源列表正上方，不用再跑到右上角）
             React.createElement("div", { style: { minWidth: 0 } },
-              React.createElement("div", { style: { position: "relative", marginBottom: "8px" } },
+              React.createElement("button", { type: "button", className: "dv-add-entry-btn", disabled: !writer, onClick: () => { setShowForm(true); setFormErr(""); if (dbCandidates.length === 0) setTimeout(runDbScan, 150); } }, "＋ 添加数据源"),
+              React.createElement("div", { style: { position: "relative", marginTop: "8px", marginBottom: "8px" } },
                 React.createElement("input", {
                   className: "dv-in dv-search-in", value: query, placeholder: "搜索源 / 标签 / 表名…",
                   onChange: (e) => setQuery(e.target.value),
@@ -1067,7 +1150,6 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                 ? React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "6px" } }, filteredSources.map(SourceRow))
                 : React.createElement("div", { style: { ...small, padding: "14px 4px" } }, "没有匹配的源"),
             ),
-            // 第 3 栏：工作区（搜索跨源结果 或 表列表 + 字段/数据预览详情）
             React.createElement("div", { style: { minWidth: 0 } },
               q ? React.createElement("div", null,
                   React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px" } },
@@ -1117,7 +1199,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                             ),
                             detailPane,
                           )
-                        : React.createElement("div", { className: "dv-clean-card", style: { padding: "22px 20px", textAlign: "center", fontSize: "12.5px", color: "var(--dsw-alias-label-tertiary)", borderStyle: "dashed" } },
+                        : React.createElement("div", { className: "dv-clean-card", style: { padding: "22px 20px", textAlign: "center", fontSize: "12.5px", color: "var(--dsw-alias-label-tertiary)" } },
                             React.createElement("div", null, "暂未读到表（新接入的源后台会自动探测）"),
                             React.createElement("div", { style: { marginTop: "8px" } }, React.createElement("button", { type: "button", className: "dv-link-btn", onClick: () => refreshSourceNow(viewSrc.id) }, "立即重新探测")),
                           ),
@@ -1127,7 +1209,6 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
           ),
   );
 }
-
 // ---- 原生 @ 引用源（宿主 ctx.inputTriggers.registerSource；复用 DSH 菜单与 chip 渲染）----
 function dvRefToClip(ref) {
   if (typeof ref !== 'string') return String(ref || '');
@@ -1314,7 +1395,7 @@ function apply(ctx) {
       '.dv-back-btn:hover{background:rgba(59,130,246,0.08)}',
       '.dv-search-in{height:32px!important;padding:5px 28px 5px 12px!important;font-size:12.5px!important;border-radius:8px!important}',
       '@keyframes dvSkel{0%,100%{opacity:.55}50%{opacity:1}}',
-      '.dv-skel{background:var(--dsw-alias-bg-layer-2,#f1f5f9)!important;border-style:dashed!important;animation:dvSkel 1.4s ease-in-out infinite}',
+      '.dv-skel{background:var(--dsw-alias-bg-layer-2,#f1f5f9)!important;border:0!important;animation:dvSkel 1.4s ease-in-out infinite}',
       '.dv-browse-grid{display:grid;grid-template-columns:164px 252px minmax(0,1fr);gap:18px;margin-top:18px;align-items:start}',
       '.dv-facet-item{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 9px;border-radius:8px;font-family:inherit;font-size:12.5px;line-height:18px;color:var(--dsw-alias-label-secondary,#64748b);cursor:pointer;border:0;background:transparent;width:100%;text-align:left;transition:background .14s,color .14s}',
       '.dv-facet-item:hover{background:var(--dsw-alias-bg-layer-2,#f8fafc)}',
@@ -1341,6 +1422,15 @@ function apply(ctx) {
       '@media (max-width:1580px){.dv-browse-grid{grid-template-columns:148px 238px minmax(0,1fr)}.dv-ws-split{grid-template-columns:200px minmax(0,1fr)}}',
       '@media (max-width:1180px){.dv-browse-grid{grid-template-columns:244px minmax(0,1fr)}.dv-facet-col{display:none}.dv-facet-select-wrap{display:flex}}',
       '@media (max-width:960px){.dv-ws-split{grid-template-columns:1fr}.dv-ws-tables{max-height:210px!important}}',
+      '.dv-add-cols{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;align-items:stretch}',
+      '.dv-add-card{padding:15px 16px;border:1.5px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.08));transition:border-color .15s,box-shadow .15s}',
+      '.dv-add-card-on{border-color:#4f8cff!important;box-shadow:0 0 0 3px rgba(79,140,255,0.10)}',
+      '.dv-radio-dot{width:14px;height:14px;border-radius:50%;border:1.5px solid #cbd5e1;background:#fff;flex-shrink:0;box-sizing:border-box}',
+      '.dv-radio-on{border-color:#3b82f6!important;background:#3b82f6;box-shadow:inset 0 0 0 3px #fff}',
+      '.dv-add-entry-btn{width:100%;height:33px;border-radius:9px;border:1px solid rgba(59,130,246,0.28);background:rgba(59,130,246,0.06);color:#2563eb;font:inherit;font-size:12.5px;font-weight:500;cursor:pointer;transition:background .14s,border-color .14s}',
+      '.dv-add-entry-btn:hover{background:rgba(59,130,246,0.12);border-color:rgba(59,130,246,0.45)}',
+      '.dv-form-band{display:grid;grid-template-columns:minmax(180px,1.05fr) minmax(180px,0.85fr) minmax(280px,1.7fr);gap:16px;align-items:start}',
+      '@media (max-width:1200px){.dv-add-cols{grid-template-columns:1fr}.dv-form-band{grid-template-columns:1fr}}',
       '.dv-primary-btn{padding:7px 16px;border-radius:9px;border:0;background:#3b82f6;color:#ffffff;font:inherit;font-size:13px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(59,130,246,0.25);transition:background .15s,opacity .15s;white-space:nowrap}',
       '.dv-primary-btn:hover{background:#2563eb}',
       '.dv-primary-btn:disabled{opacity:0.55;cursor:default}',

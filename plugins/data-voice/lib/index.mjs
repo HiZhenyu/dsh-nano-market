@@ -2337,7 +2337,7 @@ async function readAllProfiles(store, tenant, sources) {
 	}
 	return out;
 }
-async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResolution = null, feishuSetup = null, probeErrors = {}) {
+async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResolution = null, feishuSetup = null, probeErrors = {}, candidatePreview = null) {
 	const sources = await store.listSources();
 	const tables = await readAllProfiles(store, tenant, sources);
 	return {
@@ -2347,6 +2347,7 @@ async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResoluti
 		linkResolution,
 		feishuSetup,
 		probeErrors,
+		candidatePreview,
 		sources: sources.map((s) => ({
 			id: s.id,
 			name: s.name,
@@ -2366,8 +2367,8 @@ async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResoluti
 * 工作区绝对路径读取；host cwd≠工作区，2026-12-26 真机实测确认）。best effort。
 * 已知局限 v1：新登记工作区在下一次索引变更（工具调用）时才会补写快照。
 */
-async function writeIndexSnapshots(store, tenant, workspaceRoots = [], dbCandidates = [], linkResolution = null, feishuSetup = null, probeErrors = {}) {
-	const snap = await buildIndexSnapshot(store, tenant, dbCandidates, linkResolution, feishuSetup, probeErrors);
+async function writeIndexSnapshots(store, tenant, workspaceRoots = [], dbCandidates = [], linkResolution = null, feishuSetup = null, probeErrors = {}, candidatePreview = null) {
+	const snap = await buildIndexSnapshot(store, tenant, dbCandidates, linkResolution, feishuSetup, probeErrors, candidatePreview);
 	const body = JSON.stringify(snap, null, 2) + "\n";
 	const targets = [path.join(store.dataDir, "index.json")].concat(workspaceRoots.map((root) => path.join(root, ".datavoice", "index.json")));
 	for (const target of targets) try {
@@ -3033,6 +3034,77 @@ function createFeishuSetup(deps) {
 		getState: () => state
 	};
 }
+// src/source-preview.ts
+function candidatePreviewKey(kind, params) {
+	const keys = Object.keys(params || {}).sort();
+	const sorted = {};
+	for (const k of keys) sorted[k] = params[k];
+	return JSON.stringify({
+		kind,
+		params: sorted
+	});
+}
+const TYPE_LABEL = {
+	local: "本地文件 / 文件夹",
+	sqlite: "SQLite 数据库",
+	pg: "PostgreSQL 数据库",
+	"lark-sheet": "飞书电子表格",
+	"lark-base": "飞书多维表格",
+	"gws-sheet": "Google 表格",
+	demo: "示例数据"
+};
+async function buildCandidatePreview(kind, params) {
+	const key = candidatePreviewKey(kind, params);
+	const typeLabel = TYPE_LABEL[kind] || String(kind);
+	const now = (/* @__PURE__ */ new Date()).toISOString();
+	const cfg = {
+		id: "preview-cand",
+		kind,
+		name: typeLabel,
+		visibility: "personal",
+		owner: "preview",
+		params,
+		createdAt: now
+	};
+	try {
+		const adapter = getAdapter(kind);
+		const refs = await adapter.listTables(cfg);
+		const slice = refs.slice(0, 12);
+		const tables = await Promise.all(slice.map(async (ref) => {
+			const schema = await adapter.describeSchema(cfg, ref.tableId).catch(() => null);
+			const rows = await adapter.sampleRows(cfg, ref.tableId, 3).catch(() => []);
+			return {
+				tableId: ref.tableId,
+				displayName: ref.displayName || ref.tableId,
+				columns: schema ? schema.columns.map((c) => c.name).slice(0, 24) : [],
+				sampleRows: sanitizePreviewRows(rows, 3)
+			};
+		}));
+		return {
+			key,
+			ok: true,
+			kind,
+			typeLabel,
+			totalTables: refs.length,
+			tables,
+			...refs.length > 12 ? { truncated: true } : {},
+			updatedAt: now
+		};
+	} catch (e) {
+		const ex = e;
+		return {
+			key,
+			ok: false,
+			kind,
+			typeLabel,
+			totalTables: 0,
+			tables: [],
+			error: String(ex?.message || e).slice(0, 260),
+			...ex?.code ? { code: ex.code } : {},
+			updatedAt: now
+		};
+	}
+}
 // src/index.ts
 const inject = [
 	"tools",
@@ -3070,7 +3142,9 @@ const Config = z.object({
 	probeTableKey: z.string().default("").volatile(),
 	fsAction: z.string().default("").volatile(),
 	fsNonce: z.number().default(0).volatile(),
-	fsParam: z.string().default("").volatile()
+	fsParam: z.string().default("").volatile(),
+	previewCandidate: z.string().default("").volatile(),
+	previewNonce: z.number().default(0).volatile()
 });
 function plainConfig(config) {
 	const out = {};
@@ -3131,6 +3205,7 @@ function apply(ctx, config = {}) {
 	let dbCandidates = [];
 	let linkResolution = null;
 	let feishuSetupState = null;
+	let candidatePreviewState = null;
 	const probeErrors = {};
 	const workspaceRoots = () => {
 		try {
@@ -3140,7 +3215,7 @@ function apply(ctx, config = {}) {
 		}
 	};
 	const sync = async () => {
-		await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState, probeErrors);
+		await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState, probeErrors, candidatePreviewState);
 	};
 	const toolDisposer = registerDataVoiceTools(ctx, {
 		store,
@@ -3268,6 +3343,21 @@ function apply(ctx, config = {}) {
 	const initFsTimer = setTimeout(() => {
 		fsSetup.check().catch(() => {});
 	}, 1800);
+	let lastPreviewNonce = Number(readField("previewNonce") || 0);
+	const runCandidatePreview = async () => {
+		let spec = {};
+		try {
+			spec = JSON.parse(String(readField("previewCandidate") || "{}"));
+		} catch {
+			return;
+		}
+		if (!spec || !spec.kind || !spec.params) return;
+		const nonceAtStart = Number(readField("previewNonce") || 0);
+		const res = await buildCandidatePreview(spec.kind, spec.params);
+		if (nonceAtStart !== Number(readField("previewNonce") || 0)) return;
+		candidatePreviewState = res;
+		await sync();
+	};
 	let lastResolveNonce = Number(readField("resolveNonce") || 0);
 	const runLinkResolve = async () => {
 		const url = String(readField("resolveUrl") || "").trim();
@@ -3313,6 +3403,13 @@ function apply(ctx, config = {}) {
 	if (typeof ctx.on === "function") for (const ev of ["settings/document-updated", "internal/commit"]) try {
 		const off = ctx.on(ev, (...args) => {
 			if (ev === "settings/document-updated" && args[0] !== void 0 && String(args[0]) !== "data-voice") return;
+			const pvN = Number(readField("previewNonce") || 0);
+			if (pvN !== lastPreviewNonce) {
+				lastPreviewNonce = pvN;
+				setTimeout(() => {
+					runCandidatePreview().catch(() => {});
+				}, 80);
+			}
 			const fsN = Number(readField("fsNonce") || 0);
 			if (fsN !== lastFsNonce) {
 				lastFsNonce = fsN;
@@ -3373,4 +3470,4 @@ function apply(ctx, config = {}) {
 		} catch {}
 	};
 }
-export { Config, DataVoiceError, DataVoiceStore, apply, createDataVoiceTools, createFeishuSetup, demoAdapter, discoverLocalDatabases, ensureLocalPgCluster, getAdapter, getPreview, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveLarkLink, resolveLinkInfo, sanitizePreviewRows, setPreview, sqliteAdapter };
+export { Config, DataVoiceError, DataVoiceStore, apply, buildCandidatePreview, candidatePreviewKey, createDataVoiceTools, createFeishuSetup, demoAdapter, discoverLocalDatabases, ensureLocalPgCluster, getAdapter, getPreview, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveLarkLink, resolveLinkInfo, sanitizePreviewRows, setPreview, sqliteAdapter };
