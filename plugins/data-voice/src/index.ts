@@ -7,6 +7,7 @@
 import z from "@deepseek-ai/schemastery";
 import { isVolatile } from "@deepseek-ai/cosmokit";
 import { readFile, rename } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { DataVoiceStore } from "./store.js";
@@ -93,8 +94,19 @@ export function apply(ctx: any, config: any = {}) {
   if (!configEditorReady) {
     ctx?.logger?.warn?.("[data-voice] configEditor 不可用——源注册表降级文件模式，面板添加不可用");
   }
+  // 源注册表 seeding：config.sources 优先；为空且旧 sources.json 有数据 → 用旧数据做种子。
+  // 面板首次保存 = 种子+新源整体写入 config → 宿主重跑 → 自动切 config 模式（自然迁移）。
+  let seedSources: Array<Record<string, unknown>> = plain.sources as Array<Record<string, unknown>>;
+  if (seedSources.length === 0) {
+    try {
+      const legacyPath = path.join(plain.dataDir || path.join(homedir(), ".datavoice"), "sources.json");
+      const raw = JSON.parse(readFileSync(legacyPath, "utf8"));
+      const legacy = Array.isArray(raw) ? raw : Array.isArray(raw?.sources) ? raw.sources : [];
+      if (legacy.length > 0) seedSources = legacy;
+    } catch { /* 无旧文件：空注册表 */ }
+  }
   const storeOptions = configEditorReady
-    ? { sources: plain.sources as never, onPersist: async (next: Array<Record<string, unknown>>) => {
+    ? { sources: seedSources as never, onPersist: async (next: Array<Record<string, unknown>>) => {
         await ctx.configEditor.edit(entryId, (current: Record<string, unknown>) => ({ ...current, sources: next }));
       } }
     : undefined;

@@ -89,6 +89,30 @@
         }
       ],
       "defaultVersion": "0.3.1"
+    },
+    {
+      "name": "@oh-summy/data-voice",
+      "title": {
+        "en": "DataVoice 数说",
+        "zh": "DataVoice 数说"
+      },
+      "description": {
+        "en": "Multi-source data access for DSH: register BigQuery, local files, SQLite, Feishu and Google Sheets; reference any table with inline @source.table; grow self-evolving table profiles (business rules flow back with approval).",
+        "zh": "DSH 多源数据接入：登记 BigQuery、本地文件、SQLite、飞书、Google 表格；@源.表 内联引用分析；表档案自进化（业务规则持续回填，先审批后生效）。"
+      },
+      "icon": "https://oh-summy.github.io/dsh-nano-market/icons/data-voice.svg",
+      "versions": [
+        {
+          "version": "0.1.0",
+          "engines": {
+            "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
+          },
+          "install": {
+            "spec": "@oh-summy/data-voice@0.1.0"
+          }
+        }
+      ],
+      "defaultVersion": "0.1.0"
     }
   ]
 }

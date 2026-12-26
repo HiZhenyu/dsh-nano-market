@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "icon": "./icon.svg",
   "private": false,
-  "description": "DataVoice (数说) — your data-analysis workspace for DSH: connect multiple data sources (local files, SQLite, demo data; BigQuery/Feishu/Google Sheets coming), explore, analyze and surface insights, and produce reports.",
+  "description": "数说 · 把数据背后的内容说出来。你的数据分析工作台：接入多种数据源，@源.表 直接引用分析，表档案自进化，生成报表、报告。",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.mjs",

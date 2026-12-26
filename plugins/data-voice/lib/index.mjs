@@ -1,8 +1,9 @@
 import z from "@deepseek-ai/schemastery";
 import { isVolatile } from "@deepseek-ai/cosmokit";
-import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 // src/types.ts
@@ -1298,8 +1299,15 @@ function apply(ctx, config = {}) {
 	}
 	const configEditorReady = !!entryId && typeof ctx.configEditor?.edit === "function";
 	if (!configEditorReady) ctx?.logger?.warn?.("[data-voice] configEditor 不可用——源注册表降级文件模式，面板添加不可用");
+	let seedSources = plain.sources;
+	if (seedSources.length === 0) try {
+		const legacyPath = path.join(plain.dataDir || path.join(homedir(), ".datavoice"), "sources.json");
+		const raw = JSON.parse(readFileSync(legacyPath, "utf8"));
+		const legacy = Array.isArray(raw) ? raw : Array.isArray(raw?.sources) ? raw.sources : [];
+		if (legacy.length > 0) seedSources = legacy;
+	} catch {}
 	const storeOptions = configEditorReady ? {
-		sources: plain.sources,
+		sources: seedSources,
 		onPersist: async (next) => {
 			await ctx.configEditor.edit(entryId, (current) => ({
 				...current,
