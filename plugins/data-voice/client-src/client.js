@@ -6,7 +6,7 @@ try { window.__DV_LOAD__ = (window.__DV_LOAD__ || 0) + 1; } catch { }
 //   sessionId, 宿主绝对路径) 读取。remote.session/workspaceFiles 软读（ctx.get），老宿主缺失时降级。
 // 写操作（登记/删除/刷新）走 agent 工具（datavoice_add_source 等）——面板只做浏览与引导。
 const P = require("@deepseek-ai/dsh-client-ui-primitives");
-const inject = ["slots", "locale", "remote", "configForms"];
+const inject = ["slots", "locale", "remote", "remote.directoryPicker", "configForms"];
 
 const NS = "data-voice.panel";
 const PACKAGE = "@oh-summy/data-voice";
@@ -208,12 +208,13 @@ function fmtTime(iso) {
 }
 
 // 轻量目录浏览弹窗：调宿主 remote.directoryPicker.list（复用 DSH 本身的能力，不自造文件树 API）
-function directoryPickerCard(ctx, currentPath, onPick) {
+function directoryPickerCard({ ctx, currentPath, onPick }) {
   const t = ctx.locale.bind(NS);
+  try { window.__DV_PICK_RENDER__ = (window.__DV_PICK_RENDER__ || 0) + 1; } catch { }
   const [pickPath, setPickPath] = React.useState(currentPath || "");
   const [listing, setListing] = React.useState(null);
   const [pickErr, setPickErr] = React.useState("");
-  const dp = (() => { try { return ctx.get("remote.directoryPicker") || (ctx.remote && ctx.remote.directoryPicker); } catch { return null; } })();
+  const dp = (() => { try { return (ctx.remote && ctx.remote.directoryPicker) || (typeof ctx.get === "function" ? ctx.get("remote.directoryPicker") : null); } catch { return null; } })();
   const browse = React.useCallback((p) => {
     if (!dp || typeof dp.list !== "function") { setPickErr("宿主目录选择服务不可用"); return; }
     dp.list(p || undefined).then((res) => {
@@ -236,7 +237,7 @@ function directoryPickerCard(ctx, currentPath, onPick) {
       key: d.path, className: "dv-card", style: row,
       onClick: () => browse(d.path),
     }, React.createElement("span", null, "📁 " + d.name), React.createElement("span", { className: "dv-btn", style: { fontSize: "11px", padding: "2px 8px" }, onClick: (e) => { e.stopPropagation(); onPick(d.path); } }, "选此目录")))),
-    React.createElement("div", { style: { ...small, marginTop: "6px", display: "flex", gap: "8px", alignItems: "center" } },
+    React.createElement("div", { style: { fontSize: "12px", opacity: 0.65, marginTop: "6px", display: "flex", gap: "8px", alignItems: "center" } },
       React.createElement("span", null, "当前:"),
       React.createElement("span", { style: { wordBreak: "break-all" } }, (listing && listing.path) || pickPath || "—"),
       listing && listing.path ? React.createElement("button", { className: "dv-btn dv-btn-primary", style: { marginLeft: "auto", padding: "3px 10px", fontSize: "12px" }, onClick: () => onPick(listing.path) }, "选择此目录") : null),
@@ -253,13 +254,12 @@ function DataVoicePanel(ctx, writer) {
   const [formErr, setFormErr] = React.useState("");
   const [saveState, setSaveState] = React.useState("idle"); // idle | saving | saved
   const [confirmId, setConfirmId] = React.useState(null);
-  const [draft, setDraft] = React.useState({ mode: "local", id: "", kind: "local", name: "", visibility: "personal", owner: "current-user", rootPath: "", dbPath: "", url: "", tags: "" });
+  const [draft, setDraft] = React.useState({ mode: "local", id: "", kind: "local", name: "", autoName: "", visibility: "personal", owner: "current-user", rootPath: "", dbPath: "", url: "", tags: "" });
   const [pickOpen, setPickOpen] = React.useState(false);
 
   const submitSource = async () => {
     if (!writer) return;
-    const id = draft.id.trim();
-    if (!/^[A-Za-z0-9_.-]+$/.test(id)) { setFormErr(t("badId")); return; }
+    const id = "src-" + Date.now().toString(36); // 源 ID 自动生成（@引用前缀，面板卡片可见）
     // 基座合并：config.sources 非空用它；为空（文件模式首存）用索引快照里的现有源——
     // 整体写入：现有注册表（索引快照反映）+ 新源 → settings.update 落 config
     const indexSources = (index && Array.isArray(index.sources)) ? index.sources : [];
@@ -303,10 +303,14 @@ function DataVoicePanel(ctx, writer) {
     if (confirmId !== id) { setConfirmId(id); return; } // 两击确认，不用 window.confirm
     setConfirmId(null);
     try {
-      await writer.save(writer.current().filter((s) => s.id !== id));
+      const next = (Array.isArray(sources) ? sources : []).filter((s) => s.id !== id).map((s) => ({
+        id: s.id, kind: s.kind, name: s.name, visibility: s.visibility,
+        owner: s.owner || "current-user", params: s.params || {}, tags: s.tags || [], createdAt: s.createdAt || "",
+      }));
+      await writer.save(next);
       if (src === id) { setSrc(null); setTbl(null); }
       setTimeout(() => refresh(), 1200);
-    } catch { /* 保存失败：静默，下次再试 */ }
+    } catch (error) { setFormErr(t("saveFail") + (error && error.message ? error.message : String(error))); }
   };
 
   const refresh = React.useCallback(() => {
@@ -412,12 +416,11 @@ function DataVoicePanel(ctx, writer) {
     ) : null;
 
   // 添加数据源表单（写通道 = configForms；保存后宿主热重载，索引快照随之刷新）
-  const input = (label, key, placeholder, extra) => React.createElement("label", { key, style: { display: "block", marginTop: "8px" } },
+  const input = (label, key, placeholder, onValue) => React.createElement("label", { key, style: { display: "block", marginTop: "8px" } },
     React.createElement("div", { style: { ...small, marginBottom: "3px" } }, label),
     React.createElement("input", {
       className: "dv-input", value: draft[key] || "", placeholder: placeholder || "",
-      onChange: (e) => setDraft({ ...draft, [key]: e.target.value }),
-      ...(extra || {}),
+      onChange: (e) => { setDraft({ ...draft, [key]: e.target.value }); if (onValue) onValue(e.target.value); },
     }));
   // 添加表单 v2：入口模式并存切换（segmented）+ 控件区分（切换式优先，下拉只用于长列表）
   const segBtn = (key, label) => React.createElement("button", {
@@ -426,18 +429,22 @@ function DataVoicePanel(ctx, writer) {
   }, label);
   const formCard = showForm ? React.createElement("div", { className: "dv-card", style: { margin: "12px 0", cursor: "default", padding: "14px 16px" } },
     React.createElement("div", { style: { display: "flex", gap: "6px", marginBottom: "10px" } }, [
-      ["demo", "📊 示例数据"], ["local", "📁 文件夹·文件"], ["db", "🗄 本地数据库"], ["link", "🔗 链接"],
+      ["local", "📁 文件夹 / 文件"], ["db", "🗄 本地数据库"], ["link", "🔗 链接"],
     ].map(([key, label]) => segBtn(key, label))),
     draft.mode === "link" ? input("🔗 数据源链接（飞书多维表格 / 飞书电子表格 / Google Sheets 链接，粘贴后自动识别类型）", "url", "https://xxx.feishu.cn/base/…") : null,
     draft.mode === "local" ? React.createElement("div", { style: { display: "flex", gap: "6px", alignItems: "flex-end" } },
-      React.createElement("div", { style: { flex: 1 } }, input(t("formPathLocal"), "rootPath", "/path/to/folder-or-file.csv")),
-      React.createElement("button", { className: "dv-btn", style: { marginBottom: "2px", flexShrink: 0 }, onClick: () => { setPickPath(draft.rootPath || ""); setPickOpen(true); } }, "📂 选择"),
+      React.createElement("div", { style: { flex: 1 } }, input(t("formPathLocal"), "rootPath", "/path/to/folder-or-file.csv", (v) => {
+        const base = v.replace(/\/+$/, "").split("/").pop() || "";
+        if (base) setDraft({ ...draft, rootPath: v, name: (!draft.name || draft.name === draft.autoName) ? base : draft.name, autoName: base });
+      })),
+      React.createElement("button", { className: "dv-btn", style: { marginBottom: "2px", flexShrink: 0 }, onClick: () => { window.__DV_PICK_CLICKED__ = true; setPickOpen(true); } }, "📂 选择"),
     ) : null,
-    pickOpen && draft.mode === "local" ? directoryPickerCard(ctx, draft.rootPath, (p) => { setDraft({ ...draft, rootPath: p }); setPickOpen(false); }) : null,
+    pickOpen && draft.mode === "local" ? React.createElement(directoryPickerCard, { ctx, currentPath: draft.rootPath, onPick: (p) => {
+      const base = p.replace(/\/+$/, "").split("/").pop() || "";
+      setDraft({ ...draft, rootPath: p, name: (!draft.name || draft.name === draft.autoName) ? base : draft.name, autoName: base });
+      setPickOpen(false);
+    } }) : null,
     draft.mode === "db" ? input(t("formPathSqlite"), "dbPath", "/path/to/db.sqlite") : null,
-    draft.mode === "demo" ? React.createElement("div", { style: { ...small, padding: "4px 0 8px" } }, "内置示例数据无需任何配置，直接登记即可使用。") : null,
-    input(t("formId"), "id", "local-sales"),
-    React.createElement("div", { style: { ...small, marginTop: "2px" } }, t("formIdHint")),
     input(t("formName"), "name", "销售本地文件"),
     React.createElement("div", { style: { marginTop: "8px" } },
       React.createElement("div", { style: { ...small, marginBottom: "3px" } }, t("formVisibility")),
@@ -616,6 +623,131 @@ function DataVoicePopup(props, ctx) {
   );
 }
 
+// ---- 原生 @ 引用源（宿主 ctx.inputTriggers.registerSource；复用 DSH 菜单与 chip 渲染）----
+function createDataVoiceSource(ctx) {
+  let cached = null;
+  let cachedAt = 0;
+  let inflight = null;
+  const getIndex = () => {
+    if (cached && Date.now() - cachedAt < 2000) return Promise.resolve(cached);
+    if (inflight) return inflight;
+    inflight = Promise.resolve(loadIndex(ctx)).then((idx) => {
+      inflight = null;
+      if (idx && Array.isArray(idx.sources)) { cached = idx; cachedAt = Date.now(); return idx; }
+      return cached || { sources: [], tables: [] };
+    }).catch(() => { inflight = null; return cached || { sources: [], tables: [] }; });
+    return inflight;
+  };
+  try { if (ctx.remote && typeof ctx.remote.$on === 'function') ctx.remote.$on('settings/document-updated', () => { cachedAt = 0; }); } catch { }
+  const kindLabel = (k) => KIND_LABEL[k] || k || '';
+  return {
+    trigger: '@',
+    name: 'data-voice',
+    order: 3,
+    showGroupTitle: false,
+    async candidates(_session, req) {
+      const idx = await getIndex();
+      if (req.signal && req.signal.aborted) return [];
+      const sources = Array.isArray(idx.sources) ? idx.sources : [];
+      const tables = Array.isArray(idx.tables) ? idx.tables : [];
+      const query = String((req && req.query) || '');
+      const q = query.toLowerCase();
+      // 下钻态：@<源id>/<过滤词> → 显示该源所有表 + 整个源选项
+      const drillSrc = sources.find((s) => query === s.id + '/' || query.startsWith(s.id + '/'));
+      if (drillSrc) {
+        const sub = query.slice(drillSrc.id.length + 1).toLowerCase();
+        const rows = [];
+        if (!sub) rows.push({
+          name: drillSrc.id, label: drillSrc.name + '（整个数据源）',
+          description: '引用该源全部表，由 agent 按需选表', section: drillSrc.name,
+          value: 'src:' + drillSrc.id,
+        });
+        for (const t of tables) {
+          if (t.sourceId !== drillSrc.id) continue;
+          const hay = (String(t.tableId) + ' ' + String(t.displayName || '') + ' ' + (t.tags || []).join(' ')).toLowerCase();
+          if (sub && !hay.includes(sub)) continue;
+          rows.push({
+            name: t.sourceId + '.' + t.tableId,
+            label: t.displayName && t.displayName !== t.tableId ? (t.displayName + ' · ' + t.tableId) : t.tableId,
+            description: kindLabel(t.kind) + ' · ' + drillSrc.name, section: drillSrc.name + ' / 表',
+            value: 'tbl:' + t.sourceId + ':' + t.tableId,
+          });
+        }
+        return rows.slice(0, 60);
+      }
+      // 根态：按关键字搜数据源（可 Tab/点击下钻）与数据表（可直接引用）
+      const rows = [];
+      for (const s of sources) {
+        const tCount = tables.filter((x) => x.sourceId === s.id).length;
+        const hay = (String(s.id) + ' ' + String(s.name || '')).toLowerCase();
+        if (q && !hay.includes(q)) continue;
+        rows.push({
+          name: s.id, label: s.name || s.id,
+          description: kindLabel(s.kind) + ' · ' + tCount + ' 张表' + (s.visibility === 'shared' ? ' · 公共' : ''),
+          section: '数据源', drill: true, value: 'src:' + s.id,
+        });
+      }
+      if (q) {
+        let n = 0;
+        for (const t of tables) {
+          if (n >= 15) break;
+          const hay = (String(t.tableId) + ' ' + String(t.displayName || '') + ' ' + String(t.sourceName || '') + ' ' + (t.tags || []).join(' ')).toLowerCase();
+          if (!hay.includes(q)) continue;
+          rows.push({
+            name: t.sourceId + '.' + t.tableId,
+            label: t.displayName && t.displayName !== t.tableId ? (t.displayName + '（' + t.sourceId + '.' + t.tableId + '）') : (t.sourceId + '.' + t.tableId),
+            description: kindLabel(t.kind) + ' · ' + (t.sourceName || t.sourceId), section: '数据表',
+            value: 'tbl:' + t.sourceId + ':' + t.tableId,
+          });
+          n++;
+        }
+      }
+      return rows;
+    },
+    onPick(pick) {
+      const c = pick && pick.candidate;
+      const v = c && c.value;
+      if (typeof v !== 'string') return undefined;
+      if (v.startsWith('src:')) {
+        const srcId = v.slice(4);
+        if (pick.action === 'drill') return { text: srcId + '/', continue: true };
+        return { insert: { source: 'dataVoice', ref: v, label: (c.label || srcId).replace(/（整个数据源）$/, ''), appearance: 'folder', clipboardText: '@' + srcId } };
+      }
+      if (v.startsWith('tbl:')) {
+        const rest = v.slice(4);
+        const colon = rest.indexOf(':');
+        if (colon < 0) return undefined;
+        const srcId = rest.slice(0, colon);
+        const tableId = rest.slice(colon + 1);
+        return { insert: { source: 'dataVoice', ref: v, label: srcId + '.' + tableId, appearance: 'file', clipboardText: '@' + srcId + '.' + tableId } };
+      }
+      return undefined;
+    },
+    codec: {
+      clipboardText(ref) {
+        if (typeof ref !== 'string') return String(ref || '');
+        if (ref.startsWith('src:')) return '@' + ref.slice(4);
+        if (ref.startsWith('tbl:')) { const r = ref.slice(4); const i = r.indexOf(':'); return i > 0 ? '@' + r.slice(0, i) + '.' + r.slice(i + 1) : '@' + r; }
+        return ref;
+      },
+      serialize(ref) {
+        const clip = this.clipboardText(ref);
+        if (typeof ref === 'string' && ref.startsWith('tbl:')) {
+          const r = ref.slice(4); const i = r.indexOf(':');
+          const src = i > 0 ? r.slice(0, i) : r; const tbl = i > 0 ? r.slice(i + 1) : '';
+          return Promise.resolve('<data_source ref="' + clip + '" sourceId="' + src + '" tableId="' + tbl + '">（表引用：请先调用 datavoice_read_profile 读取该表档案，含列结构与业务规则）</data_source>');
+        }
+        if (typeof ref === 'string' && ref.startsWith('src:')) {
+          const src = ref.slice(4);
+          return Promise.resolve('<data_source ref="' + clip + '" sourceId="' + src + '">（数据源引用：请先调用 datavoice_list_tables 浏览该源表，再用 datavoice_read_profile 读取相关表档案）</data_source>');
+        }
+        return Promise.resolve(clip);
+      },
+    },
+    openReference() { return false; },
+  };
+}
+
 function apply(ctx) {
   try { window.__DV_APPLY__ = (window.__DV_APPLY__ || 0) + 1; } catch { }
   try {
@@ -671,10 +803,16 @@ function apply(ctx) {
     name: "main", key: PANEL_ID, locale: NS,
   }), (props) => DataVoicePanel(ctx, writer));
 
-  // @ 浮层（composer input.overlay；session 级标准注入 useInput/inputActions）
-  safeSlots("conversation.input.overlay", () => ({
-    name: "conversation.input.overlay", key: PACKAGE, locale: NS,
-  }), (props) => DataVoicePopup(props, ctx));
+  // @ 引用：接入宿主原生 inputTriggers（菜单/键盘导航/chip 插入全部由 DSH 原生渲染）
+  try {
+    ctx.effect(() => {
+      try {
+        return ctx.inject(["inputTriggers"], (scope) => {
+          try { scope.effect(() => scope.inputTriggers.registerSource(createDataVoiceSource(ctx)), "data-voice: @ source"); } catch (e) { try { window.__DV_AT_ERR__ = String(e && e.stack || e); } catch { } }
+        });
+      } catch (e) { try { window.__DV_AT_ERR__ = String(e && e.message || e); } catch { } }
+    }, "data-voice: inputTriggers inject");
+  } catch (e) { try { window.__DV_AT_ERR__ = String(e && e.message || e); } catch { } }
   } catch (error) {
     try { window.__DV_APPLY_ERR__ = (error && error.stack || String(error)); } catch { }
     try { ctx?.logger?.warn?.("[data-voice] client apply 失败: " + (error && error.message)); } catch { }

@@ -134,17 +134,39 @@ export function apply(ctx: any, config: any = {}) {
   const sync = async () => {
     let roots: string[] = [];
     try {
-      roots = (ctx.workspaceRegistry?.list?.() ?? []).map((w: { path: string }) => String(w.path));
+      roots = Array.from(new Set((ctx.workspaceRegistry?.list?.() ?? []).map((w: { path: string }) => String(w.path))));
     } catch { roots = []; }
     await writeIndexSnapshots(store, plain.activeTenant, roots);
   };
   const toolDisposer = registerDataVoiceTools(ctx, { store, tenant: plain.activeTenant, sync });
   void sync().catch(() => {}); // 装配即刷一次快照（best effort）
 
+  // volatile config 热更新不重跑 apply：监听配置提交事件 → 防抖重建快照。
+  // 覆盖两条写路径：settings.update（面板表单）与 configEditor.edit（agent 工具 add/remove）。
+  let syncTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleSync = () => {
+    if (syncTimer) clearTimeout(syncTimer);
+    syncTimer = setTimeout(() => { syncTimer = null; void sync().catch(() => {}); }, 200);
+  };
+  const unsubs: Array<() => void> = [];
+  if (typeof ctx.on === 'function') {
+    for (const ev of ['settings/document-updated', 'internal/commit']) {
+      try {
+        const off = ctx.on(ev, (...args: unknown[]) => {
+          if (ev === 'settings/document-updated' && args[0] !== undefined && String(args[0]) !== 'data-voice') return;
+          scheduleSync();
+        });
+        if (typeof off === 'function') unsubs.push(off as () => void);
+      } catch { /* 老宿主无该事件则跳过 */ }
+    }
+  }
+
   return async () => {
     // disposer：注销工具（宿主 register 返回的 disposer 逐个转发）；
     // store 的写链是进程级 globalThis 链，随进程退场，无需显式清理。
     toolDisposer();
+    if (syncTimer) clearTimeout(syncTimer);
+    for (const off of unsubs) { try { off(); } catch { /* ignore */ } }
     try { delete ctx.dataVoice; } catch { /* 只读 ctx：保留（无害） */ }
   };
 }

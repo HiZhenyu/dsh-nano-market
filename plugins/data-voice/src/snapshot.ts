@@ -3,7 +3,7 @@
 //   但 workspaceFiles.read 允许 client 按绝对路径读文本文件——因此把 sources + 表索引
 //   写成 <dataDir>/index.json 与 <cwd>/.datavoice/index.json 两份快照，client 轮询读取。
 // 纯派生数据：注册表与档案仍是唯一事实源；快照写失败不阻塞主流程（best effort）。
-import { readdir, writeFile, mkdir } from 'node:fs/promises';
+import { readdir, readFile, writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { DataVoiceStore } from './store.js';
 import type { SourceConfig } from './types.js';
@@ -82,6 +82,8 @@ export async function writeIndexSnapshots(store: DataVoiceStore, tenant: string,
   for (const target of targets) {
     try {
       await mkdir(path.dirname(target), { recursive: true });
+      const existing = await readFile(target, 'utf8').catch(() => '');
+      if (existing === body) continue; // 内容未变不重写（volatile config 高频 commit 防抖）
       await writeFile(target, body, 'utf8');
     } catch { /* best effort：快照失败不影响注册表与档案 */ }
   }

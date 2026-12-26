@@ -1240,6 +1240,7 @@ async function writeIndexSnapshots(store, tenant, workspaceRoots = []) {
 	const targets = [path.join(store.dataDir, "index.json")].concat(workspaceRoots.map((root) => path.join(root, ".datavoice", "index.json")));
 	for (const target of targets) try {
 		await mkdir(path.dirname(target), { recursive: true });
+		if (await readFile(target, "utf8").catch(() => "") === body) continue;
 		await writeFile(target, body, "utf8");
 	} catch {}
 }
@@ -1331,7 +1332,7 @@ function apply(ctx, config = {}) {
 	const sync = async () => {
 		let roots = [];
 		try {
-			roots = (ctx.workspaceRegistry?.list?.() ?? []).map((w) => String(w.path));
+			roots = Array.from(new Set((ctx.workspaceRegistry?.list?.() ?? []).map((w) => String(w.path))));
 		} catch {
 			roots = [];
 		}
@@ -1343,8 +1344,28 @@ function apply(ctx, config = {}) {
 		sync
 	});
 	sync().catch(() => {});
+	let syncTimer = null;
+	const scheduleSync = () => {
+		if (syncTimer) clearTimeout(syncTimer);
+		syncTimer = setTimeout(() => {
+			syncTimer = null;
+			sync().catch(() => {});
+		}, 200);
+	};
+	const unsubs = [];
+	if (typeof ctx.on === "function") for (const ev of ["settings/document-updated", "internal/commit"]) try {
+		const off = ctx.on(ev, (...args) => {
+			if (ev === "settings/document-updated" && args[0] !== void 0 && String(args[0]) !== "data-voice") return;
+			scheduleSync();
+		});
+		if (typeof off === "function") unsubs.push(off);
+	} catch {}
 	return async () => {
 		toolDisposer();
+		if (syncTimer) clearTimeout(syncTimer);
+		for (const off of unsubs) try {
+			off();
+		} catch {}
 		try {
 			delete ctx.dataVoice;
 		} catch {}
