@@ -1,0 +1,349 @@
+// 凭据动作控制器：处理设置页的 选择/测试/保存/导入文件/一键 Google OAuth，并把脱敏状态写入快照
+import { readFile, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import http from "node:http";
+import path from "node:path";
+import crypto from "node:crypto";
+import {
+  discoverCredentials, loadAuthSettings, saveAuthSettings, saveExternalRef, writeSecretJson,
+  ensureHiddenDir, getHiddenCredDir, getCredentialsDataDir, clearTokenCaches,
+  readCredentialFileSync, extractFeishuFromObj, extractGoogleFromObj, getFeishuTenantToken,
+  getGoogleAccessToken, resolveFeishuAuth, resolveGoogleAuth, maskSecret,
+  type KeyMap,
+} from "./credentials.js";
+import type { FeishuSafeOption, GoogleSafeOption } from "./credentials.js";
+
+const execFileP = promisify(execFile);
+
+export interface CredOptionTest { ok: boolean; message: string; checkedAt: string }
+export interface OAuthFlowState { status: "idle" | "authorizing" | "success" | "error"; message: string; verificationUrl?: string; qrDataUrl?: string }
+
+export interface CredentialSnapshot {
+  hiddenDir: string;
+  updatedAt: string;
+  feishu: { activeOptionId: string; options: Array<FeishuSafeOption & { test?: CredOptionTest }> };
+  google: { activeOptionId: string; hasClientForOAuth: boolean; oauthClientInfo: string; options: Array<GoogleSafeOption & { test?: CredOptionTest }> };
+  cliStatus: { hasLarkCli: boolean; hasGwsCli: boolean };
+  oauthFlow?: OAuthFlowState;
+}
+
+interface Deps {
+  dataDir: string;
+  publish: (s: CredentialSnapshot) => Promise<void>;
+  onCredentialChanged: (platform: "feishu" | "google") => Promise<void>;
+}
+
+export function createCredentialController(deps: Deps) {
+  const testResults: Record<string, CredOptionTest> = {};
+  let oauthFlow: OAuthFlowState = { status: "idle", message: "" };
+  let currentServer: http.Server | null = null;
+  let running = false;
+  let pendingAction: string | null = null;
+
+  const buildAndPublish = async () => {
+    const d = await discoverCredentials(deps.dataDir, false);
+    const snap: CredentialSnapshot = {
+      hiddenDir: d.hiddenDir,
+      updatedAt: new Date().toISOString(),
+      feishu: { activeOptionId: d.activeFeishuId, options: d.feishu.map((o) => ({ ...o, ...(testResults[o.id] ? { test: testResults[o.id] } : {}) })) },
+      google: {
+        activeOptionId: d.activeGoogleId,
+        hasClientForOAuth: !!d.googleOAuthClient,
+        oauthClientInfo: d.googleOAuthClient ? (d.googleOAuthClient.source + "（Client ID " + d.googleOAuthClient.clientIdMasked + "）") : "未自动发现 Google OAuth Client，可手动填 client_id/secret",
+        options: d.google.map((o) => ({ ...o, ...(testResults[o.id] ? { test: testResults[o.id] } : {}) })),
+      },
+      cliStatus: { hasLarkCli: d.hasLarkCli, hasGwsCli: d.hasGwsCli },
+      ...(oauthFlow.status !== "idle" ? { oauthFlow } : {}),
+    };
+    await deps.publish(snap);
+  };
+
+  const testFeishuOption = async (optionId: string): Promise<CredOptionTest> => {
+    try {
+      const auth = await resolveFeishuAuth(deps.dataDir, optionId);
+      if (auth.mode === "app") {
+        await getFeishuTenantToken(auth.appId, auth.appSecret, auth.brand);
+        return { ok: true, message: "✓ AppID/Secret 有效，已验证可获取应用访问凭证", checkedAt: new Date().toISOString() };
+      }
+      const profileName = auth.mode === "profile" ? auth.profileName : undefined;
+      const args = [...(profileName ? ["--profile", profileName] : []), "auth", "status"];
+      const { stdout } = await execFileP("lark-cli", args, { timeout: 10000, maxBuffer: 4 * 1024 * 1024 });
+      const st = JSON.parse(stdout);
+      const userOk = !!(st?.identities?.user?.available);
+      const botOk = !!(st?.identities?.bot?.available);
+      return { ok: userOk || botOk, message: userOk ? ("✓ lark-cli profile 可用，用户身份已登录") : (botOk ? "✓ 机器人身份可用（用户身份未登录）" : "profile 已配置但身份未登录"), checkedAt: new Date().toISOString() };
+    } catch (e) {
+      return { ok: false, message: String((e as Error)?.message || e).slice(0, 160), checkedAt: new Date().toISOString() };
+    }
+  };
+
+  const testGoogleOption = async (optionId: string): Promise<CredOptionTest> => {
+    try {
+      const auth = await resolveGoogleAuth(deps.dataDir, optionId);
+      if (auth.mode === "oauth-client-only") return { ok: true, message: "已读取 OAuth 客户端配置（client_id/secret），点「一键授权 Google Sheets」获取表格 token", checkedAt: new Date().toISOString() };
+      if (auth.mode === "default") return { ok: false, message: "当前使用默认通道（gws/公开链接），未绑定独立凭据", checkedAt: new Date().toISOString() };
+      const tk = await getGoogleAccessToken(deps.dataDir, optionId);
+      if (tk.apiKey) return { ok: true, message: "API Key 已读取（具体表格是否可读取决于该 Key 所在项目是否开通 Sheets API）", checkedAt: new Date().toISOString() };
+      if (tk.accessToken) {
+        const r = await fetch("https://oauth2.googleapis.com/tokeninfo?access_token=" + encodeURIComponent(tk.accessToken), { signal: AbortSignal.timeout(10000) });
+        const info: any = await r.json().catch(() => ({}));
+        if (!r.ok) return { ok: false, message: "Access Token 无效或已过期：" + String(info.error_description || info.error || "").slice(0, 80), checkedAt: new Date().toISOString() };
+        const sc = String(info.scope || tk.scope || "");
+        const hasSheets = sc.includes("spreadsheets") || sc.includes("auth/drive");
+        return { ok: hasSheets, message: hasSheets ? ("✓ Token 有效且含表格读取权限（有效期约 " + Math.round(Number(info.expires_in || 0) / 60) + " 分钟，自动刷新）") : ("✗ Token 有效但缺 Sheets 权限（当前仅：" + sc.split(" ").map((x) => x.split("/").pop()).slice(0, 3).join(", ") + "）——建议点「一键授权 Google Sheets」"), checkedAt: new Date().toISOString() };
+      }
+      return { ok: false, message: "未能获取访问凭证", checkedAt: new Date().toISOString() };
+    } catch (e) {
+      return { ok: false, message: String((e as Error)?.message || e).slice(0, 180), checkedAt: new Date().toISOString() };
+    }
+  };
+
+  const testAndPublish = async (platform: "feishu" | "google", optionId: string) => {
+    if (!optionId) return;
+    const r = platform === "feishu" ? await testFeishuOption(optionId) : await testGoogleOption(optionId);
+    testResults[optionId] = r;
+    await buildAndPublish();
+  };
+
+  const makeId = (prefix: string) => prefix + "-" + Date.now().toString(36) + crypto.randomBytes(2).toString("hex");
+
+  const handleOne = async (raw: string): Promise<void> => {
+    let cmd: Record<string, any> = {};
+    try { cmd = JSON.parse(raw); } catch { return; }
+    const action = String(cmd.action || "");
+    const dir = deps.dataDir || getCredentialsDataDir();
+
+    if (action === "refresh" || action === "test-all") {
+      await buildAndPublish();
+      const d = await discoverCredentials(dir, true);
+      if (action === "test-all") {
+        // 测当前选中的两个凭据（不一次性打所有外部服务）
+        await testAndPublish("feishu", d.activeFeishuId);
+        await testAndPublish("google", d.activeGoogleId);
+      }
+      return;
+    }
+    if (action === "test") {
+      await testAndPublish(cmd.platform === "feishu" ? "feishu" : "google", String(cmd.optionId || ""));
+      return;
+    }
+    if (action === "select") {
+      const platform = cmd.platform === "feishu" ? "feishu" : "google";
+      const optionId = String(cmd.optionId || "");
+      await saveAuthSettings(dir, platform === "feishu" ? { feishuOptionId: optionId } : { googleOptionId: optionId });
+      clearTokenCaches();
+      await buildAndPublish();
+      void testAndPublish(platform, optionId).catch(() => {});
+      await deps.onCredentialChanged(platform).catch(() => {});
+      return;
+    }
+    if (action === "save-feishu-app") {
+      const appId = String(cmd.appId || "").trim();
+      const appSecret = String(cmd.appSecret || "").trim();
+      if (!appId || !appSecret) throw new Error("请填写 AppID 与 App Secret");
+      const id = makeId("fei");
+      await writeSecretJson(path.join(getHiddenCredDir(dir), "feishu", id + ".json"), { id, label: String(cmd.label || "").trim() || ("飞书应用 " + maskSecret(appId)), appId, appSecret, brand: String(cmd.brand || "feishu"), createdAt: new Date().toISOString() });
+      await saveAuthSettings(dir, { feishuOptionId: id });
+      clearTokenCaches();
+      await buildAndPublish();
+      void testAndPublish("feishu", id).catch(() => {});
+      await deps.onCredentialChanged("feishu");
+      return;
+    }
+    if (action === "save-google-token") {
+      const kind = String(cmd.kind || "access-token");
+      const id = makeId("goo");
+      let rec: Record<string, unknown>;
+      if (kind === "api-key") {
+        if (!cmd.apiKey) throw new Error("请填写 API Key");
+        rec = { id, kind: "api-key", label: String(cmd.label || "API Key " + maskSecret(cmd.apiKey)), apiKey: String(cmd.apiKey).trim(), createdAt: new Date().toISOString() };
+      } else if (kind === "oauth") {
+        if (!cmd.refreshToken || !cmd.clientId || !cmd.clientSecret) throw new Error("OAuth 凭据需要 client_id、client_secret 与 refresh_token");
+        rec = { id, kind: "oauth", label: String(cmd.label || "Google OAuth token"), client_id: String(cmd.clientId).trim(), client_secret: String(cmd.clientSecret).trim(), refresh_token: String(cmd.refreshToken).trim(), scopes: [], createdAt: new Date().toISOString() };
+      } else {
+        if (!cmd.accessToken) throw new Error("请填写 Access Token");
+        rec = { id, kind: "access-token", label: String(cmd.label || "Access Token"), access_token: String(cmd.accessToken).trim(), createdAt: new Date().toISOString() };
+      }
+      await writeSecretJson(path.join(getHiddenCredDir(dir), "google", id + ".json"), rec);
+      await saveAuthSettings(dir, { googleOptionId: id });
+      clearTokenCaches();
+      await buildAndPublish();
+      void testAndPublish("google", id).catch(() => {});
+      await deps.onCredentialChanged("google");
+      return;
+    }
+    if (action === "import-file") {
+      const platform = cmd.platform === "feishu" ? "feishu" : "google";
+      const filePath = String(cmd.filePath || "").trim().replace(/^~\//, process.env.HOME + "/");
+      const mode = cmd.mode === "reference" ? "reference" : "import";
+      const km: KeyMap | undefined = cmd.keyMap && typeof cmd.keyMap === "object" ? cmd.keyMap : undefined;
+      const label = String(cmd.label || "").trim() || (path.basename(filePath));
+      if (!existsSync(filePath)) throw new Error("文件不存在：" + filePath);
+      const obj = readCredentialFileSync(filePath);
+      const id = makeId(platform === "feishu" ? "fei" : "goo");
+      if (mode === "reference") {
+        // 先验证能按 keyMap 提取，不存 secret 到外部引用文件，只存路径与键名映射
+        if (platform === "feishu") extractFeishuFromObj(obj, km); else extractGoogleFromObj(obj, km);
+        await saveExternalRef(dir, { id, platform, label, filePath, mode: "reference", ...(km ? { keyMap: km } : {}), createdAt: new Date().toISOString() });
+        await saveAuthSettings(dir, platform === "feishu" ? { feishuOptionId: id } : { googleOptionId: id });
+      } else {
+        if (platform === "feishu") {
+          const fe = extractFeishuFromObj(obj, km);
+          await writeSecretJson(path.join(getHiddenCredDir(dir), "feishu", id + ".json"), { id, label, appId: fe.appId, appSecret: fe.appSecret, brand: fe.brand, createdAt: new Date().toISOString() });
+          await saveAuthSettings(dir, { feishuOptionId: id });
+        } else {
+          const ex = extractGoogleFromObj(obj, km);
+          if (ex.kind === "oauth-client") {
+            await writeSecretJson(path.join(getHiddenCredDir(dir), "google", id + ".json"), { id, label, kind: "oauth-client", client_id: ex.client_id, client_secret: ex.client_secret, createdAt: new Date().toISOString() });
+            // 保存 OAuth client 但不自动设为当前读取凭据，提示用户点一键授权
+            await buildAndPublish();
+            oauthFlow = { status: "idle", message: "已保存 OAuth 客户端配置到隐藏目录（该文件不含 refresh_token），正在为你发起 Google Sheets 授权…" };
+            await buildAndPublish();
+            void handleOne(JSON.stringify({ action: "start-google-oauth", clientId: ex.client_id, clientSecret: ex.client_secret, label })).catch(() => {});
+            return;
+          }
+          await writeSecretJson(path.join(getHiddenCredDir(dir), "google", id + ".json"), { ...ex, id, label, createdAt: new Date().toISOString() });
+          await saveAuthSettings(dir, { googleOptionId: id });
+        }
+      }
+      clearTokenCaches();
+      await buildAndPublish();
+      void testAndPublish(platform, id).catch(() => {});
+      await deps.onCredentialChanged(platform);
+      return;
+    }
+    if (action === "start-google-oauth") {
+      if (currentServer) { try { currentServer.close(); } catch { } currentServer = null; }
+      // client_id/secret 来源链：显式参数 → 指定 client 文件 → gws client_secret.json → 环境变量 / rc
+      let clientId = String(cmd.clientId || "").trim();
+      let clientSecret = String(cmd.clientSecret || "").trim();
+      const gwsCs = path.join(process.env.HOME || "", ".config", "gws", "client_secret.json");
+      if ((!clientId || !clientSecret) && existsSync(gwsCs)) {
+        try { const cs = JSON.parse(await readFile(gwsCs, "utf8")); const n = cs.installed || cs.web || cs; clientId = clientId || n.client_id || ""; clientSecret = clientSecret || n.client_secret || ""; } catch { }
+      }
+      if (!clientId || !clientSecret) {
+        const envMod = await import("./credentials.js");
+        const sh = envMod.readShellEnv();
+        clientId = clientId || sh.vars.GOOGLE_OAUTH_CLIENT_ID || "";
+        clientSecret = clientSecret || sh.vars.GOOGLE_OAUTH_CLIENT_SECRET || "";
+      }
+      if (!clientId || !clientSecret) {
+        oauthFlow = { status: "error", message: "未找到可用的 Google OAuth Client ID / Secret。请在下方手动填写 client_id 和 client_secret，或导入 client_secret.json 文件。" };
+        await buildAndPublish();
+        return;
+      }
+      await runLoopbackOAuth(clientId, clientSecret, String(cmd.label || "Google Sheets 账号授权"), dir);
+      return;
+    }
+  };
+
+  const runLoopbackOAuth = async (clientId: string, clientSecret: string, label: string, dir: string): Promise<void> => {
+    const scope = "https://www.googleapis.com/auth/spreadsheets.readonly";
+    const stateParam = crypto.randomBytes(16).toString("hex");
+    let redirectUri = "";
+    const server = http.createServer();
+    currentServer = server;
+    const finished = new Promise<void>((resolve) => {
+      const finish = async () => { try { server.close(); } catch { } if (currentServer === server) currentServer = null; resolve(); };
+      const timer = setTimeout(() => {
+        oauthFlow = { status: "error", message: "Google 授权超时（5 分钟内未完成），请重新点击授权获取新链接" };
+        void buildAndPublish().then(finish);
+      }, 5 * 60 * 1000);
+      server.on("request", (req, res) => {
+        void (async () => {
+          try {
+            const u = new URL(String(req.url || "/"), "http://127.0.0.1");
+            if (u.pathname !== "/oauth2callback") { res.writeHead(404); res.end("not found"); return; }
+            if (u.searchParams.get("state") !== stateParam) { res.writeHead(400); res.end("invalid state"); return; }
+            const code = u.searchParams.get("code") || "";
+            const errParam = u.searchParams.get("error") || "";
+            if (!code || errParam) {
+              clearTimeout(timer);
+              res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+              res.end("<meta charset=utf-8><h3>授权未完成：" + (errParam || "未返回授权码") + "</h3><p>你可以关闭此页面回数说面板重试。</p>");
+              oauthFlow = { status: "error", message: "Google 授权被取消或失败：" + (errParam || "无授权码") };
+              await buildAndPublish();
+              finish();
+              return;
+            }
+            const tkResp = await fetch("https://oauth2.googleapis.com/token", {
+              method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+              body: new URLSearchParams({ code, client_id: clientId, client_secret: clientSecret, redirect_uri: redirectUri, grant_type: "authorization_code" }).toString(),
+              signal: AbortSignal.timeout(15000),
+            });
+            const tk: any = await tkResp.json().catch(() => ({}));
+            clearTimeout(timer);
+            if (!tkResp.ok || !tk.access_token) {
+              oauthFlow = { status: "error", message: "换取 Google token 失败：" + String(tk.error_description || tk.error || ("HTTP " + tkResp.status)).slice(0, 140) };
+              await buildAndPublish();
+              res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+              res.end("<meta charset=utf-8><h3>授权换取 token 失败</h3><p>请回数说面板查看原因并重试。</p>");
+              finish();
+              return;
+            }
+            const id = makeId("goauth");
+            const scopes = String(tk.scope || scope).split(/\s+/).filter(Boolean);
+            await writeSecretJson(path.join(getHiddenCredDir(dir), "google", id + ".json"), {
+              id, kind: "oauth", label, client_id: clientId, client_secret: clientSecret,
+              refresh_token: tk.refresh_token || "", access_token: tk.access_token, expiry_date: Date.now() + Number(tk.expires_in || 3600) * 1000,
+              scopes, createdAt: new Date().toISOString(),
+            });
+            if (tk.refresh_token) await saveAuthSettings(dir, { googleOptionId: id });
+            clearTokenCaches();
+            testResults[id] = { ok: scopes.some((s) => s.includes("spreadsheets")), message: "✓ Google 授权成功，含表格只读权限，refresh_token 已存入隐藏目录", checkedAt: new Date().toISOString() };
+            oauthFlow = { status: "success", message: "Google 授权成功！凭据已保存到隐藏目录并设为当前 Google 凭据，正在自动读取表格…" };
+            await buildAndPublish();
+            res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+            res.end("<meta charset=utf-8><body style='font-family:system-ui;padding:40px;text-align:center'><h2 style='color:#16a34a'>✓ Google Sheets 授权成功</h2><p>凭据已安全保存到数说隐藏目录。你可以关闭此页面回到数说。</p></body>");
+            await deps.onCredentialChanged("google").catch(() => {});
+            finish();
+          } catch (e) {
+            clearTimeout(timer);
+            res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+            res.end("<meta charset=utf-8><h3>回调处理异常</h3>");
+            oauthFlow = { status: "error", message: "回调处理异常：" + String((e as Error)?.message || e).slice(0, 140) };
+            await buildAndPublish();
+            finish();
+          }
+        })();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    redirectUri = "http://127.0.0.1:" + port + "/oauth2callback";
+    const authUrl = "https://accounts.google.com/o/oauth2/v2/auth?client_id=" + encodeURIComponent(clientId)
+      + "&redirect_uri=" + encodeURIComponent(redirectUri)
+      + "&response_type=code&scope=" + encodeURIComponent(scope)
+      + "&access_type=offline&prompt=consent&state=" + encodeURIComponent(stateParam);
+    let qrDataUrl: string | undefined;
+    try {
+      const qrFile = path.join(dir, "google-oauth-qr.png");
+      await execFileP("lark-cli", ["auth", "qrcode", authUrl, "--output", qrFile], { timeout: 10000 });
+      const buf = await readFile(qrFile);
+      qrDataUrl = "data:image/png;base64," + buf.toString("base64");
+    } catch { /* 无 lark-cli 时只展示链接 */ }
+    oauthFlow = { status: "authorizing", verificationUrl: authUrl, ...(qrDataUrl ? { qrDataUrl } : {}), message: "请打开链接（或扫码）用 Google 账号登录并允许表格只读权限，完成后自动保存到隐藏目录" };
+    await buildAndPublish();
+    await finished;
+  };
+
+  const handle = async (raw: string): Promise<void> => {
+    if (running) { pendingAction = raw; return; }
+    running = true;
+    try {
+      await handleOne(raw);
+    } catch (e) {
+      oauthFlow = { status: "error", message: "操作未完成：" + String((e as Error)?.message || e).slice(0, 160) };
+      await buildAndPublish().catch(() => {});
+    } finally {
+      running = false;
+      if (pendingAction) { const next = pendingAction; pendingAction = null; setTimeout(() => { void handle(next); }, 100); }
+    }
+  };
+
+  const dispose = () => { if (currentServer) { try { currentServer.close(); } catch { } currentServer = null; } };
+  return { handle, buildAndPublish, getSnapshotState: () => oauthFlow, dispose };
+}

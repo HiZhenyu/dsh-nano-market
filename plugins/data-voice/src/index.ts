@@ -18,6 +18,8 @@ import { discoverLocalDatabases, type DbCandidate } from "./db-discovery.js";
 import { resolveLinkInfo, type LinkResolution } from "./adapters/remote-links.js";
 import { createFeishuSetup, type FeishuSetupState } from "./feishu-setup.js";
 import { buildCandidatePreview, type CandidatePreview } from "./source-preview.js";
+import { createCredentialController, type CredentialSnapshot } from "./credential-controller.js";
+import { configureCredentials } from "./credentials.js";
 
 // configEditor：源注册表写回宿主配置的必经服务（未声明 inject 则 ctx.configEditor 为 undefined）
 export const inject = ["tools", "workspaceRegistry", "configEditor"];
@@ -57,6 +59,9 @@ export const Config = z.object({
   // 添加数据源底部「预览」：写入候选参数 JSON 并递增 previewNonce，宿主真实探表后写入快照 candidatePreview
   previewCandidate: z.string().default('').volatile(),
   previewNonce: z.number().default(0).volatile(),
+  // 凭据与授权设置页动作（JSON 字符串指令 + 自增序号）
+  credAction: z.string().default('').volatile(),
+  credNonce: z.number().default(0).volatile(),
 });
 
 // 宿主 configEditor 值可能是 volatile 包装（cosmokit）：归一为普通值再读（connect-lark plainConfig 同款）。
@@ -95,6 +100,9 @@ export { demoAdapter } from "./adapters/demo.js";
 export { sqliteAdapter } from "./adapters/sqlite.js";
 export { pgAdapter, parseCsv as parsePgCsv } from "./adapters/pg.js";
 export { discoverLocalDatabases, ensureLocalPgCluster } from "./db-discovery.js";
+export { configureCredentials, getHiddenCredDir, discoverCredentials, readShellEnv, parseDotenvText, extractByKeyPath, maskSecret, extractFeishuFromObj, extractGoogleFromObj } from "./credentials.js";
+export { createCredentialController } from "./credential-controller.js";
+export type { CredentialSnapshot } from "./credential-controller.js";
 export { buildCandidatePreview, candidatePreviewKey } from "./source-preview.js";
 export type { CandidatePreview } from "./source-preview.js";
 export { setPreview, getPreview, sanitizePreviewRows } from "./preview-cache.js";
@@ -165,12 +173,13 @@ export function apply(ctx: any, config: any = {}) {
   let linkResolution: LinkResolution | null = null;
   let feishuSetupState: FeishuSetupState | null = null;
   let candidatePreviewState: CandidatePreview | null = null;
+  let credentialsState: CredentialSnapshot | null = null;
   const probeErrors: Record<string, { message: string; code?: string; at: string }> = {};
   const workspaceRoots = (): string[] => {
     try { return Array.from(new Set((ctx.workspaceRegistry?.list?.() ?? []).map((w: { path: string }) => String(w.path)))); } catch { return []; }
   };
   const sync = async () => {
-    await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState, probeErrors, candidatePreviewState);
+    await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState, probeErrors, candidatePreviewState, credentialsState);
   };
   const toolDisposer = registerDataVoiceTools(ctx, { store, tenant: plain.activeTenant, sync });
   void sync().catch(() => {}); // 装配即刷一次快照（best effort）
@@ -275,6 +284,33 @@ export function apply(ctx: any, config: any = {}) {
       await sync();
     },
   });
+  configureCredentials(store.dataDir);
+  const credController = createCredentialController({
+    dataDir: store.dataDir,
+    publish: async (s) => { credentialsState = s; await sync(); },
+    onCredentialChanged: async (platform) => {
+      // 凭据变更后：自动重拉该平台的源，并重试当前未成功的链接识别
+      const list = await store.listSources();
+      for (const s of list) {
+        const match = platform === 'google' ? s.kind === 'gws-sheet' : (s.kind === 'lark-base' || s.kind === 'lark-sheet');
+        if (!match) continue;
+        try {
+          await refreshSourceTables(store, plain.activeTenant, s.id, async () => {});
+          delete probeErrors[s.id];
+        } catch (e) {
+          probeErrors[s.id] = { message: (e as Error)?.message || String(e), code: (e as { code?: string })?.code, at: new Date().toISOString() };
+        }
+      }
+      if (linkResolution && !linkResolution.ok) {
+        const url = linkResolution.url;
+        const res = await resolveLinkInfo(url).catch(() => null);
+        if (res) linkResolution = { ...res, nonce: Number(readField('resolveNonce') || Date.now()) };
+      }
+      await sync();
+    },
+  });
+  let lastCredNonce = Number(readField('credNonce') || 0);
+  const initCredTimer = setTimeout(() => { void credController.handle(JSON.stringify({ action: 'refresh' })).catch(() => {}); }, 2200);
   let lastFsNonce = Number(readField('fsNonce') || 0);
   const initFsTimer = setTimeout(() => { void fsSetup.check().catch(() => {}); }, 1800);
   let lastPreviewNonce = Number(readField('previewNonce') || 0);
@@ -324,6 +360,12 @@ export function apply(ctx: any, config: any = {}) {
       try {
         const off = ctx.on(ev, (...args: unknown[]) => {
           if (ev === 'settings/document-updated' && args[0] !== undefined && String(args[0]) !== 'data-voice') return;
+          const cN = Number(readField('credNonce') || 0);
+          if (cN !== lastCredNonce) {
+            lastCredNonce = cN;
+            const cRaw = String(readField('credAction') || '');
+            if (cRaw) setTimeout(() => { void credController.handle(cRaw).catch(() => {}); }, 80);
+          }
           const pvN = Number(readField('previewNonce') || 0);
           if (pvN !== lastPreviewNonce) {
             lastPreviewNonce = pvN;
@@ -369,6 +411,8 @@ export function apply(ctx: any, config: any = {}) {
     clearTimeout(initTimer);
     clearTimeout(initFsTimer);
     clearTimeout(bootProbeTimer);
+    clearTimeout(initCredTimer);
+    credController.dispose();
     toolDisposer();
     if (syncTimer) clearTimeout(syncTimer);
     for (const off of unsubs) { try { off(); } catch { /* ignore */ } }

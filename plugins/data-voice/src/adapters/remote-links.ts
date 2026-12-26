@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import type { ColumnSchema, SourceConfig, SourceKind, TableRef } from '../types.js';
 import { DataVoiceError } from '../types.js';
 import type { DataAdapter } from './contract.js';
+import { resolveFeishuAuth, getCredentialsDataDir, feishuDirectApi, getGoogleAccessToken } from '../credentials.js';
 
 const execFileP = promisify(execFile);
 
@@ -56,9 +57,16 @@ function mapLarkError(errObj: any, rawCode?: number): DataVoiceError {
 let cachedIdentity: { value: 'user' | 'bot'; at: number } | null = null;
 
 async function larkCall(method: string, apiPath: string, params?: Record<string, unknown>, body?: Record<string, unknown>): Promise<any> {
+  // 按「凭据设置」选中的飞书凭据路由：① 自定义 AppID/Secret（隐藏库/环境变量/外部文件）→ HTTPS 直连 tenant_access_token，无需 lark-cli；
+  // ② 指定 lark-cli profile → 用 --profile 单次调用，绝不切换用户全局默认 profile；③ 默认 lark-cli 当前 profile。
+  const feAuth = await resolveFeishuAuth(getCredentialsDataDir()).catch(() => ({ mode: 'default-cli' as const }));
+  if (feAuth.mode === 'app') {
+    return feishuDirectApi(feAuth.appId, feAuth.appSecret, feAuth.brand, method, apiPath, params, body);
+  }
   const cli = findCli('lark-cli', 'DATAVOICE_LARK_CLI');
-  if (!cli) throw new DataVoiceError('lark-missing', '未找到 lark-cli（请先安装飞书 lark-cli 或配置 PATH）');
-  const baseArgs = ['api', method, apiPath];
+  if (!cli) throw new DataVoiceError('lark-missing', '未找到 lark-cli（可在「凭据设置」选择 AppID/Secret 直连凭据，无需安装 lark-cli）');
+  const profilePrefix = feAuth.mode === 'profile' && feAuth.profileName ? ['--profile', feAuth.profileName] : [];
+  const baseArgs = [...profilePrefix, 'api', method, apiPath];
   if (params && Object.keys(params).length) baseArgs.push('--params', JSON.stringify(params));
   if (body) baseArgs.push('--data', JSON.stringify(body));
   const tryAs = async (identity: 'user' | 'bot'): Promise<any> => {
@@ -366,6 +374,58 @@ function gwsSpreadsheetId(cfg: SourceConfig): string {
   return p.token;
 }
 
+interface GwsMetaShape { title: string; sheets: Array<{ id: number; title: string }> }
+const metaMemCache = new Map<string, { at: number; val: GwsMetaShape }>();
+
+/** 用「凭据设置」选中的 Google 凭据（OAuth refresh token 自动续期 / 服务账号 JWT / Access Token / API Key）调 Sheets v4 REST */
+async function googleV4FetchJson(spreadsheetId: string, subPathAndQuery: string): Promise<any> {
+  const tk = await getGoogleAccessToken(getCredentialsDataDir()).catch(() => ({ modeLabel: '', accessToken: undefined as string | undefined, apiKey: undefined as string | undefined }));
+  const accessToken = tk.accessToken;
+  const apiKey = tk.apiKey;
+  if (!accessToken && !apiKey) throw new DataVoiceError('gws-auth', 'no-cred-token');
+  const sep = subPathAndQuery.includes('?') ? '&' : '?';
+  const url = 'https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(spreadsheetId) + subPathAndQuery + (apiKey ? sep + 'key=' + encodeURIComponent(apiKey) : '');
+  const label = apiKey ? 'API Key' : (tk.modeLabel || 'OAuth');
+  const headers: Record<string, string> = accessToken ? { Authorization: 'Bearer ' + accessToken } : {};
+  const resp = await fetch(url, { headers, signal: AbortSignal.timeout(15000) });
+  const j: any = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const msg = String(j?.error?.message || resp.statusText || '').slice(0, 140);
+    throw new DataVoiceError('gws-auth', 'Google 凭据（' + label + '）读取被拒绝（HTTP ' + resp.status + '）：' + msg);
+  }
+  return j;
+}
+
+async function googleV4MetaWithCred(cfg: SourceConfig): Promise<GwsMetaShape> {
+  const id = gwsSpreadsheetId(cfg);
+  const ck = 'v4:' + id;
+  const hit = metaMemCache.get(ck);
+  if (hit && Date.now() - hit.at < 20000) return hit.val;
+  const j = await googleV4FetchJson(id, '?fields=properties.title,sheets.properties(sheetId,title,hidden,index)');
+  const sheets: Array<{ id: number; title: string }> = (Array.isArray(j.sheets) ? j.sheets : [])
+    .filter((s: any) => s && s.properties && !s.properties.hidden)
+    .sort((a: any, b: any) => Number(a.properties.index || 0) - Number(b.properties.index || 0))
+    .map((s: any) => ({ id: Number(s.properties.sheetId ?? 0), title: String(s.properties.title || 'Sheet') }));
+  const val: GwsMetaShape = { title: String(j.properties?.title || 'Google Sheets'), sheets };
+  metaMemCache.set(ck, { at: Date.now(), val });
+  return val;
+}
+
+async function googleV4ValuesWithCred(id: string, sheetTitle: string, maxRows: number): Promise<unknown[][]> {
+  const sq = String.fromCharCode(39);
+  const safeTitle = String(sheetTitle || 'Sheet1').split(sq).join(sq + sq);
+  const range = encodeURIComponent(sq + safeTitle + sq + '!A1:Z' + Math.max(2, Math.min(2000, Math.trunc(maxRows))));
+  const j = await googleV4FetchJson(id, '/values/' + range + '?valueRenderOption=FORMATTED_VALUE');
+  return Array.isArray(j.values) ? j.values : [];
+}
+
+function gwsMetaCached(cfg: SourceConfig): Promise<GwsMetaShape> {
+  const ck = 'gws:' + gwsSpreadsheetId(cfg);
+  const hit = metaMemCache.get(ck);
+  if (hit && Date.now() - hit.at < 20000) return Promise.resolve(hit.val);
+  return gwsMeta(cfg).then((val) => { metaMemCache.set(ck, { at: Date.now(), val }); return val; });
+}
+
 async function gwsMeta(cfg: SourceConfig): Promise<{ title: string; sheets: Array<{ id: number; title: string }> }> {
   const cli = findCli('gws', 'DATAVOICE_GWS_CLI');
   if (!cli) throw new DataVoiceError('gws-missing', '未找到 gws CLI（请安装 Google Workspace CLI）');
@@ -408,52 +468,74 @@ const gwsSheetAdapter: DataAdapter = {
   auth: 'cli-login',
   prerequisites: [{ name: 'gws', check: 'gws auth status', guide: '安装并授权 Google Workspace CLI（sheets 读取权限）' }],
   async listTables(cfg: SourceConfig): Promise<TableRef[]> {
+    let lastErr: unknown = null;
     try {
-      const meta = await gwsMeta(cfg);
-      return meta.sheets.map((s) => ({ sourceId: cfg.id, tableId: String(s.id), displayName: s.title, tags: [] }));
-    } catch (e) {
-      if (e instanceof DataVoiceError && (e.code === 'gws-auth' || e.code === 'gws-api')) {
-        const m = await publicGvizMatrix(gwsSpreadsheetId(cfg));
-        if (m) return [{ sourceId: cfg.id, tableId: '0', displayName: '工作表 1', tags: [] }];
-      }
-      throw e;
-    }
+      const cm = await googleV4MetaWithCred(cfg);
+      return cm.sheets.map((s) => ({ sourceId: cfg.id, tableId: String(s.id), displayName: s.title, tags: [] }));
+    } catch (e) { lastErr = e; }
+    try {
+      const meta = await gwsMetaCached(cfg);
+      if (meta.sheets.length) return meta.sheets.map((s) => ({ sourceId: cfg.id, tableId: String(s.id), displayName: s.title, tags: [] }));
+    } catch (e) { lastErr = lastErr || e; }
+    const m = await publicGvizMatrix(gwsSpreadsheetId(cfg), undefined, 25);
+    if (m) return [{ sourceId: cfg.id, tableId: '0', displayName: '工作表 1', tags: [] }];
+    throw new DataVoiceError('gws-auth', '该 Google 表格当前无法读取（未公开分享，且所选凭据无权限）。请在右上角「⚙ 凭据设置」点击「一键授权 Google Sheets」授权你的 Google 账号，或选择其他带表格权限的凭据。' + (lastErr instanceof DataVoiceError && lastErr.code === 'gws-auth' && !lastErr.message.includes('no-cred-token') ? '（' + lastErr.message.slice(0, 110) + '）' : ''));
   },
   async describeSchema(cfg: SourceConfig, tableId: string): Promise<ColumnSchema> {
-    let matrix: unknown[][] | null = null;
+    let tabTitle: string | undefined;
     try {
-      const meta = await gwsMeta(cfg);
+      const cm = await googleV4MetaWithCred(cfg);
+      tabTitle = (cm.sheets.find((s) => String(s.id) === String(tableId)) || cm.sheets[0])?.title;
+      if (tabTitle !== undefined) {
+        const matrix = await googleV4ValuesWithCred(gwsSpreadsheetId(cfg), tabTitle, 25);
+        if (matrix.length) return matrixToSchema(matrix);
+      }
+    } catch { /* 继续回落 gws / 公开 */ }
+    try {
+      const meta = await gwsMetaCached(cfg);
       const tab = meta.sheets.find((s) => String(s.id) === String(tableId)) || meta.sheets[0];
       if (tab) {
-        const cli = findCli('gws', 'DATAVOICE_GWS_CLI')!;
-        const r = await runCliJson(cli, ['sheets', '+read', '--spreadsheet', gwsSpreadsheetId(cfg), '--range', tab.title + '!A1:Z25']);
-        const vals = r?.values || r?.data?.values || [];
-        matrix = Array.isArray(vals) ? vals : null;
-        if (matrix) return matrixToSchema(matrix);
+        tabTitle = tabTitle || tab.title;
+        const cli = findCli('gws', 'DATAVOICE_GWS_CLI');
+        if (cli) {
+          const r = await runCliJson(cli, ['sheets', '+read', '--spreadsheet', gwsSpreadsheetId(cfg), '--range', tab.title + '!A1:Z25']);
+          const vals = r?.values || r?.data?.values || [];
+          if (Array.isArray(vals) && vals.length) return matrixToSchema(vals);
+        }
       }
-    } catch (e) {
-      const m = await publicGvizMatrix(gwsSpreadsheetId(cfg), undefined, 25);
-      if (m) return matrixToSchema(m);
-      throw e;
-    }
+    } catch { }
+    const m = await publicGvizMatrix(gwsSpreadsheetId(cfg), tabTitle, 25);
+    if (m) return matrixToSchema(m);
     return { columns: [], probedAt: new Date().toISOString() };
   },
   async sampleRows(cfg: SourceConfig, tableId: string, n: number): Promise<Record<string, unknown>[]> {
     if (!Number.isFinite(n) || n <= 0) return [];
     const limit = Math.min(2000, Math.trunc(n));
+    let tabTitle: string | undefined;
     try {
-      const meta = await gwsMeta(cfg);
+      const cm = await googleV4MetaWithCred(cfg);
+      tabTitle = (cm.sheets.find((s) => String(s.id) === String(tableId)) || cm.sheets[0])?.title;
+      if (tabTitle !== undefined) {
+        const matrix = await googleV4ValuesWithCred(gwsSpreadsheetId(cfg), tabTitle, limit + 1);
+        if (matrix.length) return matrixToRows(matrix, limit);
+      }
+    } catch { }
+    try {
+      const meta = await gwsMetaCached(cfg);
       const tab = meta.sheets.find((s) => String(s.id) === String(tableId)) || meta.sheets[0];
-      if (!tab) return [];
-      const cli = findCli('gws', 'DATAVOICE_GWS_CLI')!;
-      const r = await runCliJson(cli, ['sheets', '+read', '--spreadsheet', gwsSpreadsheetId(cfg), '--range', tab.title + '!A1:Z' + (limit + 1)]);
-      const vals = r?.values || r?.data?.values || [];
-      return matrixToRows(Array.isArray(vals) ? vals : [], limit);
-    } catch (e) {
-      const m = await publicGvizMatrix(gwsSpreadsheetId(cfg), undefined, limit);
-      if (m) return matrixToRows(m, limit);
-      throw e;
-    }
+      if (tab) {
+        tabTitle = tabTitle || tab.title;
+        const cli = findCli('gws', 'DATAVOICE_GWS_CLI');
+        if (cli) {
+          const r = await runCliJson(cli, ['sheets', '+read', '--spreadsheet', gwsSpreadsheetId(cfg), '--range', tab.title + '!A1:Z' + (limit + 1)]);
+          const vals = r?.values || r?.data?.values || [];
+          if (Array.isArray(vals) && vals.length) return matrixToRows(vals, limit);
+        }
+      }
+    } catch { }
+    const m = await publicGvizMatrix(gwsSpreadsheetId(cfg), tabTitle, limit);
+    if (m) return matrixToRows(m, limit);
+    return [];
   },
 };
 
@@ -509,17 +591,26 @@ export async function resolveLinkInfo(rawUrl: string): Promise<LinkResolution> {
       } catch { /* 表预览失败不影响标题展示 */ }
       return { url, ok: true, kind: r.kind, title: r.title, typeLabel: kindLabel, tableCount, previewTables, appToken: r.appToken, spreadsheetToken: r.spreadsheetToken };
     }
-    // Google Sheets
-    let meta: { title: string; sheets: Array<{ id: number; title: string }> };
-    // gws 授权读取 与 公开只读拉取 并行竞速，谁先成功用谁（公开表格秒级返回，不被 gws 超时拖慢）
-    const fromGws = gwsMeta({ id: 'preview', kind: 'gws-sheet', name: '', visibility: 'personal', owner: '', params: { spreadsheetToken: p.token }, createdAt: '' })
-      .then((m) => ({ url, ok: true, kind: 'gws-sheet' as SourceKind, title: m.title, typeLabel: 'Google 表格', tableCount: m.sheets.length, previewTables: m.sheets.slice(0, 6).map((s) => s.title), spreadsheetToken: p.token }));
-    const fromPublic = Promise.all([publicGvizMatrix(p.token, undefined, 25), publicGsheetTitle(p.token)]).then(([m, title]) => {
-      if (!m) throw new Error('非公开表格');
-      return { url, ok: true, kind: 'gws-sheet' as SourceKind, title: title || 'Google 表格', typeLabel: 'Google 表格（公开只读）', tableCount: 1, previewTables: ['工作表 1'] };
-    });
-    return await Promise.any([fromGws, fromPublic]);
-    return { url, ok: true, kind: 'gws-sheet', title: meta.title, typeLabel: 'Google 表格', tableCount: meta.sheets.length, previewTables: meta.sheets.slice(0, 6).map((s) => s.title), spreadsheetToken: p.token };
+    // Google Sheets：并发尝试 ①「凭据设置」选中的 Google 凭据 v4 ② gws CLI ③ 公开只读 gviz；互不抛 AggregateError
+    const cfgPreview: SourceConfig = { id: 'preview', kind: 'gws-sheet', name: '', visibility: 'personal', owner: '', params: { spreadsheetToken: p.token }, createdAt: '' };
+    let credErrMsg = '';
+    const fromCred = googleV4MetaWithCred(cfgPreview)
+      .then((m) => (m && m.sheets.length ? { url, ok: true as const, kind: 'gws-sheet' as SourceKind, title: m.title, typeLabel: 'Google 表格', tableCount: m.sheets.length, previewTables: m.sheets.slice(0, 6).map((s) => s.title), spreadsheetToken: p.token } : null))
+      .catch((e) => { credErrMsg = (e as Error)?.message || ''; return null; });
+    const fromGws = gwsMetaCached(cfgPreview)
+      .then((m) => (m && m.sheets.length ? { url, ok: true as const, kind: 'gws-sheet' as SourceKind, title: m.title, typeLabel: 'Google 表格', tableCount: m.sheets.length, previewTables: m.sheets.slice(0, 6).map((s) => s.title), spreadsheetToken: p.token } : null))
+      .catch(() => null);
+    const fromPublic = Promise.all([publicGvizMatrix(p.token, undefined, 25), publicGsheetTitle(p.token)])
+      .then(([m, title]) => {
+        if (!m) return null;
+        return { url, ok: true as const, kind: 'gws-sheet' as SourceKind, title: title || 'Google 表格', typeLabel: 'Google 表格（公开只读）', tableCount: 1, previewTables: ['工作表 1'], spreadsheetToken: p.token };
+      })
+      .catch(() => null);
+    const results = await Promise.all([fromCred, fromGws, fromPublic]);
+    const hit = results.find(Boolean);
+    if (hit) return hit;
+    const detail = credErrMsg && !credErrMsg.includes('no-cred-token') ? '（当前凭据返回：' + credErrMsg.slice(0, 90) + '）' : '';
+    return { url, ok: false, kind: 'gws-sheet', error: '该 Google 表格未公开分享，当前 Google 凭据也无权限读取。请点右上角「⚙ 凭据设置」→「一键授权 Google Sheets」用浏览器登录你的 Google 账号（凭据保存在插件隐藏目录）后，回来点「重新识别」。' + detail };
   } catch (e) {
     return { url, ok: false, error: (e as Error).message || String(e) };
   }

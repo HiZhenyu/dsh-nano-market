@@ -254,6 +254,12 @@ function createSourcesWriter(ctx) {
       await settings.update('data-voice', patch, undefined);
       return nonce;
     },
+    async credAction(payload) {
+      const nonce = Date.now();
+      const res = await settings.update("data-voice", { credAction: JSON.stringify(payload || {}), credNonce: nonce }, undefined);
+      if (res && res.ok === false) throw new Error((res.error && res.error.message) || "凭据设置请求失败");
+      return nonce;
+    },
     async previewCandidate(kind, params) {
       const res = await settings.update("data-voice", { previewCandidate: JSON.stringify({ kind, params }), previewNonce: Date.now() }, undefined);
       if (res && res.ok === false) throw new Error((res.error && res.error.message) || "preview settings.update 失败");
@@ -314,6 +320,17 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const [src, setSrc] = React.useState(null);
   const [tbl, setTbl] = React.useState(null);
   const [showForm, setShowForm] = React.useState(false);
+  const [showSettings, setShowSettings] = React.useState(false);
+  const [credBusy, setCredBusy] = React.useState(false);
+  const [cf, setCf] = React.useState({
+    fLabel: "", fAppId: "", fAppSecret: "", fBrand: "feishu", showFManual: false,
+    gKind: "access-token", gToken: "", gKey: "", gCid: "", gSecret: "", gRefresh: "", showGToken: false,
+    impOpen: false, impPlatform: "google", impPath: "", impMode: "import", impLabel: "", showKm: false, kmA: "", kmB: "", kmC: "", kmD: "",
+    oCid: "", oSecret: "", showOClient: false,
+  });
+  const updCf = (patch) => setCf((prev) => Object.assign({}, prev, patch));
+  const cs = index && index.credentials ? index.credentials : null;
+  const settingsTriedRef = React.useRef(false);
   const [formErr, setFormErr] = React.useState("");
   const [saveState, setSaveState] = React.useState("idle");
   const [confirmId, setConfirmId] = React.useState(null);
@@ -839,7 +856,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
             React.createElement("div", { style: { fontWeight: 600, color: "#16a34a" } }, "✓ " + (linkMeta.typeLabel || "") + " · " + (linkMeta.title || "")),
             linkMeta.tableCount !== undefined ? React.createElement("div", { style: { color: "var(--dsw-alias-label-secondary)", marginTop: "2px" } }, "共 " + linkMeta.tableCount + " 张表") : null)
         : linkMeta && !linkMeta.ok && isGoogleLink
-          ? React.createElement("div", { style: { marginTop: "8px", fontSize: "11.5px", color: "#d97706" } }, "Google 表格暂未直接读到，可点击底部「预览」重试或检查分享权限")
+          ? React.createElement("div", { style: { marginTop: "8px", fontSize: "11.5px", color: "#d97706" } }, "Google 表格暂未直接读到——可点「⚙ 凭据设置」一键授权 Google Sheets，或点底部「预览」重试")
           : null
   ) : null;
 
@@ -991,6 +1008,213 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   })();
 
   // 新建数据源视图：三种类型并列 + 公共设置带 + 底部预览与操作栏
+  const runCred = async (payload) => {
+    if (!writer || !writer.credAction) { setFormErr("凭据通道未就绪，请刷新页面"); return; }
+    setCredBusy(true);
+    try {
+      await writer.credAction(payload);
+      [700, 1600, 3000, 5200, 8500].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
+      setTimeout(() => setCredBusy(false), 6000);
+    } catch (e) {
+      setCredBusy(false);
+      setFormErr("操作失败：" + String((e && e.message) || e));
+      setTimeout(() => setFormErr(""), 5000);
+    }
+  };
+
+  React.useEffect(() => {
+    if (!showSettings) return undefined;
+    if (!cs && !settingsTriedRef.current) { settingsTriedRef.current = true; runCred({ action: "refresh" }); }
+    const timer = setInterval(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, cs && cs.oauthFlow && cs.oauthFlow.status === "authorizing" ? 1400 : 4000);
+    return () => clearInterval(timer);
+  }, [showSettings, !!cs, cs && cs.oauthFlow && cs.oauthFlow.status]);
+
+  const buildKeyMap = () => {
+    const isF = cf.impPlatform === "feishu";
+    const km = {};
+    if (cf.kmA.trim()) km[isF ? "appId" : "clientId"] = cf.kmA.trim();
+    if (cf.kmB.trim()) km[isF ? "appSecret" : "clientSecret"] = cf.kmB.trim();
+    if (!isF && cf.kmC.trim()) km.refreshToken = cf.kmC.trim();
+    if (!isF && cf.kmD.trim()) km.accessToken = cf.kmD.trim();
+    return Object.keys(km).length ? km : undefined;
+  };
+
+  const credOptionRow = (platform, o, activeId) => {
+    const on = o.id === activeId;
+    const t = o.test;
+    return React.createElement("div", {
+      key: o.id, className: "dv-cred-row" + (on ? " dv-cred-row-on" : ""),
+      onClick: () => { if (!on) runCred({ action: "select", platform, optionId: o.id }); },
+    },
+      React.createElement("span", { className: "dv-radio-dot" + (on ? " dv-radio-on" : ""), style: { marginTop: "3px" } }),
+      React.createElement("div", { style: { flex: 1, minWidth: 0 } },
+        React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" } },
+          React.createElement("span", { style: { fontSize: "13px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, o.label),
+          React.createElement(TagC, { tone: "quiet" }, o.categoryLabel),
+          platform === "google" && o.hasSheetsScope === true ? React.createElement(TagC, { tone: "success" }, "含表格权限") : null,
+          platform === "google" && o.hasSheetsScope === false ? React.createElement(TagC, { tone: "warning" }, "缺表格权限") : null,
+        ),
+        o.maskedAppId ? React.createElement("div", { style: { ...small, fontSize: "11.5px", marginTop: "3px" } }, "AppID：" + o.maskedAppId + (o.sourceDetail ? "  ·  " + o.sourceDetail : "")) : React.createElement("div", { className: "dv-ellipsis", style: { ...small, fontSize: "11.5px", marginTop: "3px" } }, o.sourceDetail || ""),
+        t ? React.createElement("div", { style: { fontSize: "11.5px", marginTop: "4px", lineHeight: 1.5, color: t.ok ? "#16a34a" : "#d97706" } }, t.message) : null,
+        platform === "google" && o.clientEmail ? React.createElement("div", { style: { fontSize: "11.5px", marginTop: "4px", color: "var(--dsw-alias-label-secondary)" } }, "服务账号邮箱：" + o.clientEmail,
+          React.createElement("button", { type: "button", className: "dv-link-btn", style: { marginLeft: "4px", fontSize: "11px" }, onClick: (e) => { e.stopPropagation(); try { navigator.clipboard.writeText(o.clientEmail); } catch { } } }, "复制邮箱")) : null,
+      ),
+      React.createElement("div", { style: { display: "flex", gap: "4px", flexShrink: 0, alignItems: "center" }, onClick: (e) => e.stopPropagation() },
+        React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11.5px" }, onClick: () => runCred({ action: "test", platform, optionId: o.id }) }, "测试"),
+        on ? React.createElement("span", { style: { fontSize: "11.5px", color: "#2563eb", fontWeight: 600, padding: "3px 6px" } }, "生效中 ✓") : React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11.5px" }, onClick: () => runCred({ action: "select", platform, optionId: o.id }) }, "选用"),
+      ),
+    );
+  };
+
+  const settingsView = React.createElement("div", { className: "dv-panel-root", style: { padding: "22px 28px", width: "100%", maxWidth: "none", flex: "1 1 0%", minWidth: 0, height: "100%", overflowY: "auto", boxSizing: "border-box" } },
+    React.createElement("div", { style: { maxWidth: "1060px", margin: "0 auto" } },
+      React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "12px", marginBottom: "6px" } },
+        React.createElement("button", { type: "button", className: "dv-back-btn", style: { marginLeft: "-10px" }, onClick: () => { setShowSettings(false); setFormErr(""); } }, "← 返回数据源"),
+        React.createElement("span", { style: { fontSize: "18px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "凭据与授权设置"),
+        credBusy ? React.createElement("span", { style: { fontSize: "12px", color: "#3b82f6" } }, "⟳ 处理中…") : null,
+        React.createElement("div", { style: { marginLeft: "auto", display: "flex", gap: "8px" } },
+          React.createElement(Btn, { variant: "outline", size: "sm", onClick: () => runCred({ action: "refresh" }) }, "重新扫描环境凭据"),
+          React.createElement(Btn, { variant: "outline", size: "sm", onClick: () => runCred({ action: "test-all" }) }, "测试当前选中凭据"),
+        ),
+      ),
+      React.createElement("div", { style: { ...small, fontSize: "12px", marginBottom: "14px" } }, "管理飞书 AppID / App Secret 与 Google 表格读取凭据；自动识别环境中已有的配置供一键选用，也可手动保存或指定文件。"),
+
+      // 读取链路说明卡
+      React.createElement("div", { className: "dv-clean-card", style: { padding: "13px 16px", marginBottom: "14px", background: "rgba(59,130,246,0.04)", borderColor: "rgba(59,130,246,0.16)" } },
+        React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "凭据读取链路（按优先级自动读取，你不用逐项手填）"),
+        React.createElement("div", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)", marginTop: "5px", lineHeight: 1.7 } },
+          "① 插件隐藏目录（手动保存 / 导入 / 一键授权写入，权限 0700·0600）  →  ② 你指定引用的外部文件（可指定键名提取）  →  ③ 工具已有配置（lark-cli profile / gws 授权文件）  →  ④ 环境变量与 ~/.zshrc、~/.bashrc（纯文本解析 export，不执行脚本）"),
+        cs ? React.createElement("div", { style: { fontSize: "11.5px", marginTop: "6px", color: "var(--dsw-alias-label-secondary)", display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+          React.createElement("span", null, "隐藏目录：" + cs.hiddenDir),
+          React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px" }, onClick: () => { try { navigator.clipboard.writeText(cs.hiddenDir); } catch { } } }, "复制路径")) : null,
+      ),
+
+      // 飞书凭据区
+      React.createElement("div", { className: "dv-clean-card", style: { padding: "16px 18px", marginBottom: "14px" } },
+        React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px", flexWrap: "wrap" } },
+          React.createElement("span", { style: { fontSize: "14.5px", fontWeight: 600 } }, "飞书凭据"),
+          React.createElement("span", { style: small }, cs ? ("候选 " + cs.feishu.options.length + " 个 · 点选即切换当前生效 AppID") : "正在扫描…"),
+          React.createElement("div", { style: { marginLeft: "auto", display: "flex", gap: "8px", flexWrap: "wrap" } },
+            React.createElement(Btn, { variant: "outline", size: "sm", onClick: () => updCf({ showFManual: !cf.showFManual }) }, cf.showFManual ? "收起手动填写" : "＋ 手动填 AppID / Secret"),
+            React.createElement(Btn, { variant: "outline", size: "sm", onClick: () => updCf({ impOpen: true, impPlatform: "feishu" }) }, "从文件导入 / 引用"),
+          ),
+        ),
+        cs && cs.feishu.options.length > 0
+          ? React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "7px" } },
+              cs.feishu.options.map((o) => credOptionRow("feishu", o, cs.feishu.activeOptionId)))
+          : React.createElement("div", { style: small }, "正在发现环境中的飞书配置…"),
+        cf.showFManual ? React.createElement("div", { style: { marginTop: "12px", padding: "12px 14px", borderRadius: "10px", background: "var(--dsw-alias-bg-layer-2, #f8fafc)" } },
+          React.createElement("div", { style: { display: "grid", gridTemplateColumns: "1fr 1.2fr 1.4fr 0.8fr", gap: "8px" } },
+            React.createElement("input", { className: "dv-in", value: cf.fLabel, placeholder: "备注名（可选）", style: { fontSize: "12px", height: "32px" }, onChange: (e) => updCf({ fLabel: e.target.value }) }),
+            React.createElement("input", { className: "dv-in", value: cf.fAppId, placeholder: "AppID（cli_…）", style: { fontSize: "12px", height: "32px" }, onChange: (e) => updCf({ fAppId: e.target.value }) }),
+            React.createElement("input", { type: "password", className: "dv-in", value: cf.fAppSecret, placeholder: "App Secret（输入不可见）", style: { fontSize: "12px", height: "32px" }, onChange: (e) => updCf({ fAppSecret: e.target.value }) }),
+            React.createElement("select", { className: "dv-in", value: cf.fBrand, style: { fontSize: "12px", height: "32px" }, onChange: (e) => updCf({ fBrand: e.target.value }) },
+              React.createElement("option", { value: "feishu" }, "飞书"),
+              React.createElement("option", { value: "lark" }, "Lark 海外")),
+          ),
+          React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "10px", marginTop: "10px" } },
+            React.createElement(Btn, { variant: "primary", size: "sm", disabled: !cf.fAppId.trim() || !cf.fAppSecret.trim(), onClick: () => { runCred({ action: "save-feishu-app", label: cf.fLabel, appId: cf.fAppId, appSecret: cf.fAppSecret, brand: cf.fBrand }); updCf({ fAppSecret: "", showFManual: false }); } }, "保存到隐藏目录并使用"),
+            React.createElement("span", { style: small }, "保存后用该 AppID 直连飞书 API（不依赖 lark-cli，也不改你全局 lark-cli 配置）"),
+          ),
+        ) : null,
+      ),
+
+      // Google 凭据区
+      React.createElement("div", { className: "dv-clean-card", style: { padding: "16px 18px", marginBottom: "14px" } },
+        React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px", flexWrap: "wrap" } },
+          React.createElement("span", { style: { fontSize: "14.5px", fontWeight: 600 } }, "Google 表格凭据"),
+          React.createElement("span", { style: small }, cs ? ("候选 " + cs.google.options.length + " 个") : "正在扫描…"),
+          React.createElement("div", { style: { marginLeft: "auto", display: "flex", gap: "8px", flexWrap: "wrap" } },
+            React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runCred({ action: "start-google-oauth", clientId: cf.oCid || undefined, clientSecret: cf.oSecret || undefined }) }, "一键授权 Google Sheets"),
+            React.createElement(Btn, { variant: "outline", size: "sm", onClick: () => updCf({ showGToken: !cf.showGToken }) }, "粘贴 Token / Key"),
+            React.createElement(Btn, { variant: "outline", size: "sm", onClick: () => updCf({ impOpen: true, impPlatform: "google" }) }, "导入 / 引用凭据文件"),
+          ),
+        ),
+        React.createElement("div", { style: { fontSize: "11.5px", color: "var(--dsw-alias-label-secondary)", marginBottom: "10px", display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+          React.createElement("span", null, "授权使用的 OAuth 客户端：" + (cs ? cs.google.oauthClientInfo : "")),
+          React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px" }, onClick: () => updCf({ showOClient: !cf.showOClient }) }, cf.showOClient ? "收起自定义" : "指定其他 client_id/secret"),
+        ),
+        cf.showOClient ? React.createElement("div", { style: { display: "flex", gap: "8px", marginBottom: "10px" } },
+          React.createElement("input", { className: "dv-in", value: cf.oCid, placeholder: "OAuth client_id（留空自动发现）", style: { fontSize: "12px", height: "30px" }, onChange: (e) => updCf({ oCid: e.target.value }) }),
+          React.createElement("input", { type: "password", className: "dv-in", value: cf.oSecret, placeholder: "OAuth client_secret", style: { fontSize: "12px", height: "30px" }, onChange: (e) => updCf({ oSecret: e.target.value }) }),
+        ) : null,
+
+        cs && cs.oauthFlow && cs.oauthFlow.status !== "idle" ? React.createElement("div", { style: { marginBottom: "12px", padding: "12px 14px", borderRadius: "10px", background: cs.oauthFlow.status === "success" ? "rgba(34,197,94,0.08)" : (cs.oauthFlow.status === "authorizing" ? "rgba(59,130,246,0.07)" : "rgba(245,158,11,0.09)"), borderRadius: "10px" } },
+          cs.oauthFlow.status === "authorizing"
+            ? React.createElement("div", { style: { display: "flex", gap: "14px", alignItems: "center" } },
+                renderQr(cs.oauthFlow.qrDataUrl),
+                React.createElement("div", null,
+                  React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600 } }, cs.oauthFlow.message),
+                  cs.oauthFlow.verificationUrl ? React.createElement("div", { style: { marginTop: "8px" } }, primaryLink(cs.oauthFlow.verificationUrl, "打开 Google 授权页（浏览器登录）")) : null,
+                  React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "完成后 token 自动写入插件隐藏目录并选中，本页会自动刷新"))
+              )
+            : React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 500, color: cs.oauthFlow.status === "success" ? "#16a34a" : "#d97706" } }, cs.oauthFlow.message),
+        ) : null,
+
+        cs && cs.google.options.length > 0
+          ? React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "7px" } },
+              cs.google.options.map((o) => credOptionRow("google", o, cs.google.activeOptionId)))
+          : React.createElement("div", { style: small }, "暂未发现现成 Google token 文件——点击上方「一键授权 Google Sheets」即可自动获取并保存"),
+
+        cf.showGToken ? React.createElement("div", { style: { marginTop: "12px", padding: "12px 14px", borderRadius: "10px", background: "var(--dsw-alias-bg-layer-2, #f8fafc)" } },
+          React.createElement("div", { style: { display: "flex", gap: "6px", marginBottom: "8px" } },
+            [["access-token", "Access Token（临时）"], ["api-key", "API Key"], ["oauth", "Refresh Token 组合"]].map(([k, label]) => React.createElement(PillC, { key: k, active: cf.gKind === k, onClick: () => updCf({ gKind: k }) }, label))),
+          cf.gKind === "access-token" ? React.createElement("input", { type: "password", className: "dv-in", value: cf.gToken, placeholder: "粘贴 ya29.… 开头的 Access Token（有效期约 1 小时）", style: { fontSize: "12px", height: "32px" }, onChange: (e) => updCf({ gToken: e.target.value }) }) : null,
+          cf.gKind === "api-key" ? React.createElement("input", { type: "password", className: "dv-in", value: cf.gKey, placeholder: "粘贴 Google API Key（需所在项目已启用 Google Sheets API）", style: { fontSize: "12px", height: "32px" }, onChange: (e) => updCf({ gKey: e.target.value }) }) : null,
+          cf.gKind === "oauth" ? React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "6px" } },
+            React.createElement("input", { className: "dv-in", value: cf.gCid, placeholder: "client_id", style: { fontSize: "12px", height: "30px" }, onChange: (e) => updCf({ gCid: e.target.value }) }),
+            React.createElement("input", { type: "password", className: "dv-in", value: cf.gSecret, placeholder: "client_secret", style: { fontSize: "12px", height: "30px" }, onChange: (e) => updCf({ gSecret: e.target.value }) }),
+            React.createElement("input", { type: "password", className: "dv-in", value: cf.gRefresh, placeholder: "refresh_token", style: { fontSize: "12px", height: "30px" }, onChange: (e) => updCf({ gRefresh: e.target.value }) }),
+          ) : null,
+          React.createElement("div", { style: { marginTop: "8px" } },
+            React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => {
+              const payload = { action: "save-google-token", kind: cf.gKind };
+              if (cf.gKind === "access-token") payload.accessToken = cf.gToken;
+              else if (cf.gKind === "api-key") payload.apiKey = cf.gKey;
+              else { payload.clientId = cf.gCid; payload.clientSecret = cf.gSecret; payload.refreshToken = cf.gRefresh; }
+              runCred(payload); updCf({ gToken: "", gKey: "", gRefresh: "", showGToken: false });
+            } }, "保存到隐藏目录并使用")),
+        ) : null,
+      ),
+
+      // 从指定文件导入或引用（支持键名提取）
+      cf.impOpen ? React.createElement("div", { className: "dv-clean-card", style: { padding: "16px 18px", marginBottom: "14px" } },
+        React.createElement("div", { style: { display: "flex", alignItems: "center", marginBottom: "10px" } },
+          React.createElement("span", { style: { fontSize: "14px", fontWeight: 600 } }, "从指定凭据文件导入 / 引用"),
+          React.createElement("button", { type: "button", className: "dv-link-btn", style: { marginLeft: "auto" }, onClick: () => updCf({ impOpen: false }) }, "收起"),
+        ),
+        React.createElement("div", { style: { display: "flex", gap: "6px", marginBottom: "10px", flexWrap: "wrap" } },
+          React.createElement(PillC, { active: cf.impPlatform === "feishu", onClick: () => updCf({ impPlatform: "feishu" }) }, "飞书凭据文件"),
+          React.createElement(PillC, { active: cf.impPlatform === "google", onClick: () => updCf({ impPlatform: "google" }) }, "Google 凭据文件")),
+        React.createElement("input", {
+          className: "dv-in", value: cf.impPath, placeholder: "输入或拖入文件绝对路径（支持 JSON、service_account.json、credentials.json、client_secret.json 或 .env 文件）",
+          style: { fontSize: "12px", height: "34px", marginBottom: "8px" },
+          onChange: (e) => updCf({ impPath: e.target.value }),
+          onDrop: (e) => { e.preventDefault(); const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]; if (f && f.path) updCf({ impPath: f.path }); else if (f && f.name) updCf({ impPath: f.name }); },
+          onDragOver: (e) => e.preventDefault(),
+        }),
+        React.createElement("div", { style: { display: "flex", gap: "14px", alignItems: "center", marginBottom: "10px", flexWrap: "wrap" } },
+          React.createElement("label", { style: { fontSize: "12px", cursor: "pointer" } }, React.createElement("input", { type: "radio", checked: cf.impMode === "import", onChange: () => updCf({ impMode: "import" }) }), " 导入副本到隐藏目录（推荐）"),
+          React.createElement("label", { style: { fontSize: "12px", cursor: "pointer" } }, React.createElement("input", { type: "radio", checked: cf.impMode === "reference", onChange: () => updCf({ impMode: "reference" }) }), " 直接引用原文件（每次实时读取，外部更新自动生效）")),
+        React.createElement("div", { style: { marginBottom: "8px" } },
+          React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11.5px", paddingLeft: 0 }, onClick: () => updCf({ showKm: !cf.showKm }) }, cf.showKm ? "收起键名映射 ▲" : "指定键名提取（文件结构非标准时展开填写）▼")),
+        cf.showKm ? React.createElement("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px", marginBottom: "10px" } },
+          React.createElement("input", { className: "dv-in", value: cf.kmA, placeholder: cf.impPlatform === "feishu" ? "AppID 键路径（如 auth.app_id）" : "client_id 键路径", style: { fontSize: "12px", height: "30px" }, onChange: (e) => updCf({ kmA: e.target.value }) }),
+          React.createElement("input", { className: "dv-in", value: cf.kmB, placeholder: cf.impPlatform === "feishu" ? "AppSecret 键路径（如 auth.app_secret）" : "client_secret 键路径", style: { fontSize: "12px", height: "30px" }, onChange: (e) => updCf({ kmB: e.target.value }) }),
+          cf.impPlatform === "google" ? React.createElement("input", { className: "dv-in", value: cf.kmC, placeholder: "refresh_token 键路径（可选）", style: { fontSize: "12px", height: "30px" }, onChange: (e) => updCf({ kmC: e.target.value }) }) : null,
+          cf.impPlatform === "google" ? React.createElement("input", { className: "dv-in", value: cf.kmD, placeholder: "access_token 键路径（可选）", style: { fontSize: "12px", height: "30px" }, onChange: (e) => updCf({ kmD: e.target.value }) }) : null,
+        ) : null,
+        React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "10px" } },
+          React.createElement(Btn, { variant: "primary", size: "sm", disabled: !cf.impPath.trim(), onClick: () => { runCred({ action: "import-file", platform: cf.impPlatform, filePath: cf.impPath, mode: cf.impMode, label: cf.impLabel || undefined, keyMap: buildKeyMap() }); updCf({ impOpen: false, impPath: "", kmA: "", kmB: "", kmC: "", kmD: "" }); } }, cf.impMode === "import" ? "导入到隐藏目录并使用" : "引用该文件并使用"),
+          React.createElement("span", { style: small }, "原文永不写入 index.json 快照，只下发脱敏摘要"),
+        ),
+      ) : React.createElement("div", { style: { textAlign: "center" } },
+        React.createElement("button", { type: "button", className: "dv-link-btn", onClick: () => updCf({ impOpen: true }) }, "＋ 或从你的固定文件路径导入 / 引用凭据文件（支持指定键名提取）")),
+    ),
+  );
+
+  if (showSettings) return settingsView;
+
   if (showForm) {
     return React.createElement("div", { className: "dv-panel-root", style: { padding: "20px 26px", width: "100%", maxWidth: "none", flex: "1 1 0%", minWidth: 0, height: "100%", overflowY: "auto", boxSizing: "border-box" } },
       nativeDirDialog,
@@ -1137,7 +1361,10 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
         React.createElement("div", { style: { fontSize: "20px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)", letterSpacing: "-0.01em" } }, "数据源"),
         React.createElement("div", { style: { fontSize: "12.5px", color: "var(--dsw-alias-label-tertiary, #94a3b8)", marginTop: "3px" } }, "接入本地与在线数据，在输入框用 @ 引用分析"),
       ),
-      saveState === "saved" ? React.createElement(TagC, { tone: "success" }, "已添加 ✓") : null,
+      React.createElement("div", { style: { marginLeft: "auto", display: "flex", alignItems: "center", gap: "10px" } },
+        saveState === "saved" ? React.createElement(TagC, { tone: "success" }, "已添加 ✓") : null,
+        React.createElement(Btn, { variant: "outline", size: "sm", onClick: () => { setShowSettings(true); setFormErr(""); } }, "⚙ 凭据设置"),
+      ),
     ),
 
     !loaded && sources.length === 0
@@ -1506,6 +1733,9 @@ function apply(ctx) {
       '.dv-vis-pill-on{background:rgba(59,130,246,0.11)!important;color:#2563eb!important;font-weight:600}',
       '.dv-vis-pill-lock{background:rgba(148,163,184,0.08)!important;color:#cbd5e1!important;cursor:not-allowed!important}',
       '.dv-preview-scroll thead th{position:sticky;top:0;z-index:1;box-shadow:0 1px 0 rgba(15,23,42,0.06)}',
+      '.dv-cred-row{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.08));background:var(--dsw-alias-bg-base,#fff);cursor:pointer;transition:border-color .14s,background .14s}',
+      '.dv-cred-row:hover{background:var(--dsw-alias-bg-layer-2,#f8fafc)}',
+      '.dv-cred-row-on,.dv-cred-row-on:hover{border-color:#4f8cff;background:rgba(79,140,255,0.05)}',
       '.dv-primary-btn{padding:7px 16px;border-radius:9px;border:0;background:#3b82f6;color:#ffffff;font:inherit;font-size:13px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(59,130,246,0.25);transition:background .15s,opacity .15s;white-space:nowrap}',
       '.dv-primary-btn:hover{background:#2563eb}',
       '.dv-primary-btn:disabled{opacity:0.55;cursor:default}',
