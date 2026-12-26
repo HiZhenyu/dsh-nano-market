@@ -405,7 +405,7 @@ var DataVoiceStore = class {
 	}
 };
 // src/adapters/pg.ts
-const execFileP$1 = promisify(execFile);
+const execFileP$2 = promisify(execFile);
 const MAX_ROWS = 2e3;
 const TABLE_ID$1 = /^[A-Za-z0-9_.-]+$/;
 function findPsql() {
@@ -517,7 +517,7 @@ async function queryPg(conn, sql, mode, readOnly, timeoutMs = 3e4) {
 				"-c",
 				sql
 			];
-			const { stdout } = await execFileP$1(psql, args, {
+			const { stdout } = await execFileP$2(psql, args, {
 				env: {
 					...env,
 					PGCONNECT_TIMEOUT: "5"
@@ -675,6 +675,650 @@ const pgAdapter = {
 		return parseCsv(await runPsql(pgConnOf(cfg), "SELECT * FROM " + fullIdent(tableId) + " LIMIT " + limit)).map((r) => r);
 	}
 };
+// src/adapters/remote-links.ts
+const execFileP$1 = promisify(execFile);
+function findCli(name, envVar) {
+	const cands = [];
+	if (envVar && process.env[envVar]) cands.push(process.env[envVar]);
+	for (const dir of String(process.env.PATH || "").split(path.delimiter).filter(Boolean)) cands.push(path.join(dir, name));
+	cands.push(path.join(homedir(), ".npm-global", "bin", name), "/usr/local/bin/" + name, "/opt/homebrew/bin/" + name);
+	for (const c of cands) try {
+		accessSync(c, constants.X_OK);
+		return c;
+	} catch {}
+	return null;
+}
+async function runCliJson(cli, args, timeoutMs = 3e4) {
+	try {
+		const { stdout } = await execFileP$1(cli, args, {
+			timeout: timeoutMs,
+			maxBuffer: 33554432
+		});
+		return JSON.parse(stdout);
+	} catch (e) {
+		const ex = e;
+		if (ex.stdout) try {
+			return JSON.parse(ex.stdout);
+		} catch {}
+		throw new DataVoiceError("cli-error", cli + " 执行失败: " + String(ex.message || e).slice(0, 240));
+	}
+}
+function mapLarkError(errObj, rawCode) {
+	const msg = String(errObj?.message || rawCode || "飞书接口调用失败");
+	const code = rawCode || errObj?.code || 0;
+	const sub = String(errObj?.subtype || "");
+	const type = String(errObj?.type || "");
+	if (type === "authentication" || sub === "token_missing" || code === 99991663) return new DataVoiceError("lark-auth", "飞书凭证不可用：user 身份未登录且 bot token 获取失败（" + msg + "）");
+	if (type === "permission" || sub === "permission_denied" || code === 131005 || code === 91403 || code === 99991672 || code === 1254036 || msg.includes("permission") || msg.includes("forbidden")) return new DataVoiceError("lark-permission", "飞书暂无该文档访问权限。两种解决方式任选：① 在飞书中打开该文档 → 右上角「···」→ 更多 → 添加文档应用，添加本机器人；② 完成飞书用户身份授权（授权后按你的个人权限读取）。也可把下方链接交给负责人开通应用 scope" + (errObj?.console_url ? "；后台开通权限：" + String(errObj.console_url) : "") + "（接口原始信息：" + msg.slice(0, 80) + "）");
+	return new DataVoiceError("lark-api", "飞书接口错误" + (code ? "(" + code + ")" : "") + ": " + msg.slice(0, 200));
+}
+let cachedIdentity = null;
+async function larkCall(method, apiPath, params, body) {
+	const cli = findCli("lark-cli", "DATAVOICE_LARK_CLI");
+	if (!cli) throw new DataVoiceError("lark-missing", "未找到 lark-cli（请先安装飞书 lark-cli 或配置 PATH）");
+	const baseArgs = [
+		"api",
+		method,
+		apiPath
+	];
+	if (params && Object.keys(params).length) baseArgs.push("--params", JSON.stringify(params));
+	if (body) baseArgs.push("--data", JSON.stringify(body));
+	const tryAs = async (identity) => {
+		const r = await runCliJson(cli, [
+			...baseArgs,
+			"--as",
+			identity
+		], 3e4);
+		if (r && r.ok === false && r.error) throw mapLarkError(r.error, r.error.code);
+		if (r && typeof r.code === "number" && r.code !== 0) throw mapLarkError({
+			code: r.code,
+			message: r.msg
+		}, r.code);
+		return r;
+	};
+	const order = cachedIdentity ? cachedIdentity.value === "user" ? ["user", "bot"] : ["bot", "user"] : ["user", "bot"];
+	let lastErr = null;
+	for (const id of order) try {
+		const r = await tryAs(id);
+		cachedIdentity = {
+			value: id,
+			at: Date.now()
+		};
+		let cur = r;
+		for (let i = 0; i < 4; i++) if (cur && typeof cur === "object" && cur.data && typeof cur.data === "object" && (cur.code === 0 || cur.ok === true)) cur = cur.data;
+		else break;
+		return cur;
+	} catch (e) {
+		lastErr = e;
+		if (id === "user" && e instanceof DataVoiceError && (e.code === "lark-auth" || e.code === "lark-permission")) continue;
+		if (id === "user") continue;
+		throw e;
+	}
+	throw lastErr || new DataVoiceError("lark-api", "飞书接口调用失败");
+}
+function parseDataLink(rawUrl) {
+	const url = String(rawUrl || "").trim();
+	if (!/^https?:\/\//i.test(url)) throw new DataVoiceError("bad-url", "请输入 http(s) 链接");
+	let u;
+	try {
+		u = new URL(url);
+	} catch {
+		throw new DataVoiceError("bad-url", "链接格式不正确: " + url.slice(0, 80));
+	}
+	const host = u.hostname.toLowerCase();
+	const segs = u.pathname.split("/").filter(Boolean);
+	if (host.includes("docs.google.com") && segs[0] === "spreadsheets" && segs[1] === "d" && segs[2]) return {
+		platform: "gws",
+		urlType: "gws",
+		token: segs[2],
+		url
+	};
+	if (host.includes("feishu") || host.includes("larksuite") || host.includes("lark")) {
+		const kind = segs[0];
+		const token = segs[1];
+		if (kind === "wiki" && token) return {
+			platform: "lark",
+			urlType: "wiki",
+			token,
+			url
+		};
+		if ((kind === "base" || kind === "bitable") && token) return {
+			platform: "lark",
+			urlType: "base",
+			token,
+			url
+		};
+		if (kind === "sheets" && token) return {
+			platform: "lark",
+			urlType: "sheets",
+			token,
+			url
+		};
+		if ((kind === "docx" || kind === "docs" || kind === "doc") && token) return {
+			platform: "lark",
+			urlType: "docx",
+			token,
+			url
+		};
+	}
+	throw new DataVoiceError("unsupported-url", "暂不支持自动识别该链接：支持飞书 wiki/base/sheets 链接与 Google Sheets 链接（当前域名: " + host + "）");
+}
+async function resolveLarkLink(url) {
+	const p = parseDataLink(url);
+	if (p.platform !== "lark") throw new DataVoiceError("bad-url", "非飞书链接");
+	if (p.urlType === "docx") throw new DataVoiceError("unsupported-type", "这是飞书云文档（文字文档），不是表格；请粘贴多维表格（base）或电子表格（sheets）链接");
+	if (p.urlType === "wiki") {
+		const d = await larkCall("GET", "/open-apis/wiki/v2/spaces/get_node", { token: p.token });
+		const node = d?.node || d;
+		const objToken = node?.obj_token;
+		const objType = String(node?.obj_type || "");
+		const title = String(node?.title || "");
+		if (!objToken) throw new DataVoiceError("lark-api", "飞书 wiki 节点解析失败：未返回 obj_token");
+		if (objType === "bitable") return {
+			kind: "lark-base",
+			appToken: objToken,
+			title: title || "飞书多维表格"
+		};
+		if (objType === "sheet") return {
+			kind: "lark-sheet",
+			spreadsheetToken: objToken,
+			title: title || "飞书电子表格"
+		};
+		throw new DataVoiceError("unsupported-type", "该知识库节点对应的是「" + (objType || "非表格") + "」类型，数说暂只支持多维表格与电子表格");
+	}
+	if (p.urlType === "base") {
+		let title = "飞书多维表格";
+		try {
+			const d = await larkCall("GET", "/open-apis/bitable/v1/apps/" + encodeURIComponent(p.token));
+			title = d?.app?.name || d?.name || title;
+		} catch (e) {
+			if (e instanceof DataVoiceError && e.code === "lark-permission") throw e;
+		}
+		return {
+			kind: "lark-base",
+			appToken: p.token,
+			title
+		};
+	}
+	let title = "飞书电子表格";
+	try {
+		const d = await larkCall("GET", "/open-apis/sheets/v3/spreadsheets/" + encodeURIComponent(p.token));
+		title = d?.spreadsheet?.title || d?.title || title;
+	} catch (e) {
+		if (e instanceof DataVoiceError && e.code === "lark-permission") throw e;
+	}
+	return {
+		kind: "lark-sheet",
+		spreadsheetToken: p.token,
+		title
+	};
+}
+/** 飞书 Base 字段值归一化为简单标量（文本段数组 / 富文本对象 / 人员对象 / 日期等转成字符串或数值）。 */
+function normalizeLarkValue(v) {
+	if (v === null || v === void 0) return null;
+	if (typeof v === "number" || typeof v === "boolean" || typeof v === "string") {
+		if (typeof v === "number" && v > 1e11 && v < 0x9184e72a000) return new Date(v).toISOString();
+		return v;
+	}
+	if (Array.isArray(v)) {
+		if (v.every((x) => x && typeof x === "object" && "text" in x)) return v.map((x) => String(x.text ?? "")).join("");
+		return v.map((x) => String(normalizeLarkValue(x) ?? "")).join(", ");
+	}
+	if (typeof v === "object") {
+		const o = v;
+		if ("text" in o && typeof o.text === "string") return o.text;
+		if ("name" in o && typeof o.name === "string") return o.name;
+		if ("link" in o && typeof o.link === "string") return o.link;
+		return JSON.stringify(o);
+	}
+	return String(v);
+}
+function inferSimpleType(values) {
+	const nonNull = values.filter((x) => x !== null && x !== void 0 && x !== "");
+	if (!nonNull.length) return "string";
+	if (nonNull.every((x) => typeof x === "number")) return "float";
+	if (nonNull.every((x) => typeof x === "boolean")) return "bool";
+	const strs = nonNull.map((x) => String(x));
+	if (strs.every((s) => /^-?\d+$/.test(s))) return "int";
+	if (strs.every((s) => /^-?\d+(\.\d+)?$/.test(s))) return "float";
+	if (strs.every((s) => /^\d{4}-\d{2}-\d{2}/.test(s))) return "date";
+	return "string";
+}
+const LARK_FIELD_TYPE = {
+	1: "text",
+	2: "number",
+	3: "select",
+	4: "multi_select",
+	5: "datetime",
+	7: "checkbox",
+	11: "user",
+	13: "phone",
+	15: "url",
+	17: "attachment",
+	18: "link",
+	19: "lookup",
+	20: "formula",
+	21: "duplex_link",
+	22: "location",
+	23: "group_chat",
+	1001: "created_time",
+	1002: "modified_time",
+	1003: "created_by",
+	1004: "modified_by",
+	1005: "auto_number"
+};
+async function larkBaseTables(cfg) {
+	const resolved = cfg.params?.appToken ? null : await resolveLarkLink(String(cfg.params?.url || ""));
+	const appToken = cfg.params?.appToken || resolved?.appToken || "";
+	if (!appToken) throw new DataVoiceError("missing-param", "飞书多维表格缺少 appToken / url");
+	const items = [];
+	let pageToken = "";
+	for (let page = 0; page < 10; page++) {
+		const params = { page_size: 100 };
+		if (pageToken) params.page_token = pageToken;
+		const d = await larkCall("GET", "/open-apis/bitable/v1/apps/" + encodeURIComponent(appToken) + "/tables", params);
+		const list = Array.isArray(d?.items) ? d.items : [];
+		items.push(...list);
+		if (!d?.has_more || !d?.page_token) break;
+		pageToken = String(d.page_token);
+	}
+	return items.map((t) => ({
+		sourceId: cfg.id,
+		tableId: String(t.table_id),
+		displayName: String(t.name || t.table_id),
+		tags: []
+	}));
+}
+const larkBaseAdapter = {
+	kind: "lark-base",
+	auth: "cli-login",
+	prerequisites: [{
+		name: "lark-cli",
+		check: "lark-cli auth status",
+		guide: "安装并配置 lark-cli（飞书用户授权或机器人文档权限）"
+	}],
+	listTables: larkBaseTables,
+	async describeSchema(cfg, tableId) {
+		const resolved = cfg.params?.appToken ? null : await resolveLarkLink(String(cfg.params?.url || ""));
+		const appToken = cfg.params?.appToken || resolved?.appToken || "";
+		const d = await larkCall("GET", "/open-apis/bitable/v1/apps/" + encodeURIComponent(appToken) + "/tables/" + encodeURIComponent(tableId) + "/fields", { page_size: 200 });
+		const fields = Array.isArray(d?.items) ? d.items : [];
+		let sampleRecs = [];
+		try {
+			const rd = await larkCall("GET", "/open-apis/bitable/v1/apps/" + encodeURIComponent(appToken) + "/tables/" + encodeURIComponent(tableId) + "/records", { page_size: 5 });
+			sampleRecs = (Array.isArray(rd?.items) ? rd.items : []).map((r) => {
+				const o = {};
+				const f = r?.fields || {};
+				for (const [k, v] of Object.entries(f)) o[k] = normalizeLarkValue(v);
+				return o;
+			});
+		} catch {
+			sampleRecs = [];
+		}
+		const probedAt = (/* @__PURE__ */ new Date()).toISOString();
+		return {
+			columns: fields.map((f) => {
+				const name = String(f.field_name || f.name || f.field_id);
+				const vals = sampleRecs.map((r) => r[name]).filter((v) => v !== null && v !== void 0 && v !== "");
+				return {
+					name,
+					type: LARK_FIELD_TYPE[Number(f.type)] || "string",
+					nullable: vals.length < sampleRecs.length || Number(f.type) !== 2,
+					...vals.length > 0 ? { sample: String(vals[0]) } : {}
+				};
+			}),
+			probedAt
+		};
+	},
+	async sampleRows(cfg, tableId, n) {
+		if (!Number.isFinite(n) || n <= 0) return [];
+		const limit = Math.min(Math.trunc(n), 2e3);
+		const resolved = cfg.params?.appToken ? null : await resolveLarkLink(String(cfg.params?.url || ""));
+		const appToken = cfg.params?.appToken || resolved?.appToken || "";
+		const out = [];
+		let pageToken = "";
+		while (out.length < limit) {
+			const params = { page_size: Math.min(500, limit - out.length) };
+			if (pageToken) params.page_token = pageToken;
+			const d = await larkCall("GET", "/open-apis/bitable/v1/apps/" + encodeURIComponent(appToken) + "/tables/" + encodeURIComponent(tableId) + "/records", params);
+			const list = Array.isArray(d?.items) ? d.items : [];
+			for (const r of list) {
+				const o = {};
+				const f = r && r.fields || {};
+				for (const [k, v] of Object.entries(f)) o[k] = normalizeLarkValue(v);
+				out.push(o);
+			}
+			if (!d?.has_more || !d?.page_token || !list.length) break;
+			pageToken = String(d.page_token);
+		}
+		return out.slice(0, limit);
+	}
+};
+/** 二维数组（首行表头）→ ColumnSchema。 */
+function matrixToSchema(matrix, probedAt = (/* @__PURE__ */ new Date()).toISOString()) {
+	if (!Array.isArray(matrix) || !matrix.length) return {
+		columns: [],
+		probedAt
+	};
+	const header = (matrix[0] || []).map((h, i) => String(h ?? "").trim() || "列" + (i + 1));
+	const body = matrix.slice(1, 21);
+	return {
+		columns: header.map((name, i) => {
+			const vals = body.map((r) => Array.isArray(r) && r[i] !== void 0 && r[i] !== "" ? r[i] : null).filter((v) => v !== null);
+			return {
+				name,
+				type: inferSimpleType(vals),
+				nullable: vals.length < body.length,
+				...vals.length > 0 ? { sample: String(vals[0]) } : {}
+			};
+		}),
+		probedAt
+	};
+}
+function matrixToRows(matrix, limit) {
+	if (!Array.isArray(matrix) || matrix.length < 2) return [];
+	const header = (matrix[0] || []).map((h, i) => String(h ?? "").trim() || "列" + (i + 1));
+	const out = [];
+	for (const r of matrix.slice(1)) {
+		if (!Array.isArray(r)) continue;
+		if (r.every((c) => c === "" || c === null || c === void 0)) continue;
+		const o = {};
+		header.forEach((k, i) => {
+			o[k] = r[i] ?? null;
+		});
+		out.push(o);
+		if (out.length >= limit) break;
+	}
+	return out;
+}
+async function resolveSheetToken(cfg) {
+	if (cfg.params?.spreadsheetToken) return cfg.params.spreadsheetToken;
+	return (await resolveLarkLink(String(cfg.params?.url || ""))).spreadsheetToken || "";
+}
+async function larkSheetTabs(cfg) {
+	const token = await resolveSheetToken(cfg);
+	const d = await larkCall("GET", "/open-apis/sheets/v3/spreadsheets/" + encodeURIComponent(token) + "/sheets/query");
+	return (Array.isArray(d?.sheets) ? d.sheets : []).filter((s) => !s.hidden).map((s) => ({
+		sheet_id: String(s.sheet_id),
+		title: String(s.title || s.sheet_id)
+	}));
+}
+async function larkSheetMatrix(cfg, tableId, maxRows) {
+	const token = await resolveSheetToken(cfg);
+	const range = encodeURIComponent(tableId + "!A1:Z" + Math.max(2, Math.min(2e3, maxRows)));
+	const d = await larkCall("GET", "/open-apis/sheets/v2/spreadsheets/" + encodeURIComponent(token) + "/values/" + range, { valueRenderOption: "ToString" });
+	const vals = d?.valueRange?.values || d?.values || [];
+	return Array.isArray(vals) ? vals : [];
+}
+const larkSheetAdapter = {
+	kind: "lark-sheet",
+	auth: "cli-login",
+	prerequisites: [{
+		name: "lark-cli",
+		check: "lark-cli auth status",
+		guide: "安装并配置 lark-cli（飞书用户授权或机器人文档权限）"
+	}],
+	async listTables(cfg) {
+		return (await larkSheetTabs(cfg)).map((t) => ({
+			sourceId: cfg.id,
+			tableId: t.sheet_id,
+			displayName: t.title,
+			tags: []
+		}));
+	},
+	async describeSchema(cfg, tableId) {
+		return matrixToSchema(await larkSheetMatrix(cfg, tableId, 25));
+	},
+	async sampleRows(cfg, tableId, n) {
+		if (!Number.isFinite(n) || n <= 0) return [];
+		return matrixToRows(await larkSheetMatrix(cfg, tableId, Math.min(2e3, Math.trunc(n) + 1)), Math.trunc(n));
+	}
+};
+function gwsSpreadsheetId(cfg) {
+	if (cfg.params?.spreadsheetToken) return cfg.params.spreadsheetToken;
+	const p = parseDataLink(String(cfg.params?.url || ""));
+	if (p.platform !== "gws") throw new DataVoiceError("bad-url", "不是 Google Sheets 链接");
+	return p.token;
+}
+async function gwsMeta(cfg) {
+	const cli = findCli("gws", "DATAVOICE_GWS_CLI");
+	if (!cli) throw new DataVoiceError("gws-missing", "未找到 gws CLI（请安装 Google Workspace CLI）");
+	const id = gwsSpreadsheetId(cfg);
+	const r = await runCliJson(cli, [
+		"sheets",
+		"spreadsheets",
+		"get",
+		"--params",
+		JSON.stringify({ spreadsheetId: id })
+	], 8e3);
+	if (r && r.error) {
+		const msg = String(r.error.message || "gws 调用失败");
+		if (r.error.code === 403 || r.error.code === 401) throw new DataVoiceError("gws-auth", "Google Sheets 授权范围不足（" + msg.slice(0, 80) + "）。请运行 gws auth login --scopes https://www.googleapis.com/auth/spreadsheets.readonly 重新授权；若表格已设为「知道链接可查看」，数说会尝试公开读取。");
+		throw new DataVoiceError("gws-api", "Google Sheets 接口错误: " + msg.slice(0, 180));
+	}
+	const sheets = (Array.isArray(r?.sheets) ? r.sheets : []).map((s) => ({
+		id: Number(s.properties?.sheetId ?? 0),
+		title: String(s.properties?.title || "Sheet")
+	}));
+	return {
+		title: String(r?.properties?.title || "Google Sheets"),
+		sheets
+	};
+}
+async function publicGvizMatrix(id, sheetTitle, maxRows = 200) {
+	try {
+		const url = "https://docs.google.com/spreadsheets/d/" + encodeURIComponent(id) + "/gviz/tq?tqx=out:json&headers=1" + (sheetTitle ? "&sheet=" + encodeURIComponent(sheetTitle) : "");
+		const resp = await fetch(url, { signal: AbortSignal.timeout(1e4) });
+		if (!resp.ok) return null;
+		const m = (await resp.text()).match(/setResponse\(([\s\S]*)\);?\s*$/);
+		if (!m) return null;
+		const json = JSON.parse(m[1]);
+		if (json?.status === "error" || !json?.table) return null;
+		const out = [(json.table.cols || []).map((c) => String(c.label || c.id || ""))];
+		for (const row of (json.table.rows || []).slice(0, maxRows)) {
+			const cells = (row.c || []).map((c) => c == null || c.v == null ? "" : c.f !== void 0 && c.f !== null ? c.f : c.v);
+			out.push(cells);
+		}
+		return out;
+	} catch {
+		return null;
+	}
+}
+const gwsSheetAdapter = {
+	kind: "gws-sheet",
+	auth: "cli-login",
+	prerequisites: [{
+		name: "gws",
+		check: "gws auth status",
+		guide: "安装并授权 Google Workspace CLI（sheets 读取权限）"
+	}],
+	async listTables(cfg) {
+		try {
+			return (await gwsMeta(cfg)).sheets.map((s) => ({
+				sourceId: cfg.id,
+				tableId: String(s.id),
+				displayName: s.title,
+				tags: []
+			}));
+		} catch (e) {
+			if (e instanceof DataVoiceError && (e.code === "gws-auth" || e.code === "gws-api")) {
+				if (await publicGvizMatrix(gwsSpreadsheetId(cfg))) return [{
+					sourceId: cfg.id,
+					tableId: "0",
+					displayName: "工作表 1",
+					tags: []
+				}];
+			}
+			throw e;
+		}
+	},
+	async describeSchema(cfg, tableId) {
+		let matrix = null;
+		try {
+			const meta = await gwsMeta(cfg);
+			const tab = meta.sheets.find((s) => String(s.id) === String(tableId)) || meta.sheets[0];
+			if (tab) {
+				const r = await runCliJson(findCli("gws", "DATAVOICE_GWS_CLI"), [
+					"sheets",
+					"+read",
+					"--spreadsheet",
+					gwsSpreadsheetId(cfg),
+					"--range",
+					tab.title + "!A1:Z25"
+				]);
+				const vals = r?.values || r?.data?.values || [];
+				matrix = Array.isArray(vals) ? vals : null;
+				if (matrix) return matrixToSchema(matrix);
+			}
+		} catch (e) {
+			const m = await publicGvizMatrix(gwsSpreadsheetId(cfg), void 0, 25);
+			if (m) return matrixToSchema(m);
+			throw e;
+		}
+		return {
+			columns: [],
+			probedAt: (/* @__PURE__ */ new Date()).toISOString()
+		};
+	},
+	async sampleRows(cfg, tableId, n) {
+		if (!Number.isFinite(n) || n <= 0) return [];
+		const limit = Math.min(2e3, Math.trunc(n));
+		try {
+			const meta = await gwsMeta(cfg);
+			const tab = meta.sheets.find((s) => String(s.id) === String(tableId)) || meta.sheets[0];
+			if (!tab) return [];
+			const r = await runCliJson(findCli("gws", "DATAVOICE_GWS_CLI"), [
+				"sheets",
+				"+read",
+				"--spreadsheet",
+				gwsSpreadsheetId(cfg),
+				"--range",
+				tab.title + "!A1:Z" + (limit + 1)
+			]);
+			const vals = r?.values || r?.data?.values || [];
+			return matrixToRows(Array.isArray(vals) ? vals : [], limit);
+		} catch (e) {
+			const m = await publicGvizMatrix(gwsSpreadsheetId(cfg), void 0, limit);
+			if (m) return matrixToRows(m, limit);
+			throw e;
+		}
+	}
+};
+async function publicGsheetTitle(id) {
+	try {
+		const resp = await fetch("https://docs.google.com/spreadsheets/d/" + encodeURIComponent(id) + "/edit", {
+			signal: AbortSignal.timeout(8e3),
+			headers: { Range: "bytes=0-32767" }
+		});
+		if (!resp.ok) return null;
+		let html = "";
+		if (resp.body) {
+			const reader = resp.body.getReader();
+			const dec = new TextDecoder();
+			for (let i = 0; i < 64; i++) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				html += dec.decode(value, { stream: true });
+				if (html.includes("</title>")) break;
+			}
+			try {
+				await reader.cancel();
+			} catch {}
+		} else html = await resp.text();
+		const m = html.match(/<title>([^<]*)<\/title>/i);
+		if (!m) return null;
+		return m[1].replace(/\s*-\s*Google( Sheets| 表格)\s*$/i, "").replace(/&amp;/g, "&").replace(/&#39;/g, "'").replace(/&quot;/g, "\"").trim() || null;
+	} catch {
+		return null;
+	}
+}
+async function resolveLinkInfo(rawUrl) {
+	const url = String(rawUrl || "").trim();
+	try {
+		const p = parseDataLink(url);
+		if (p.platform === "lark") {
+			const r = await resolveLarkLink(url);
+			const kindLabel = r.kind === "lark-base" ? "飞书多维表格" : "飞书电子表格";
+			let tableCount;
+			let previewTables;
+			try {
+				if (r.kind === "lark-base") {
+					const t = await larkBaseTables({
+						id: "preview",
+						kind: r.kind,
+						name: r.title,
+						visibility: "personal",
+						owner: "",
+						params: { appToken: r.appToken || "" },
+						createdAt: ""
+					});
+					tableCount = t.length;
+					previewTables = t.slice(0, 6).map((x) => x.displayName);
+				} else {
+					const t = await larkSheetTabs({
+						id: "preview",
+						kind: r.kind,
+						name: r.title,
+						visibility: "personal",
+						owner: "",
+						params: { spreadsheetToken: r.spreadsheetToken || "" },
+						createdAt: ""
+					});
+					tableCount = t.length;
+					previewTables = t.slice(0, 6).map((x) => x.title);
+				}
+			} catch {}
+			return {
+				url,
+				ok: true,
+				kind: r.kind,
+				title: r.title,
+				typeLabel: kindLabel,
+				tableCount,
+				previewTables,
+				appToken: r.appToken,
+				spreadsheetToken: r.spreadsheetToken
+			};
+		}
+		const fromGws = gwsMeta({
+			id: "preview",
+			kind: "gws-sheet",
+			name: "",
+			visibility: "personal",
+			owner: "",
+			params: { spreadsheetToken: p.token },
+			createdAt: ""
+		}).then((m) => ({
+			url,
+			ok: true,
+			kind: "gws-sheet",
+			title: m.title,
+			typeLabel: "Google 表格",
+			tableCount: m.sheets.length,
+			previewTables: m.sheets.slice(0, 6).map((s) => s.title),
+			spreadsheetToken: p.token
+		}));
+		const fromPublic = Promise.all([publicGvizMatrix(p.token, void 0, 25), publicGsheetTitle(p.token)]).then(([m, title]) => {
+			if (!m) throw new Error("非公开表格");
+			return {
+				url,
+				ok: true,
+				kind: "gws-sheet",
+				title: title || "Google 表格",
+				typeLabel: "Google 表格（公开只读）",
+				tableCount: 1,
+				previewTables: ["工作表 1"]
+			};
+		});
+		return await Promise.any([fromGws, fromPublic]);
+	} catch (e) {
+		return {
+			url,
+			ok: false,
+			error: e.message || String(e)
+		};
+	}
+}
 // src/probes.ts
 async function probeSource(cfg) {
 	switch (cfg?.kind) {
@@ -731,6 +1375,20 @@ async function probeSource(cfg) {
 			return {
 				ok: true,
 				detail: "PostgreSQL 连接成功，共 " + (await pgAdapter.listTables(cfg)).length + " 张表"
+			};
+		} catch (error) {
+			return {
+				ok: false,
+				detail: error.message
+			};
+		}
+		case "lark-base":
+		case "lark-sheet":
+		case "gws-sheet": try {
+			const ts = await (cfg.kind === "lark-base" ? larkBaseAdapter : cfg.kind === "lark-sheet" ? larkSheetAdapter : gwsSheetAdapter).listTables(cfg);
+			return {
+				ok: true,
+				detail: cfg.kind + " 连接成功，共 " + ts.length + " 张表"
 			};
 		} catch (error) {
 			return {
@@ -1121,11 +1779,14 @@ const REGISTRY = {
 	demo: demoAdapter,
 	local: localAdapter,
 	sqlite: sqliteAdapter,
-	pg: pgAdapter
+	pg: pgAdapter,
+	"lark-base": larkBaseAdapter,
+	"lark-sheet": larkSheetAdapter,
+	"gws-sheet": gwsSheetAdapter
 };
 function getAdapter(kind) {
 	const a = REGISTRY[kind];
-	if (!a) throw new DataVoiceError("not-supported", "源类型 " + kind + " 属 Plan 2 云服务源（BQ/飞书/GWS），一期未实现");
+	if (!a) throw new DataVoiceError("not-supported", "源类型 " + kind + " 暂未实现（支持 demo/local/sqlite/pg/lark-base/lark-sheet/gws-sheet）");
 	return a;
 }
 // src/tools.ts
@@ -1136,6 +1797,9 @@ function accessText(kind) {
 		case "local": return "adapter:local（本地文件/文件夹）";
 		case "sqlite": return "adapter:sqlite（本地文件库，只读）";
 		case "pg": return "adapter:pg（PostgreSQL，只读）";
+		case "lark-base": return "adapter:lark-base（飞书多维表格，lark-cli 只读）";
+		case "lark-sheet": return "adapter:lark-sheet（飞书电子表格，lark-cli 只读）";
+		case "gws-sheet": return "adapter:gws-sheet（Google Sheets，gws/公开只读）";
 		default: return "adapter:" + kind;
 	}
 }
@@ -1386,9 +2050,12 @@ function createDataVoiceTools(deps) {
 							"demo",
 							"local",
 							"sqlite",
-							"pg"
+							"pg",
+							"lark-base",
+							"lark-sheet",
+							"gws-sheet"
 						],
-						description: "数据源类型；bq/lark-base/lark-sheet/gws-sheet 属二期"
+						description: "数据源类型；lark-base=飞书多维表格(含wiki包装链接)，lark-sheet=飞书电子表格，gws-sheet=Google Sheets"
 					},
 					name: {
 						type: "string",
@@ -1405,7 +2072,7 @@ function createDataVoiceTools(deps) {
 					},
 					params: {
 						type: "object",
-						description: "连接参数键值对：local→{rootPath}；sqlite→{dbPath}；pg→{host,port,user,database}；demo→{}",
+						description: "连接参数键值对：local→{rootPath}；sqlite→{dbPath}；pg→{host,port,user,database}；lark-base/lark-sheet/gws-sheet→{url}；demo→{}",
 						properties: {},
 						additionalProperties: { type: "string" }
 					},
@@ -1565,13 +2232,14 @@ async function readAllProfiles(store, tenant, sources) {
 	}
 	return out;
 }
-async function buildIndexSnapshot(store, tenant, dbCandidates = []) {
+async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResolution = null) {
 	const sources = await store.listSources();
 	const tables = await readAllProfiles(store, tenant, sources);
 	return {
 		schema: 1,
 		generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
 		dbCandidates,
+		linkResolution,
 		sources: sources.map((s) => ({
 			id: s.id,
 			name: s.name,
@@ -1591,8 +2259,8 @@ async function buildIndexSnapshot(store, tenant, dbCandidates = []) {
 * 工作区绝对路径读取；host cwd≠工作区，2026-12-26 真机实测确认）。best effort。
 * 已知局限 v1：新登记工作区在下一次索引变更（工具调用）时才会补写快照。
 */
-async function writeIndexSnapshots(store, tenant, workspaceRoots = [], dbCandidates = []) {
-	const snap = await buildIndexSnapshot(store, tenant, dbCandidates);
+async function writeIndexSnapshots(store, tenant, workspaceRoots = [], dbCandidates = [], linkResolution = null) {
+	const snap = await buildIndexSnapshot(store, tenant, dbCandidates, linkResolution);
 	const body = JSON.stringify(snap, null, 2) + "\n";
 	const targets = [path.join(store.dataDir, "index.json")].concat(workspaceRoots.map((root) => path.join(root, ".datavoice", "index.json")));
 	for (const target of targets) try {
@@ -1861,7 +2529,9 @@ const Config = z.object({
 	})).default([]).volatile(),
 	scanNonce: z.number().default(0).volatile(),
 	probeSourceId: z.string().default("").volatile(),
-	probeNonce: z.number().default(0).volatile()
+	probeNonce: z.number().default(0).volatile(),
+	resolveUrl: z.string().default("").volatile(),
+	resolveNonce: z.number().default(0).volatile()
 });
 function plainConfig(config) {
 	const out = {};
@@ -1899,7 +2569,7 @@ function apply(ctx, config = {}) {
 	} catch {}
 	const storeOptions = configEditorReady ? {
 		getSources: () => {
-			const latest = plainConfig(config).sources;
+			const latest = plainConfig(ctx?.fiber?.effectiveConfig || config).sources;
 			return latest.length > 0 ? latest : seedSources;
 		},
 		onPersist: async (next) => {
@@ -1920,6 +2590,7 @@ function apply(ctx, config = {}) {
 	}
 	if (!ctx?.tools?.register) ctx?.logger?.warn?.("[data-voice] 宿主无工具注册表（ctx.tools）——4 个 agent 工具未注册，服务 ctx.dataVoice 仍可用");
 	let dbCandidates = [];
+	let linkResolution = null;
 	const workspaceRoots = () => {
 		try {
 			return Array.from(new Set((ctx.workspaceRegistry?.list?.() ?? []).map((w) => String(w.path))));
@@ -1928,7 +2599,7 @@ function apply(ctx, config = {}) {
 		}
 	};
 	const sync = async () => {
-		await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates);
+		await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution);
 	};
 	const toolDisposer = registerDataVoiceTools(ctx, {
 		store,
@@ -1944,7 +2615,7 @@ function apply(ctx, config = {}) {
 		return typeof v === "number" ? v : Number(v || 0);
 	};
 	const readField = (key) => {
-		const raw = config?.[key];
+		const raw = (ctx?.fiber?.effectiveConfig || config)?.[key];
 		return isVolatile(raw) ? raw.get() : raw;
 	};
 	let lastProbeNonce = Number(readField("probeNonce") || 0);
@@ -1967,6 +2638,19 @@ function apply(ctx, config = {}) {
 		} catch {} finally {
 			probing = false;
 		}
+	};
+	let lastResolveNonce = Number(readField("resolveNonce") || 0);
+	const runLinkResolve = async () => {
+		const url = String(readField("resolveUrl") || "").trim();
+		const nonce = Number(readField("resolveNonce") || 0);
+		if (!url) return;
+		const res = await resolveLinkInfo(url);
+		if (nonce !== Number(readField("resolveNonce") || 0)) return;
+		linkResolution = {
+			...res,
+			nonce
+		};
+		await sync();
 	};
 	let lastScanNonce = readScanNonce();
 	let scanning = false;
@@ -1996,6 +2680,13 @@ function apply(ctx, config = {}) {
 	if (typeof ctx.on === "function") for (const ev of ["settings/document-updated", "internal/commit"]) try {
 		const off = ctx.on(ev, (...args) => {
 			if (ev === "settings/document-updated" && args[0] !== void 0 && String(args[0]) !== "data-voice") return;
+			const rNonce = Number(readField("resolveNonce") || 0);
+			if (rNonce !== lastResolveNonce) {
+				lastResolveNonce = rNonce;
+				setTimeout(() => {
+					runLinkResolve().catch(() => {});
+				}, 150);
+			}
 			const nonce = readScanNonce();
 			const scanRequested = nonce !== lastScanNonce;
 			lastScanNonce = nonce;
@@ -2037,4 +2728,4 @@ function apply(ctx, config = {}) {
 		} catch {}
 	};
 }
-export { Config, DataVoiceError, DataVoiceStore, apply, createDataVoiceTools, demoAdapter, discoverLocalDatabases, ensureLocalPgCluster, getAdapter, inject, localAdapter, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, registerDataVoiceTools, sqliteAdapter };
+export { Config, DataVoiceError, DataVoiceStore, apply, createDataVoiceTools, demoAdapter, discoverLocalDatabases, ensureLocalPgCluster, getAdapter, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, registerDataVoiceTools, resolveLarkLink, resolveLinkInfo, sqliteAdapter };

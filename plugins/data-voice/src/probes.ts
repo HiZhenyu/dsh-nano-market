@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { stat } from 'node:fs/promises';
 import type { SourceConfig } from './types.js';
 import { pgAdapter } from './adapters/pg.js';
+import { larkBaseAdapter, larkSheetAdapter, gwsSheetAdapter } from './adapters/remote-links.js';
 
 export interface ProbeResult {
   ok: boolean;
@@ -44,6 +45,15 @@ export async function probeSource(cfg: SourceConfig): Promise<ProbeResult> {
       try {
         const tables = await pgAdapter.listTables(cfg);
         return { ok: true, detail: 'PostgreSQL 连接成功，共 ' + tables.length + ' 张表' };
+      } catch (error) {
+        return { ok: false, detail: (error as Error).message };
+      }
+    }
+    case 'lark-base': case 'lark-sheet': case 'gws-sheet': {
+      try {
+        const ad = cfg.kind === 'lark-base' ? larkBaseAdapter : cfg.kind === 'lark-sheet' ? larkSheetAdapter : gwsSheetAdapter;
+        const ts = await ad.listTables(cfg);
+        return { ok: true, detail: cfg.kind + ' 连接成功，共 ' + ts.length + ' 张表' };
       } catch (error) {
         return { ok: false, detail: (error as Error).message };
       }

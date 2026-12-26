@@ -36,6 +36,9 @@ function accessText(kind: string): string {
     case 'local': return 'adapter:local（本地文件/文件夹）';
     case 'sqlite': return 'adapter:sqlite（本地文件库，只读）';
     case 'pg': return 'adapter:pg（PostgreSQL，只读）';
+    case 'lark-base': return 'adapter:lark-base（飞书多维表格，lark-cli 只读）';
+    case 'lark-sheet': return 'adapter:lark-sheet（飞书电子表格，lark-cli 只读）';
+    case 'gws-sheet': return 'adapter:gws-sheet（Google Sheets，gws/公开只读）';
     default: return 'adapter:' + kind;
   }
 }
@@ -253,11 +256,11 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
       type: 'object',
       properties: {
         id: { type: 'string', description: '源 id，字母数字点连字符，如 bq-sjsj 或 local-sales；登记后用于 @引用前缀' },
-        kind: { type: 'string', enum: ['demo', 'local', 'sqlite', 'pg'], description: '数据源类型；bq/lark-base/lark-sheet/gws-sheet 属二期' },
+        kind: { type: 'string', enum: ['demo', 'local', 'sqlite', 'pg', 'lark-base', 'lark-sheet', 'gws-sheet'], description: '数据源类型；lark-base=飞书多维表格(含wiki包装链接)，lark-sheet=飞书电子表格，gws-sheet=Google Sheets' },
         name: { type: 'string', description: '显示名，如 销售本地文件' },
         visibility: { type: 'string', enum: ['personal', 'shared'], description: 'personal=仅本人可见；shared=团队共享（登记权约束由配置层表达，工具不判定）' },
         owner: { type: 'string', description: '登记人署名；缺省填 current-user' },
-        params: { type: 'object', description: '连接参数键值对：local→{rootPath}；sqlite→{dbPath}；pg→{host,port,user,database}；demo→{}', properties: {}, additionalProperties: { type: 'string' } },
+        params: { type: 'object', description: '连接参数键值对：local→{rootPath}；sqlite→{dbPath}；pg→{host,port,user,database}；lark-base/lark-sheet/gws-sheet→{url}；demo→{}', properties: {}, additionalProperties: { type: 'string' } },
         tags: { type: 'array', items: { type: 'string' }, description: '业务标签（初始维度键：订单/客户/财务等，可自定义），写入源级默认，建档时带入' },
       },
       required: ['id', 'kind', 'name', 'visibility'],

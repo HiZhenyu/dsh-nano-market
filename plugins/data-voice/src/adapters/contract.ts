@@ -6,6 +6,7 @@ import { demoAdapter } from './demo.js';
 import { localAdapter } from './local.js';
 import { sqliteAdapter } from './sqlite.js';
 import { pgAdapter } from './pg.js';
+import { larkBaseAdapter, larkSheetAdapter, gwsSheetAdapter } from './remote-links.js';
 
 /** 按需装配声明（CLI 名 / 检查命令 / 安装引导）——零依赖源 = []（设计 §8：未装项只给命令与链接，绝不静默安装）。 */
 export interface Prereq {
@@ -28,12 +29,15 @@ const REGISTRY: Partial<Record<SourceKind, DataAdapter>> = {
   local: localAdapter,
   sqlite: sqliteAdapter,
   pg: pgAdapter,
+  'lark-base': larkBaseAdapter,
+  'lark-sheet': larkSheetAdapter,
+  'gws-sheet': gwsSheetAdapter,
 };
 
 export function getAdapter(kind: SourceKind): DataAdapter {
   const a = REGISTRY[kind];
   if (!a) {
-    throw new DataVoiceError('not-supported', '源类型 ' + kind + ' 属 Plan 2 云服务源（BQ/飞书/GWS），一期未实现');
+    throw new DataVoiceError('not-supported', '源类型 ' + kind + ' 暂未实现（支持 demo/local/sqlite/pg/lark-base/lark-sheet/gws-sheet）');
   }
   return a;
 }

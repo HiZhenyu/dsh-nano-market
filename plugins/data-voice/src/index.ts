@@ -15,6 +15,7 @@ import { probeSource } from "./probes.js";
 import { registerDataVoiceTools, probeSourceTables } from "./tools.js";
 import { writeIndexSnapshots } from "./snapshot.js";
 import { discoverLocalDatabases, type DbCandidate } from "./db-discovery.js";
+import { resolveLinkInfo, type LinkResolution } from "./adapters/remote-links.js";
 
 // configEditor：源注册表写回宿主配置的必经服务（未声明 inject 则 ctx.configEditor 为 undefined）
 export const inject = ["tools", "workspaceRegistry", "configEditor"];
@@ -42,6 +43,9 @@ export const Config = z.object({
   // 面板点「扫描该源的表」时写入目标源 id 并递增 probeNonce
   probeSourceId: z.string().default('').volatile(),
   probeNonce: z.number().default(0).volatile(),
+  // 面板粘贴链接自动识别：写入 resolveUrl 并递增 resolveNonce → 宿主解析后写回快照 linkResolution
+  resolveUrl: z.string().default('').volatile(),
+  resolveNonce: z.number().default(0).volatile(),
 });
 
 // 宿主 configEditor 值可能是 volatile 包装（cosmokit）：归一为普通值再读（connect-lark plainConfig 同款）。
@@ -80,6 +84,7 @@ export { demoAdapter } from "./adapters/demo.js";
 export { sqliteAdapter } from "./adapters/sqlite.js";
 export { pgAdapter, parseCsv as parsePgCsv } from "./adapters/pg.js";
 export { discoverLocalDatabases, ensureLocalPgCluster } from "./db-discovery.js";
+export { resolveLinkInfo, parseDataLink, resolveLarkLink, normalizeLarkValue, matrixToSchema, matrixToRows, larkBaseAdapter, larkSheetAdapter, gwsSheetAdapter } from "./adapters/remote-links.js";
 export { probeSource } from "./probes.js";
 export type { ProbeResult } from "./probes.js";
 export { createDataVoiceTools, registerDataVoiceTools, probeSourceTables } from "./tools.js";
@@ -116,7 +121,8 @@ export function apply(ctx: any, config: any = {}) {
   // 实时源读取：volatile config 每次解包返回最新值；空则回落 legacy 种子（自然迁移）
   const storeOptions = configEditorReady
     ? { getSources: () => {
-        const latest = plainConfig(config).sources as Array<Record<string, unknown>>;
+        const live = (ctx?.fiber?.effectiveConfig as Record<string, unknown> | undefined) || config;
+        const latest = plainConfig(live).sources as Array<Record<string, unknown>>;
         return latest.length > 0 ? latest as never : seedSources as never;
       }, onPersist: async (next: Array<Record<string, unknown>>) => {
         await ctx.configEditor.edit(entryId, (current: Record<string, unknown>) => ({ ...current, sources: next }));
@@ -140,11 +146,12 @@ export function apply(ctx: any, config: any = {}) {
   // client 可见索引快照：注册表/档案变更后重写 index.json，落宿主数据目录 + 每个已注册工作区
   // （workspaceRegistry.list() 实时取；老宿主缺该服务时降级仅写数据目录）
   let dbCandidates: DbCandidate[] = [];
+  let linkResolution: LinkResolution | null = null;
   const workspaceRoots = (): string[] => {
     try { return Array.from(new Set((ctx.workspaceRegistry?.list?.() ?? []).map((w: { path: string }) => String(w.path)))); } catch { return []; }
   };
   const sync = async () => {
-    await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates);
+    await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution);
   };
   const toolDisposer = registerDataVoiceTools(ctx, { store, tenant: plain.activeTenant, sync });
   void sync().catch(() => {}); // 装配即刷一次快照（best effort）
@@ -159,7 +166,8 @@ export function apply(ctx: any, config: any = {}) {
     return typeof v === 'number' ? v : Number(v || 0);
   };
   const readField = (key: string): unknown => {
-    const raw = (config as Record<string, unknown>)?.[key];
+    const live = (ctx?.fiber?.effectiveConfig as Record<string, unknown> | undefined) || (config as Record<string, unknown>);
+    const raw = live?.[key];
     return isVolatile(raw) ? (raw as { get(): unknown }).get() : raw;
   };
   let lastProbeNonce = Number(readField('probeNonce') || 0);
@@ -178,6 +186,16 @@ export function apply(ctx: any, config: any = {}) {
       }
       if (targets.length) await sync();
     } catch { /* best effort */ } finally { probing = false; }
+  };
+  let lastResolveNonce = Number(readField('resolveNonce') || 0);
+  const runLinkResolve = async () => {
+    const url = String(readField('resolveUrl') || '').trim();
+    const nonce = Number(readField('resolveNonce') || 0);
+    if (!url) return;
+    const res = await resolveLinkInfo(url);
+    if (nonce !== Number(readField('resolveNonce') || 0)) return; // 期间用户又改链接了，丢弃旧结果
+    linkResolution = { ...res, nonce };
+    await sync();
   };
   let lastScanNonce = readScanNonce();
   let scanning = false;
@@ -201,6 +219,11 @@ export function apply(ctx: any, config: any = {}) {
       try {
         const off = ctx.on(ev, (...args: unknown[]) => {
           if (ev === 'settings/document-updated' && args[0] !== undefined && String(args[0]) !== 'data-voice') return;
+          const rNonce = Number(readField('resolveNonce') || 0);
+          if (rNonce !== lastResolveNonce) {
+            lastResolveNonce = rNonce;
+            setTimeout(() => { void runLinkResolve().catch(() => {}); }, 150);
+          }
           const nonce = readScanNonce();
           const scanRequested = nonce !== lastScanNonce;
           lastScanNonce = nonce;

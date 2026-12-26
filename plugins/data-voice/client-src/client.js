@@ -202,6 +202,11 @@ function createSourcesWriter(ctx) {
     async probeTables(sourceId) {
       await settings.update("data-voice", { probeSourceId: sourceId, probeNonce: Date.now() }, undefined);
     },
+    async resolveLink(url) {
+      const nonce = Date.now();
+      await settings.update("data-voice", { resolveUrl: url, resolveNonce: nonce }, undefined);
+      return nonce;
+    },
   };
 }
 
@@ -233,6 +238,10 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const [tagInput, setTagInput] = React.useState('');
   const [dbManual, setDbManual] = React.useState(false);
   const [scanning, setScanning] = React.useState(false);
+  const [linkMeta, setLinkMeta] = React.useState(null);
+  const [linkResolving, setLinkResolving] = React.useState(false);
+  const [linkExpectNonce, setLinkExpectNonce] = React.useState(0);
+  const linkTimerRef = React.useRef(null);
 
   const PRESET_TAGS = ['订单', '客户', '财务', '商品', '营销', '供应链', '运营', '用户', '人力', '风控'];
   const selectedTags = Array.isArray(draft.tags) ? draft.tags : [];
@@ -287,6 +296,62 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     setTimeout(() => setScanning(false), 12000);
   };
 
+  // 粘贴链接自动识别（防抖 450ms）：宿主解析标题/类型/表预览 → 快照 linkResolution 回填
+  const triggerLinkResolve = async (u) => {
+    const url = String(u || '').trim();
+    if (!writer || !url.startsWith('http')) return;
+    setLinkResolving(true);
+    setLinkMeta(null);
+    try {
+      const nonce = await writer.resolveLink(url);
+      setLinkExpectNonce(nonce);
+    } catch (e) {
+      setLinkResolving(false);
+      setLinkMeta({ url, ok: false, error: '发起识别失败：' + String((e && e.message) || e) });
+    }
+  };
+
+  React.useEffect(() => {
+    if (!linkResolving) return undefined;
+    const t = setInterval(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, 900);
+    const stop = setTimeout(() => { setLinkResolving(false); setLinkMeta((m) => m || { url: '', ok: false, error: '识别超时：链接可能无法访问或权限未配置，可点「重新拉取」重试' }); }, 35000);
+    return () => { clearInterval(t); clearTimeout(stop); };
+  }, [linkResolving, ctx]);
+
+  React.useEffect(() => {
+    const res = index && index.linkResolution;
+    if (!res || !linkExpectNonce || res.nonce !== linkExpectNonce) return;
+    setLinkResolving(false);
+    if (res.ok) {
+      setDraft((prev) => ({ ...prev, kind: res.kind || prev.kind, ...fillName(res.title || prev.name || '数据源', prev) }));
+    }
+    setLinkMeta(res);
+  }, [index && index.linkResolution, linkExpectNonce, draft.mode]);
+
+  React.useEffect(() => () => { if (linkTimerRef.current) clearTimeout(linkTimerRef.current); }, []);
+
+  const onLinkUrlChange = (v) => {
+    setDraft((prev) => ({ ...prev, url: v }));
+    if (linkTimerRef.current) clearTimeout(linkTimerRef.current);
+    const u = String(v || '').trim();
+    if (!u || u.length < 12 || u.indexOf('http') !== 0) { setLinkMeta(null); setLinkResolving(false); return; }
+    linkTimerRef.current = setTimeout(() => { triggerLinkResolve(u); }, 450);
+  };
+
+  const linkStatusView = draft.mode === 'link' ? (
+    linkResolving && !linkMeta
+      ? React.createElement('div', { style: { marginTop: '6px', fontSize: '12px', color: '#3b82f6' } }, '⟳ 正在识别链接类型并拉取文档标题…')
+      : linkMeta && linkMeta.ok
+        ? React.createElement('div', { style: { marginTop: '6px', padding: '8px 10px', borderRadius: '8px', border: '1px solid rgba(34,197,94,0.4)', background: 'rgba(34,197,94,0.07)', fontSize: '12px' } },
+            React.createElement('div', { style: { fontWeight: 600 } }, '✓ 已识别：' + (linkMeta.typeLabel || '') + ' · 《' + (linkMeta.title || '') + '》'),
+            React.createElement('div', { style: { opacity: 0.75, marginTop: '2px' } }, '显示名已自动填入' + (linkMeta.tableCount !== undefined ? '；共 ' + linkMeta.tableCount + ' 张表' + (linkMeta.previewTables && linkMeta.previewTables.length ? '（' + linkMeta.previewTables.join('、') + (linkMeta.tableCount > linkMeta.previewTables.length ? '…' : '') + '）' : '') : '')))
+        : linkMeta && !linkMeta.ok
+          ? React.createElement('div', { style: { marginTop: '6px', padding: '8px 10px', borderRadius: '8px', border: '1px solid rgba(245,158,11,0.45)', background: 'rgba(245,158,11,0.08)', fontSize: '12px' } },
+              React.createElement('div', { style: { lineHeight: 1.5 } }, linkMeta.error || '未能识别该链接'),
+              React.createElement('button', { type: 'button', className: 'dv-btn', style: { marginTop: '6px', fontSize: '12px', padding: '2px 10px' }, onClick: () => triggerLinkResolve(draft.url) }, '重新拉取'))
+          : null
+  ) : null;
+
   const scanTables = (sourceId) => {
     if (!writer || !sourceId) return;
     writer.probeTables(sourceId).then(() => {
@@ -319,12 +384,18 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
         kind = 'sqlite'; params.dbPath = draft.dbPath.trim();
       }
     } else if (draft.mode === 'link') {
-      if (!draft.url.trim()) { setFormErr('请粘贴数据源链接'); return; }
-      params.url = draft.url.trim();
-      const u = draft.url.toLowerCase();
-      if (u.includes('docs.google.com')) kind = 'gws-sheet';
-      else if (u.includes('/sheets/')) kind = 'lark-sheet';
-      else kind = 'lark-base';
+      const u0 = draft.url.trim();
+      if (!u0) { setFormErr('请粘贴数据源链接'); return; }
+      if (!linkMeta || linkMeta.url !== u0) {
+        triggerLinkResolve(u0);
+        setFormErr(linkMeta && !linkMeta.ok && linkMeta.url === u0 ? '' : '正在自动识别链接，识别出标题后会填入显示名，请稍候再点登记');
+        return;
+      }
+      if (!linkMeta.ok) { setFormErr('链接暂未能识别（可先修复权限/授权后点重新拉取，或手动填显示名后再次尝试）'); return; }
+      params.url = u0;
+      kind = linkMeta.kind || 'lark-base';
+      if (linkMeta.appToken) params.appToken = linkMeta.appToken;
+      if (linkMeta.spreadsheetToken) params.spreadsheetToken = linkMeta.spreadsheetToken;
     }
     const entry = {
       id, kind, name: draft.name.trim() || (params.database || params.dbPath || params.rootPath || id),
@@ -506,7 +577,9 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       React.createElement('button', { type: 'button', className: 'dv-btn', style: { marginBottom: '2px', flexShrink: 0 }, onClick: () => setPickOpen(true) }, '📂 选择'),
     ) : null,
     draft.mode === 'db' ? dbPickerView : null,
-    draft.mode === 'link' ? input('🔗 粘贴数据源链接（飞书多维表格 / 飞书电子表格 / Google Sheets）', 'url', 'https://xxx.feishu.cn/base/…') : null,
+    draft.mode === 'link' ? React.createElement('div', null,
+      input('🔗 粘贴数据源链接（飞书 wiki/base/sheets 或 Google Sheets 链接，粘贴后自动拉取标题）', 'url', 'https://xxx.feishu.cn/wiki/… 或 https://docs.google.com/spreadsheets/d/…', onLinkUrlChange),
+      linkStatusView) : null,
     input(t('formName'), 'name', '默认取文件 / 库名，可修改'),
     React.createElement('div', { style: { marginTop: '10px' } },
       React.createElement('div', { style: { ...small, marginBottom: '4px' } }, t('formVisibility')),
