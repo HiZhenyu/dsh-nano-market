@@ -2176,31 +2176,37 @@ async function resolveLinkInfo(rawUrl) {
 			createdAt: ""
 		};
 		let credErrMsg = "";
-		const fromCred = googleV4MetaWithCred(cfgPreview).then((m) => m && m.sheets.length ? {
-			url,
-			ok: true,
-			kind: "gws-sheet",
-			title: m.title,
-			typeLabel: "Google 表格",
-			tableCount: m.sheets.length,
-			previewTables: m.sheets.slice(0, 6).map((s) => s.title),
-			spreadsheetToken: p.token
-		} : null).catch((e) => {
+		const fromCred = googleV4MetaWithCred(cfgPreview).then((m) => {
+			if (!m || !m.sheets.length) throw new Error("empty-cred");
+			return {
+				url,
+				ok: true,
+				kind: "gws-sheet",
+				title: m.title,
+				typeLabel: "Google 表格",
+				tableCount: m.sheets.length,
+				previewTables: m.sheets.slice(0, 6).map((s) => s.title),
+				spreadsheetToken: p.token
+			};
+		}).catch((e) => {
 			credErrMsg = e?.message || "";
-			return null;
+			throw e;
 		});
-		const fromGws = gwsMetaCached(cfgPreview).then((m) => m && m.sheets.length ? {
-			url,
-			ok: true,
-			kind: "gws-sheet",
-			title: m.title,
-			typeLabel: "Google 表格",
-			tableCount: m.sheets.length,
-			previewTables: m.sheets.slice(0, 6).map((s) => s.title),
-			spreadsheetToken: p.token
-		} : null).catch(() => null);
+		const fromGws = gwsMetaCached(cfgPreview).then((m) => {
+			if (!m || !m.sheets.length) throw new Error("empty-gws");
+			return {
+				url,
+				ok: true,
+				kind: "gws-sheet",
+				title: m.title,
+				typeLabel: "Google 表格",
+				tableCount: m.sheets.length,
+				previewTables: m.sheets.slice(0, 6).map((s) => s.title),
+				spreadsheetToken: p.token
+			};
+		});
 		const fromPublic = Promise.all([publicGvizMatrix(p.token, void 0, 25), publicGsheetTitle(p.token)]).then(([m, title]) => {
-			if (!m) return null;
+			if (!m) throw new Error("non-public");
 			return {
 				url,
 				ok: true,
@@ -2211,13 +2217,15 @@ async function resolveLinkInfo(rawUrl) {
 				previewTables: ["工作表 1"],
 				spreadsheetToken: p.token
 			};
-		}).catch(() => null);
-		const hit = (await Promise.all([
-			fromCred,
-			fromGws,
-			fromPublic
-		])).find(Boolean);
-		if (hit) return hit;
+		});
+		try {
+			const hit = await Promise.any([
+				fromCred,
+				fromGws,
+				fromPublic
+			]);
+			if (hit) return hit;
+		} catch {}
 		return {
 			url,
 			ok: false,
@@ -4969,4 +4977,4 @@ function apply(ctx, config = {}) {
 		} catch {}
 	};
 }
-export { Config, DataVoiceError, DataVoiceStore, apply, buildCandidatePreview, candidatePreviewKey, configureCredentials, createCredentialController, createDataVoiceTools, createFeishuSetup, demoAdapter, discoverCredentials, discoverLocalDatabases, ensureLocalPgCluster, extractByKeyPath, extractFeishuFromObj, extractGoogleFromObj, getAdapter, getHiddenCredDir, getPreview, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseDotenvText, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveLarkLink, resolveLinkInfo, sanitizePreviewRows, setPreview, sqliteAdapter };
+export { Config, DataVoiceError, DataVoiceStore, apply, buildCandidatePreview, candidatePreviewKey, configureCredentials, createCredentialController, createDataVoiceTools, createFeishuSetup, demoAdapter, discoverCredentials, discoverLocalDatabases, ensureLocalPgCluster, extractByKeyPath, extractFeishuFromObj, extractGoogleFromObj, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseDotenvText, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveGoogleAuth, resolveLarkLink, resolveLinkInfo, sanitizePreviewRows, setPreview, sqliteAdapter };

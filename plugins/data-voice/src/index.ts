@@ -100,6 +100,7 @@ export { demoAdapter } from "./adapters/demo.js";
 export { sqliteAdapter } from "./adapters/sqlite.js";
 export { pgAdapter, parseCsv as parsePgCsv } from "./adapters/pg.js";
 export { discoverLocalDatabases, ensureLocalPgCluster } from "./db-discovery.js";
+export { getGoogleAccessToken, resolveGoogleAuth } from "./credentials.js";
 export { configureCredentials, getHiddenCredDir, discoverCredentials, readShellEnv, parseDotenvText, extractByKeyPath, maskSecret, extractFeishuFromObj, extractGoogleFromObj } from "./credentials.js";
 export { createCredentialController } from "./credential-controller.js";
 export type { CredentialSnapshot } from "./credential-controller.js";

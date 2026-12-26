@@ -594,21 +594,23 @@ export async function resolveLinkInfo(rawUrl: string): Promise<LinkResolution> {
     // Google Sheets：并发尝试 ①「凭据设置」选中的 Google 凭据 v4 ② gws CLI ③ 公开只读 gviz；互不抛 AggregateError
     const cfgPreview: SourceConfig = { id: 'preview', kind: 'gws-sheet', name: '', visibility: 'personal', owner: '', params: { spreadsheetToken: p.token }, createdAt: '' };
     let credErrMsg = '';
-    const fromCred = googleV4MetaWithCred(cfgPreview)
-      .then((m) => (m && m.sheets.length ? { url, ok: true as const, kind: 'gws-sheet' as SourceKind, title: m.title, typeLabel: 'Google 表格', tableCount: m.sheets.length, previewTables: m.sheets.slice(0, 6).map((s) => s.title), spreadsheetToken: p.token } : null))
-      .catch((e) => { credErrMsg = (e as Error)?.message || ''; return null; });
-    const fromGws = gwsMetaCached(cfgPreview)
-      .then((m) => (m && m.sheets.length ? { url, ok: true as const, kind: 'gws-sheet' as SourceKind, title: m.title, typeLabel: 'Google 表格', tableCount: m.sheets.length, previewTables: m.sheets.slice(0, 6).map((s) => s.title), spreadsheetToken: p.token } : null))
-      .catch(() => null);
-    const fromPublic = Promise.all([publicGvizMatrix(p.token, undefined, 25), publicGsheetTitle(p.token)])
-      .then(([m, title]) => {
-        if (!m) return null;
-        return { url, ok: true as const, kind: 'gws-sheet' as SourceKind, title: title || 'Google 表格', typeLabel: 'Google 表格（公开只读）', tableCount: 1, previewTables: ['工作表 1'], spreadsheetToken: p.token };
-      })
-      .catch(() => null);
-    const results = await Promise.all([fromCred, fromGws, fromPublic]);
-    const hit = results.find(Boolean);
-    if (hit) return hit;
+    const fromCred = googleV4MetaWithCred(cfgPreview).then((m) => {
+      if (!m || !m.sheets.length) throw new Error('empty-cred');
+      return { url, ok: true as const, kind: 'gws-sheet' as SourceKind, title: m.title, typeLabel: 'Google 表格', tableCount: m.sheets.length, previewTables: m.sheets.slice(0, 6).map((s) => s.title), spreadsheetToken: p.token };
+    }).catch((e) => { credErrMsg = (e as Error)?.message || ''; throw e; });
+    const fromGws = gwsMetaCached(cfgPreview).then((m) => {
+      if (!m || !m.sheets.length) throw new Error('empty-gws');
+      return { url, ok: true as const, kind: 'gws-sheet' as SourceKind, title: m.title, typeLabel: 'Google 表格', tableCount: m.sheets.length, previewTables: m.sheets.slice(0, 6).map((s) => s.title), spreadsheetToken: p.token };
+    });
+    const fromPublic = Promise.all([publicGvizMatrix(p.token, undefined, 25), publicGsheetTitle(p.token)]).then(([m, title]) => {
+      if (!m) throw new Error('non-public');
+      return { url, ok: true as const, kind: 'gws-sheet' as SourceKind, title: title || 'Google 表格', typeLabel: 'Google 表格（公开只读）', tableCount: 1, previewTables: ['工作表 1'], spreadsheetToken: p.token };
+    });
+    // 谁先成功用谁（OAuth 凭据通常 2~3 秒返回，不再等 gws/公开接口超时）；全失败时捕获 AggregateError 给中文提示
+    try {
+      const hit = await Promise.any([fromCred, fromGws, fromPublic]);
+      if (hit) return hit;
+    } catch { /* 全部失败走下方中文提示 */ }
     const detail = credErrMsg && !credErrMsg.includes('no-cred-token') ? '（当前凭据返回：' + credErrMsg.slice(0, 90) + '）' : '';
     return { url, ok: false, kind: 'gws-sheet', error: '该 Google 表格未公开分享，当前 Google 凭据也无权限读取。请点右上角「⚙ 凭据设置」→「一键授权 Google Sheets」用浏览器登录你的 Google 账号（凭据保存在插件隐藏目录）后，回来点「重新识别」。' + detail };
   } catch (e) {

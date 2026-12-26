@@ -810,18 +810,32 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (cp && cp.key === pvKey && pvBusy) setPvBusy(false);
   }, [index && index.candidatePreview, pvKey, pvBusy]);
 
-  const runCandidatePreview = async () => {
+  const autoPrevRef = React.useRef({ key: "" });
+  const runCandidatePreview = async (candArg, force) => {
     if (!writer || !writer.previewCandidate) return;
-    if (!curCand) { setFormErr("请先在三栏中选择或填写一个要预览的数据源"); return; }
-    if (draftDupSource()) { setFormErr("该数据源已接入过，无需重复预览添加"); return; }
-    setFormErr("");
-    setPvKey(curCandKey); setPvSelTable(0); setPvBusy(true);
+    const c = candArg || curCand;
+    if (!c) return;
+    if (draftDupSource() && !force) return;
+    if (!candArg) setFormErr("");
+    const k = candKeyOf(c.kind, c.params);
+    setPvKey(k); setPvSelTable(0); setPvBusy(true);
     try {
-      await writer.previewCandidate(curCand.kind, curCand.params);
+      await writer.previewCandidate(c.kind, c.params);
       [1200, 2500, 4200, 6500, 9500].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
       setTimeout(() => setPvBusy(false), 16000);
-    } catch (e) { setPvBusy(false); setFormErr(String((e && e.message) || e)); }
+    } catch (e) { setPvBusy(false); if (!candArg) setFormErr(String((e && e.message) || e)); }
   };
+
+  // 选中/填写后自动预览（无需点按钮）：参数指纹变化后防抖 350ms 自动拉取；链接模式等标题识别成功后自动拉预览
+  React.useEffect(() => {
+    if (!showForm) return undefined;
+    if (!curCand || !curCandKey || draftDupSource()) return undefined;
+    if (draft.mode === "link" && !(linkMeta && linkMeta.ok && linkMeta.url === draft.url.trim())) return undefined;
+    if (autoPrevRef.current.key === curCandKey) return undefined;
+    autoPrevRef.current.key = curCandKey;
+    const timer = setTimeout(() => { void runCandidatePreview(curCand, false); }, 350);
+    return () => clearTimeout(timer);
+  }, [curCandKey, showForm, draft.mode, linkMeta && linkMeta.ok, linkMeta && linkMeta.url]);
   const SourceRow = (s) => {
     const count = tables.filter((x) => x.sourceId === s.id).length;
     const on = viewSrc && viewSrc.id === s.id;
@@ -907,7 +921,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       }),
       React.createElement(Btn, { variant: "outline", style: { height: "34px", padding: "0 11px", flexShrink: 0, fontSize: "12px" }, onClick: () => { setDraft((p) => ({ ...p, mode: "local" })); setPickOpen(true); } }, "选择…"),
     ),
-    draft.rootPath ? React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "已选：" + shortenPath(draft.rootPath)) : React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "选好文件夹后点下方「预览」可看里面有哪些表"),
+    draft.rootPath ? React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "已选：" + shortenPath(draft.rootPath)) : React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "选好文件夹后，下方会自动显示里面的表与样本"),
     dupNotice(findDupLocal(draft.rootPath)),
   );
 
@@ -1032,7 +1046,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     linkStatusView,
     googleAuthInline,
     feishuCard,
-    !linkStatusView && !feishuCard && !googleAuthInline ? React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "粘贴后自动识别标题，也可点下方「预览」拉取全部表") : null,
+    !linkStatusView && !feishuCard && !googleAuthInline ? React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "粘贴后自动识别标题，并自动拉取表数据预览") : null,
     dupNotice(draftUrlDup()),
   );
 
@@ -1089,7 +1103,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
             ) : React.createElement("div", { style: small }, "该源内暂未发现表格"),
           )
         : React.createElement("div", { style: { padding: "18px 12px", textAlign: "center", fontSize: "12px", color: "var(--dsw-alias-label-tertiary)" } },
-            curCand ? ("已选好「" + candSummaryText() + "」——点上方「预览」拉取它的表与样本数据看看") : "在上方三栏任选一栏填写或点选后，即可在这里预览");
+            curCand ? ("正在为「" + candSummaryText() + "」自动拉取预览，稍候…") : "在上方任选一栏选择文件、数据库或粘贴链接，预览会自动出现在这里");
 
   const nativeDirDialog = (() => {
     try {
@@ -1352,15 +1366,14 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
               React.createElement("span", { style: { ...small, fontSize: "12px" } }, "当前对象：" + candSummaryText()),
             ),
             React.createElement("div", { style: { marginLeft: "auto", display: "flex", gap: "10px", alignItems: "center" } },
-              React.createElement(Btn, { variant: "outline", onClick: runCandidatePreview, disabled: pvBusy || !curCand || !!draftDupSource(), style: { minWidth: "84px" } }, pvBusy ? "预览中…" : "预览"),
-              React.createElement(Btn, { variant: "ghost", onClick: () => { setShowForm(false); setFormErr(""); } }, "取消"),
+              curCand && !draftDupSource() ? React.createElement("button", { type: "button", className: "dv-link-btn", disabled: pvBusy, onClick: () => runCandidatePreview(curCand, true), style: { fontSize: "12px", padding: "4px 6px" } }, pvBusy ? "拉取中…" : "刷新预览") : null,
               React.createElement(Btn, { variant: "primary", onClick: submitSource, disabled: saveState === "saving" || !submitReady() }, saveState === "saving" ? "正在保存…" : (draftDupSource() ? "已保存" : "保存数据源")),
             ),
           ),
           React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", padding: "8px 0 10px", flexWrap: "wrap" } },
             formErr
               ? React.createElement("span", { style: { fontSize: "12px", color: "#ef4444" } }, formErr)
-              : React.createElement("span", { style: small }, draftDupSource() ? "该源已接入，无需重复添加" : (submitReady() ? "点「预览」拉取表数据，确认后点「保存数据源」" : "先在三栏中选择或填写一项即可预览/添加")),
+              : React.createElement("span", { style: small }, draftDupSource() ? "该源已接入，无需重复保存" : pvBusy ? "正在自动拉取表结构与样本预览…" : (submitReady() ? "预览确认无误后，点右上角「保存数据源」" : "在上方任选一栏选择或输入，预览会自动出现在这里")),
             React.createElement("span", { style: { ...small, fontSize: "11px", marginLeft: "auto" } }, "只读拉取表结构与样本，不会写入或修改源数据"),
           ),
           previewBody,
