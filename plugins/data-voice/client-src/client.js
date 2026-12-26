@@ -207,6 +207,42 @@ function fmtTime(iso) {
   return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
 }
 
+// 轻量目录浏览弹窗：调宿主 remote.directoryPicker.list（复用 DSH 本身的能力，不自造文件树 API）
+function directoryPickerCard(ctx, currentPath, onPick) {
+  const t = ctx.locale.bind(NS);
+  const [pickPath, setPickPath] = React.useState(currentPath || "");
+  const [listing, setListing] = React.useState(null);
+  const [pickErr, setPickErr] = React.useState("");
+  const dp = (() => { try { return ctx.get("remote.directoryPicker") || (ctx.remote && ctx.remote.directoryPicker); } catch { return null; } })();
+  const browse = React.useCallback((p) => {
+    if (!dp || typeof dp.list !== "function") { setPickErr("宿主目录选择服务不可用"); return; }
+    dp.list(p || undefined).then((res) => {
+      if (res && res.ok && res.value) setListing(res.value);
+      else setPickErr(res && res.error ? String(res.error.message || res.error) : "目录读取失败");
+    }).catch((e) => setPickErr(String(e && e.message || e)));
+  }, [dp]);
+  React.useEffect(() => { browse(pickPath || undefined); }, []);
+  const crumbs = (listing && Array.isArray(listing.crumbs)) ? listing.crumbs : [];
+  const dirs = (listing && Array.isArray(listing.entries)) ? listing.entries.filter((e) => !e.hidden) : [];
+  const row = { padding: "5px 10px", marginBottom: "4px", fontSize: "13px", display: "flex", justifyContent: "space-between", cursor: "pointer" };
+  return React.createElement("div", { className: "dv-card", style: { margin: "8px 0 12px", cursor: "default", padding: "12px 14px", maxHeight: "320px", overflowY: "auto" } },
+    React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px", flexWrap: "wrap" } },
+      crumbs.map((c2, i2) => React.createElement(React.Fragment, { key: c2.path || i2 },
+        i2 > 0 ? React.createElement("span", { style: { opacity: 0.4 } }, "›") : null,
+        React.createElement("a", { style: { cursor: "pointer", fontSize: "12px" }, onClick: () => browse(c2.path) }, c2.name || c2.path.slice(0, 24)))),
+      React.createElement("button", { className: "dv-btn", style: { marginLeft: "auto", padding: "2px 8px", fontSize: "11px" }, onClick: () => browse("") }, "🏠")),
+    pickErr ? React.createElement("div", { style: { color: "#ef4444", fontSize: "12px", padding: "4px 0" } }, pickErr) : null,
+    React.createElement("div", null, dirs.map((d) => React.createElement("div", {
+      key: d.path, className: "dv-card", style: row,
+      onClick: () => browse(d.path),
+    }, React.createElement("span", null, "📁 " + d.name), React.createElement("span", { className: "dv-btn", style: { fontSize: "11px", padding: "2px 8px" }, onClick: (e) => { e.stopPropagation(); onPick(d.path); } }, "选此目录")))),
+    React.createElement("div", { style: { ...small, marginTop: "6px", display: "flex", gap: "8px", alignItems: "center" } },
+      React.createElement("span", null, "当前:"),
+      React.createElement("span", { style: { wordBreak: "break-all" } }, (listing && listing.path) || pickPath || "—"),
+      listing && listing.path ? React.createElement("button", { className: "dv-btn dv-btn-primary", style: { marginLeft: "auto", padding: "3px 10px", fontSize: "12px" }, onClick: () => onPick(listing.path) }, "选择此目录") : null),
+  );
+}
+
 function DataVoicePanel(ctx, writer) {
   const t = ctx.locale.bind(NS);
   const [index, setIndex] = React.useState(null);
@@ -218,6 +254,7 @@ function DataVoicePanel(ctx, writer) {
   const [saveState, setSaveState] = React.useState("idle"); // idle | saving | saved
   const [confirmId, setConfirmId] = React.useState(null);
   const [draft, setDraft] = React.useState({ mode: "local", id: "", kind: "local", name: "", visibility: "personal", owner: "current-user", rootPath: "", dbPath: "", url: "", tags: "" });
+  const [pickOpen, setPickOpen] = React.useState(false);
 
   const submitSource = async () => {
     if (!writer) return;
@@ -392,7 +429,11 @@ function DataVoicePanel(ctx, writer) {
       ["demo", "📊 示例数据"], ["local", "📁 文件夹·文件"], ["db", "🗄 本地数据库"], ["link", "🔗 链接"],
     ].map(([key, label]) => segBtn(key, label))),
     draft.mode === "link" ? input("🔗 数据源链接（飞书多维表格 / 飞书电子表格 / Google Sheets 链接，粘贴后自动识别类型）", "url", "https://xxx.feishu.cn/base/…") : null,
-    draft.mode === "local" ? input(t("formPathLocal"), "rootPath", "/path/to/folder-or-file.csv") : null,
+    draft.mode === "local" ? React.createElement("div", { style: { display: "flex", gap: "6px", alignItems: "flex-end" } },
+      React.createElement("div", { style: { flex: 1 } }, input(t("formPathLocal"), "rootPath", "/path/to/folder-or-file.csv")),
+      React.createElement("button", { className: "dv-btn", style: { marginBottom: "2px", flexShrink: 0 }, onClick: () => { setPickPath(draft.rootPath || ""); setPickOpen(true); } }, "📂 选择"),
+    ) : null,
+    pickOpen && draft.mode === "local" ? directoryPickerCard(ctx, draft.rootPath, (p) => { setDraft({ ...draft, rootPath: p }); setPickOpen(false); }) : null,
     draft.mode === "db" ? input(t("formPathSqlite"), "dbPath", "/path/to/db.sqlite") : null,
     draft.mode === "demo" ? React.createElement("div", { style: { ...small, padding: "4px 0 8px" } }, "内置示例数据无需任何配置，直接登记即可使用。") : null,
     input(t("formId"), "id", "local-sales"),
@@ -498,6 +539,7 @@ function buildCandidates(index, word) {
 }
 
 function DataVoicePopup(props, ctx) {
+  try { window.__DV_POPUP_DEBUG__ = { called: true, propKeys: props ? Object.keys(props).slice(0, 20) : null, hasUseInput: !!(props && typeof props.useInput === 'function'), hasInputActions: !!(props && props.inputActions) }; } catch (e) { try { window.__DV_POPUP_DEBUG__ = { err: String(e) }; } catch { } }
   const t = ctx.locale.bind(NS);
   const [open, setOpen] = React.useState(false);
   const [index, setIndex] = React.useState(null);
@@ -609,8 +651,11 @@ function apply(ctx) {
 
   // slots 注册统一带错误捕获：重复注册若抛错会静默回滚全部 slots（真机踩坑）。
   const safeSlots = (slotName, makeReg, component) => ctx.effect(() => {
+    try { window.__DV_SLOT_RUN__ = (window.__DV_SLOT_RUN__ || []).concat(slotName); } catch { }
     try {
-      return ctx.slots.inject(slotName, () => ctx.slots.register(makeReg(), component));
+      const result = ctx.slots.inject(slotName, () => ctx.slots.register(makeReg(), component));
+      try { window.__DV_SLOT_INJ__ = (window.__DV_SLOT_INJ__ || []).concat(slotName + " ok"); } catch { }
+      return result;
     } catch (error) {
       try { window.__DV_SLOT_ERR__ = (window.__DV_SLOT_ERR__ || []).concat(slotName + ": " + (error && error.message)); } catch { }
     }
