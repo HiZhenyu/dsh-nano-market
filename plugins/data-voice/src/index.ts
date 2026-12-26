@@ -100,6 +100,7 @@ export { demoAdapter } from "./adapters/demo.js";
 export { sqliteAdapter } from "./adapters/sqlite.js";
 export { pgAdapter, parseCsv as parsePgCsv } from "./adapters/pg.js";
 export { discoverLocalDatabases, ensureLocalPgCluster } from "./db-discovery.js";
+export { curlJson } from "./http-curl.js";
 export { getGoogleAccessToken, resolveGoogleAuth } from "./credentials.js";
 export { configureCredentials, getHiddenCredDir, discoverCredentials, readShellEnv, parseDotenvText, extractByKeyPath, maskSecret, extractFeishuFromObj, extractGoogleFromObj } from "./credentials.js";
 export { createCredentialController } from "./credential-controller.js";
@@ -179,8 +180,14 @@ export function apply(ctx: any, config: any = {}) {
   const workspaceRoots = (): string[] => {
     try { return Array.from(new Set((ctx.workspaceRegistry?.list?.() ?? []).map((w: { path: string }) => String(w.path)))); } catch { return []; }
   };
-  const sync = async () => {
-    await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState, probeErrors, candidatePreviewState, credentialsState);
+  let syncChain: Promise<void> = Promise.resolve();
+  const sync = (): Promise<void> => {
+    const next = syncChain.then(async () => {
+      if (disposed) return;
+      await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState, probeErrors, candidatePreviewState, credentialsState);
+    }).catch(() => {});
+    syncChain = next;
+    return next;
   };
   const toolDisposer = registerDataVoiceTools(ctx, { store, tenant: plain.activeTenant, sync });
   void sync().catch(() => {}); // 装配即刷一次快照（best effort）
@@ -322,7 +329,12 @@ export function apply(ctx: any, config: any = {}) {
     try { spec = JSON.parse(String(readField('previewCandidate') || '{}')); } catch { return; }
     if (!spec || !spec.kind || !spec.params) return;
     const nonceAtStart = Number(readField('previewNonce') || 0);
-    const res = await buildCandidatePreview(spec.kind as any, spec.params);
+    const timeoutP = new Promise<never>((_, rej) => setTimeout(() => rej(new Error("预览拉取超时（超过 45 秒），可缩小数据集范围后点「刷新预览」重试")), 45000));
+    let res: CandidatePreview;
+    try { res = await Promise.race([buildCandidatePreview(spec.kind as any, spec.params), timeoutP]); }
+    catch (e) {
+      res = { key: (await import("./source-preview.js")).candidatePreviewKey(spec.kind, spec.params), ok: false, kind: spec.kind as any, typeLabel: "数据源", totalTables: 0, tables: [], error: String((e as Error)?.message || e), updatedAt: new Date().toISOString() };
+    }
     if (nonceAtStart !== Number(readField('previewNonce') || 0)) return; // 已发起新预览，丢弃旧结果
     candidatePreviewState = res;
     await sync();

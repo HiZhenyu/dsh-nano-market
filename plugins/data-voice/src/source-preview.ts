@@ -31,7 +31,7 @@ export function candidatePreviewKey(kind: string, params: Record<string, unknown
 
 const TYPE_LABEL: Record<string, string> = {
   local: "本地文件 / 文件夹", sqlite: "SQLite 数据库", pg: "PostgreSQL 数据库",
-  "lark-sheet": "飞书电子表格", "lark-base": "飞书多维表格", "gws-sheet": "Google 表格", demo: "示例数据",
+  "lark-sheet": "飞书电子表格", "lark-base": "飞书多维表格", "gws-sheet": "Google 表格", bq: "BigQuery 数据仓库", demo: "示例数据",
 };
 
 export async function buildCandidatePreview(kind: SourceKind, params: Record<string, string>): Promise<CandidatePreview> {
@@ -42,18 +42,28 @@ export async function buildCandidatePreview(kind: SourceKind, params: Record<str
   try {
     const adapter = getAdapter(kind);
     const refs = await adapter.listTables(cfg);
-    const slice = refs.slice(0, 12);
-    const tables: CandidatePreviewTable[] = await Promise.all(slice.map(async (ref) => {
-      const schema = await adapter.describeSchema(cfg, ref.tableId).catch(() => null);
-      const rows = await adapter.sampleRows(cfg, ref.tableId, 5).catch(() => []);
-      return {
-        tableId: ref.tableId,
-        displayName: ref.displayName || ref.tableId,
-        columns: schema ? schema.columns.map((c) => c.name).slice(0, 24) : [],
-        sampleRows: sanitizePreviewRows(rows, 5),
-      };
-    }));
-    return { key, ok: true, kind, typeLabel, totalTables: refs.length, tables, ...(refs.length > 12 ? { truncated: true } : {}), updatedAt: now };
+    const slice = refs.slice(0, 6);
+    // 限流 3 并发避免触发云端 API 限流
+    const tables: CandidatePreviewTable[] = new Array(slice.length);
+    let cur = 0;
+    const worker = async () => {
+      while (cur < slice.length) {
+        const idx = cur++;
+        const ref = slice[idx];
+        const rows = await adapter.sampleRows(cfg, ref.tableId, 5).catch(() => []);
+        const cleanRows = sanitizePreviewRows(rows, 5);
+        const schema = cleanRows.length ? null : await adapter.describeSchema(cfg, ref.tableId).catch(() => null);
+        const colNames = cleanRows.length ? Array.from(new Set(cleanRows.flatMap((r) => Object.keys(r)))) : (schema ? schema.columns.map((c) => c.name) : []);
+        tables[idx] = {
+          tableId: ref.tableId,
+          displayName: ref.displayName || ref.tableId,
+          columns: colNames.slice(0, 24),
+          sampleRows: cleanRows,
+        };
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+    return { key, ok: true, kind, typeLabel, totalTables: refs.length, tables, ...(refs.length > 6 ? { truncated: true } : {}), updatedAt: now };
   } catch (e) {
     const ex = e as { code?: string; message?: string };
     return { key, ok: false, kind, typeLabel, totalTables: 0, tables: [], error: String(ex?.message || e).slice(0, 260), ...(ex?.code ? { code: ex.code } : {}), updatedAt: now };

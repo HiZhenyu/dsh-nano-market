@@ -12,6 +12,17 @@ import { promisify } from "node:util";
 import crypto from "node:crypto";
 import net from "node:net";
 import http from "node:http";
+// \0rolldown/runtime.js
+var __defProp = Object.defineProperty;
+var __exportAll = (all, no_symbols) => {
+	let target = {};
+	for (var name in all) __defProp(target, name, {
+		get: all[name],
+		enumerable: true
+	});
+	if (!no_symbols) __defProp(target, Symbol.toStringTag, { value: "Module" });
+	return target;
+};
 // src/types.ts
 /** 领域错误：code 区分失败类型（dup-id / bad-id / bad-table / corrupt…），detail 是人类可读上下文。 */
 var DataVoiceError = class extends Error {
@@ -409,7 +420,7 @@ var DataVoiceStore = class {
 	}
 };
 // src/adapters/pg.ts
-const execFileP$5 = promisify(execFile);
+const execFileP$6 = promisify(execFile);
 const MAX_ROWS = 2e3;
 const TABLE_ID$1 = /^[A-Za-z0-9_.-]+$/;
 function findPsql() {
@@ -521,7 +532,7 @@ async function queryPg(conn, sql, mode, readOnly, timeoutMs = 3e4) {
 				"-c",
 				sql
 			];
-			const { stdout } = await execFileP$5(psql, args, {
+			const { stdout } = await execFileP$6(psql, args, {
 				env: {
 					...env,
 					PGCONNECT_TIMEOUT: "5"
@@ -679,8 +690,81 @@ const pgAdapter = {
 		return parseCsv(await runPsql(pgConnOf(cfg), "SELECT * FROM " + fullIdent(tableId) + " LIMIT " + limit)).map((r) => r);
 	}
 };
+// src/http-curl.ts
+function cfgEscape(v) {
+	return v.split("\\").join("\\\\").split("\"").join("\\\"").split("\r").join("").split("\n").join("\\n");
+}
+async function curlJson(method, url, opts) {
+	const lines = [];
+	lines.push("url = \"" + cfgEscape(url) + "\"");
+	lines.push("request = \"" + method.toUpperCase() + "\"");
+	if (!!!(opts && opts.headers && Object.keys(opts.headers).some((k) => k.toLowerCase() === "content-type"))) lines.push("header = \"Content-Type: application/json; charset=utf-8\"");
+	if (opts && opts.headers) for (const [k, v] of Object.entries(opts.headers)) lines.push("header = \"" + cfgEscape(k + ": " + v) + "\"");
+	if (opts && opts.body !== void 0) {
+		const bodyStr = typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body);
+		lines.push("data = \"" + cfgEscape(bodyStr) + "\"");
+	}
+	const conf = lines.join("\n") + "\n";
+	const raw = await new Promise((resolve, reject) => {
+		const child = spawn("curl", [
+			"--config",
+			"-",
+			"--silent",
+			"--show-error",
+			"--location",
+			"--retry",
+			"2",
+			"--retry-all-errors",
+			"--max-time",
+			String(opts && opts.timeoutSec || 25),
+			"--write-out",
+			"\n__HTTP_STATUS__%{http_code}"
+		], { stdio: [
+			"pipe",
+			"pipe",
+			"pipe"
+		] });
+		let out = "";
+		const errChunks = [];
+		child.stdout.on("data", (d) => {
+			out += d.toString("utf8");
+		});
+		child.stderr.on("data", (d) => {
+			errChunks.push(Buffer.from(d));
+		});
+		child.on("error", (e) => reject(new DataVoiceError("http-transport", "curl 启动失败: " + e.message)));
+		child.on("close", (code) => {
+			if (code !== 0) reject(new DataVoiceError("http-transport", "HTTPS 请求失败: " + Buffer.concat(errChunks).toString("utf8").slice(0, 160)));
+			else resolve(out);
+		});
+		child.stdin.write(conf);
+		child.stdin.end();
+	});
+	const idx = raw.lastIndexOf("__HTTP_STATUS__");
+	const body = idx >= 0 ? raw.slice(0, Math.max(0, idx - 1)) : raw;
+	const status = idx >= 0 ? Number(raw.slice(idx + 15).trim()) : 0;
+	let data = body;
+	try {
+		data = JSON.parse(body);
+	} catch {}
+	return {
+		status,
+		data
+	};
+}
 // src/credentials.ts
-const execFileP$4 = promisify(execFile);
+const GOOGLE_SCOPE_SHEETS = "https://www.googleapis.com/auth/spreadsheets.readonly";
+const GOOGLE_SCOPE_BQ = "https://www.googleapis.com/auth/bigquery.readonly";
+function tokenScopeText(v) {
+	return typeof v === "string" ? v : Array.isArray(v) ? v.join(" ") : "";
+}
+function scopeHasSheets(sc) {
+	return sc.includes("spreadsheets") || sc.includes("auth/drive");
+}
+function scopeHasBq(sc) {
+	return sc.includes("bigquery") || sc.includes("cloud-platform");
+}
+const execFileP$5 = promisify(execFile);
 let configuredDataDir = "";
 function configureCredentials(dataDir) {
 	configuredDataDir = dataDir;
@@ -711,6 +795,70 @@ async function writeSecretJson(filePath, data) {
 	});
 	await writeFile(filePath, JSON.stringify(data, null, 2), { mode: 384 });
 	await chmod(filePath, 384).catch(() => {});
+}
+const MAIN_GOOGLE_ID = "google-account";
+/** 统一收敛到隐藏目录下唯一的 Google OAuth 主凭据文件 google-account.json（原地更新、不再每次新建 goauth-* 文件） */
+async function mergeAndSaveMainGoogle(dataDir, patch, setActive) {
+	const hiddenDir = await ensureHiddenDir(dataDir);
+	const gdir = path.join(hiddenDir, "google");
+	const mainFile = path.join(gdir, "google-account.json");
+	let old = {};
+	try {
+		old = JSON.parse(await readFile(mainFile, "utf8"));
+	} catch {}
+	const oldScopes = Array.isArray(old.scopes) ? old.scopes.map(String) : String(old.scopes || "").split(/\s+/).filter(Boolean);
+	const addScopes = Array.isArray(patch.scopes) ? patch.scopes.map(String) : String(patch.scopes || "").split(/\s+/).filter(Boolean);
+	const mergedScopes = Array.from(/* @__PURE__ */ new Set([...oldScopes, ...addScopes]));
+	const rec = {
+		...old,
+		...patch,
+		id: MAIN_GOOGLE_ID,
+		kind: "oauth",
+		client_id: String(patch.client_id || old.client_id || ""),
+		client_secret: String(patch.client_secret || old.client_secret || ""),
+		refresh_token: String(patch.refresh_token || old.refresh_token || ""),
+		scopes: mergedScopes,
+		label: "Google 授权（" + ([mergedScopes.some((s) => s.includes("spreadsheets")) ? "表格" : "", mergedScopes.some((s) => scopeHasBq(s)) ? "BigQuery" : ""].filter(Boolean).join(" + ") || "云端服务") + "）",
+		updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+	};
+	await writeSecretJson(mainFile, rec);
+	if (setActive) await saveAuthSettings(dataDir, { googleOptionId: MAIN_GOOGLE_ID });
+	try {
+		for (const f of await readdir(gdir)) if (/^goauth-.*\.json$/.test(f)) await (await import("node:fs/promises")).unlink(path.join(gdir, f)).catch(() => {});
+	} catch {}
+	return rec;
+}
+async function migrateToSingleGoogleFile(dataDir) {
+	const hiddenDir = await ensureHiddenDir(dataDir);
+	const gdir = path.join(hiddenDir, "google");
+	try {
+		const settings = await loadAuthSettings(dataDir);
+		const files = (await readdir(gdir)).filter((f) => /^goauth-.*\.json$/.test(f));
+		if (!files.length) return;
+		let seedFile = files.find((f) => "google/" + f && settings.googleOptionId && f === settings.googleOptionId + ".json") || files[0];
+		const mergeAll = {};
+		const allScopes = [];
+		for (const f of files) try {
+			const rec = JSON.parse(await readFile(path.join(gdir, f), "utf8"));
+			if (f === seedFile) Object.assign(mergeAll, rec);
+			const sc = Array.isArray(rec.scopes) ? rec.scopes.map(String) : String(rec.scopes || "").split(/\s+/).filter(Boolean);
+			for (const s of sc) if (!allScopes.includes(s)) allScopes.push(s);
+		} catch {}
+		if (!(settings.googleOptionId ? files.some((f) => f === settings.googleOptionId + ".json") : false)) await writeSecretJson(path.join(gdir, "google-account.json"), {
+			...mergeAll,
+			id: MAIN_GOOGLE_ID,
+			kind: "oauth",
+			scopes: allScopes
+		});
+		else {
+			await mergeAndSaveMainGoogle(dataDir, {
+				...mergeAll,
+				scopes: allScopes
+			}, true);
+			return;
+		}
+		for (const f of files) await (await import("node:fs/promises")).unlink(path.join(gdir, f)).catch(() => {});
+	} catch {}
 }
 function maskSecret(v) {
 	const s = String(v || "").trim();
@@ -889,7 +1037,7 @@ let cachedProfiles = null;
 async function listLarkProfiles(force = false) {
 	if (!force && cachedProfiles && Date.now() - cachedProfiles.at < 2e4) return cachedProfiles.list;
 	try {
-		const { stdout } = await execFileP$4("lark-cli", ["profile", "list"], {
+		const { stdout } = await execFileP$5("lark-cli", ["profile", "list"], {
 			timeout: 1e4,
 			maxBuffer: 4194304
 		});
@@ -940,12 +1088,12 @@ async function discoverCredentials(dataDir, force = false) {
 				const sc = rec.scopes ? Array.isArray(rec.scopes) ? rec.scopes.join(" ") : String(rec.scopes) : "";
 				google.push({
 					id,
-					label: String(rec.label || "插件内 Google OAuth"),
+					label: id === "google-account" ? "我的 Google 账号授权" + (sc.includes("spreadsheets") || scopeHasBq(sc) ? " · " + (sc.includes("spreadsheets") ? "表格" : "") + (scopeHasBq(sc) ? (sc.includes("spreadsheets") ? " + " : "") + "BigQuery" : "") : "") : String(rec.label || "插件内 Google OAuth"),
 					category: "hidden-oauth",
-					categoryLabel: "插件凭据库 · OAuth",
-					sourceDetail: "插件隐藏目录 · 自动刷新 token",
+					categoryLabel: "插件凭据库 · 统一 Google 凭据",
+					sourceDetail: "插件隐藏目录 · 原地更新单文件 · 自动刷新 token",
 					scopes: sc || void 0,
-					hasSheetsScope: sc ? sc.includes("spreadsheets") : void 0
+					hasSheetsScope: sc ? scopeHasSheets(sc) : void 0
 				});
 			} else if (rec.kind === "oauth-client" || rec.client_id && rec.client_secret && !rec.refresh_token) google.push({
 				id,
@@ -1106,7 +1254,7 @@ async function discoverCredentials(dataDir, force = false) {
 	if (!activeFeishuId) activeFeishuId = feishu.find((f) => f.category === "lark-profile" && f.label.includes("当前 lark-cli 默认"))?.id || feishu.find((f) => f.category === "lark-profile")?.id || "";
 	let activeGoogleId = settings.googleOptionId && google.some((g) => g.id === settings.googleOptionId) ? settings.googleOptionId : "";
 	if (!activeGoogleId) {
-		const hiddenSheets = google.find((g) => g.hasSheetsScope === true && g.category.startsWith("hidden"));
+		const hiddenSheets = google.find((g) => g.id === "google-account") || google.find((g) => g.hasSheetsScope === true && g.category.startsWith("hidden"));
 		activeGoogleId = hiddenSheets ? hiddenSheets.id : google.find((g) => g.category === "gws-file")?.id || "";
 	}
 	let googleOAuthClient = null;
@@ -1306,11 +1454,10 @@ async function getGoogleAccessToken(dataDir, optionId) {
 		const cached = tokenCache.get("g:" + auth.optionId);
 		if (cached && cached.expiresAt > Date.now() + 3e4) return {
 			accessToken: cached.accessToken,
-			scope: cached.scope || cached.accessToken ? cached.scope : void 0,
+			scope: cached.scope,
 			modeLabel: "OAuth"
 		};
-		const resp = await fetch("https://oauth2.googleapis.com/token", {
-			method: "POST",
+		const cr = await curlJson("POST", "https://oauth2.googleapis.com/token", {
 			headers: { "Content-Type": "application/x-www-form-urlencoded" },
 			body: new URLSearchParams({
 				grant_type: "refresh_token",
@@ -1318,10 +1465,13 @@ async function getGoogleAccessToken(dataDir, optionId) {
 				client_secret: auth.clientSecret,
 				refresh_token: auth.refreshToken
 			}).toString(),
-			signal: AbortSignal.timeout(15e3)
+			timeoutSec: 20
 		});
-		const j = await resp.json().catch(() => ({}));
-		if (!resp.ok || !j.access_token) throw new DataVoiceError("gws-auth", "Google refresh_token 换取 access_token 失败（HTTP " + resp.status + "）：" + String(j.error_description || j.error || "").slice(0, 120) + "。请在「凭据设置」重新授权 Google Sheets。");
+		const j = cr.data || {};
+		if (cr.status < 200 || cr.status >= 300 || !j.access_token) {
+			const errMsg = typeof j.error === "object" && j.error ? j.error.message || JSON.stringify(j.error) : j.error_description || j.error || "";
+			throw new DataVoiceError("gws-auth", "Google refresh_token 换取 access_token 失败（HTTP " + cr.status + "）：" + String(errMsg).slice(0, 140) + "。请重新授权 Google 凭据。");
+		}
 		const expiresAt = Date.now() + Number(j.expires_in || 3600) * 1e3;
 		tokenCache.set("g:" + auth.optionId, {
 			accessToken: j.access_token,
@@ -1357,17 +1507,16 @@ async function getGoogleAccessToken(dataDir, optionId) {
 		})).toString("base64url");
 		const sig = crypto.sign("RSA-SHA256", Buffer.from(header + "." + claim), auth.privateKey.replace(/\\n/g, "\n")).toString("base64url");
 		const assertion = header + "." + claim + "." + sig;
-		const resp = await fetch("https://oauth2.googleapis.com/token", {
-			method: "POST",
+		const cr = await curlJson("POST", "https://oauth2.googleapis.com/token", {
 			headers: { "Content-Type": "application/x-www-form-urlencoded" },
 			body: new URLSearchParams({
 				grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
 				assertion
 			}).toString(),
-			signal: AbortSignal.timeout(15e3)
+			timeoutSec: 20
 		});
-		const j = await resp.json().catch(() => ({}));
-		if (!resp.ok || !j.access_token) throw new DataVoiceError("gws-auth", "服务账号换取 token 失败：" + String(j.error_description || j.error || "").slice(0, 140));
+		const j = cr.data || {};
+		if (cr.status < 200 || cr.status >= 300 || !j.access_token) throw new DataVoiceError("gws-auth", "服务账号换取 token 失败：" + String(j.error_description || j.error || "").slice(0, 140));
 		tokenCache.set("g:sa:" + auth.clientEmail, {
 			accessToken: j.access_token,
 			expiresAt: Date.now() + 35e5,
@@ -1380,6 +1529,21 @@ async function getGoogleAccessToken(dataDir, optionId) {
 		};
 	}
 	return { modeLabel: "未配置" };
+}
+async function exchangeGoogleCode(clientId, clientSecret, code, redirectUri) {
+	const cr = await curlJson("POST", "https://oauth2.googleapis.com/token", {
+		headers: { "Content-Type": "application/x-www-form-urlencoded" },
+		body: new URLSearchParams({
+			code,
+			client_id: clientId,
+			client_secret: clientSecret,
+			redirect_uri: redirectUri,
+			grant_type: "authorization_code"
+		}).toString(),
+		timeoutSec: 20
+	});
+	if (cr.status < 200 || cr.status >= 300 || !(cr.data && cr.data.access_token)) throw new DataVoiceError("gws-auth", "换取 Google token 失败：" + String(cr.data && (cr.data.error_description || cr.data.error) || "HTTP " + cr.status).slice(0, 140));
+	return cr.data;
 }
 async function getFeishuTenantToken(appId, appSecret, brand = "feishu") {
 	const ck = appId + ":" + brand;
@@ -1433,7 +1597,7 @@ async function feishuDirectApi(appId, appSecret, brand, method, apiPath, params,
 	return j.data !== void 0 ? j.data : j;
 }
 // src/adapters/remote-links.ts
-const execFileP$3 = promisify(execFile);
+const execFileP$4 = promisify(execFile);
 function findCli(name, envVar) {
 	const cands = [];
 	if (envVar && process.env[envVar]) cands.push(process.env[envVar]);
@@ -1447,7 +1611,7 @@ function findCli(name, envVar) {
 }
 async function runCliJson(cli, args, timeoutMs = 3e4) {
 	try {
-		const { stdout } = await execFileP$3(cli, args, {
+		const { stdout } = await execFileP$4(cli, args, {
 			timeout: timeoutMs,
 			maxBuffer: 33554432
 		});
@@ -2695,19 +2859,428 @@ const sqliteAdapter = {
 		});
 	}
 };
+// src/adapters/bq.ts
+const execFileP$3 = promisify(execFile);
+function safeIdent(s, label) {
+	const v = String(s || "").trim();
+	if (!/^[A-Za-z0-9_]+$/.test(v)) throw new DataVoiceError("bad-table", label + " 标识符不合法: " + v.slice(0, 60));
+	return v;
+}
+function parseBqTableId(tableId) {
+	const parts = String(tableId || "").split(".");
+	if (parts.length !== 2) throw new DataVoiceError("bad-table", "BigQuery 表 ID 应为 dataset.table 格式: " + String(tableId).slice(0, 80));
+	return {
+		ds: safeIdent(parts[0], "dataset"),
+		tbl: safeIdent(parts[1], "table")
+	};
+}
+function findBqCli() {
+	const cands = [];
+	if (process.env.DATAVOICE_BQ_CLI) cands.push(process.env.DATAVOICE_BQ_CLI);
+	for (const d of String(process.env.PATH || "").split(path.delimiter).filter(Boolean)) cands.push(path.join(d, "bq"));
+	cands.push("/usr/local/bin/bq", path.join(homedir(), ".local/bin/bq"), "/opt/homebrew/bin/bq");
+	for (const c of cands) try {
+		accessSync(c, constants.X_OK);
+		return c;
+	} catch {}
+	return null;
+}
+let gcloudProjectCache = null;
+async function gcloudDefaultProject() {
+	if (gcloudProjectCache && Date.now() - gcloudProjectCache.at < 6e4) return gcloudProjectCache.val;
+	try {
+		const { stdout } = await execFileP$3("gcloud", [
+			"config",
+			"get-value",
+			"project"
+		], { timeout: 8e3 });
+		const v = String(stdout || "").trim();
+		if (v && v !== "(unset)") {
+			gcloudProjectCache = {
+				at: Date.now(),
+				val: v
+			};
+			return v;
+		}
+	} catch {}
+	return "";
+}
+async function defaultProjectId() {
+	const env = readShellEnv();
+	const fromEnv = String(env.vars.GOOGLE_CLOUD_PROJECT || env.vars.GCLOUD_PROJECT || "").trim();
+	if (fromEnv) return fromEnv;
+	return gcloudDefaultProject();
+}
+async function getBqTokenCandidates() {
+	const out = [];
+	const dataDir = getCredentialsDataDir();
+	const [tk, ad] = await Promise.all([getGoogleAccessToken(dataDir).catch(() => null), getGoogleAccessToken(dataDir, "gcloud-adc:default").catch(() => null)]);
+	const sc1 = tokenScopeText(tk && tk.scope);
+	if (tk && tk.accessToken && (!sc1 || scopeHasBq(sc1))) out.push({
+		accessToken: tk.accessToken,
+		sourceLabel: "Google 统一授权",
+		scope: sc1
+	});
+	const sc2 = tokenScopeText(ad && ad.scope) || "https://www.googleapis.com/auth/cloud-platform";
+	if (ad && ad.accessToken && scopeHasBq(sc2) && !out.some((x) => x.accessToken === ad.accessToken)) out.push({
+		accessToken: ad.accessToken,
+		sourceLabel: "gcloud ADC 登录态（免重复认证）",
+		scope: sc2
+	});
+	return out;
+}
+let lastGoodCandIdx = 0;
+async function bqRestRequest(method, pathAndQuery, body) {
+	const cands = await getBqTokenCandidates();
+	let lastErr = null;
+	const order = cands.length > 1 && lastGoodCandIdx === 1 ? [1, 0] : cands.map((_, i) => i);
+	for (const idx of order) {
+		const c = cands[idx];
+		if (!c) continue;
+		try {
+			const r = await curlJson(method, "https://bigquery.googleapis.com/bigquery/v2" + pathAndQuery, {
+				headers: { Authorization: "Bearer " + c.accessToken },
+				...body !== void 0 ? { body } : {},
+				timeoutSec: 25
+			});
+			if (r.status >= 200 && r.status < 300) {
+				lastGoodCandIdx = idx === 1 ? 1 : 0;
+				return r.data;
+			}
+			const msg = String(r.data && r.data.error && r.data.error.message || "").slice(0, 160);
+			lastErr = new DataVoiceError(r.status === 401 || r.status === 403 ? "bq-auth" : "bq-api", "BigQuery 接口返回 HTTP " + r.status + (msg ? ": " + msg : ""));
+			if (r.status !== 401 && r.status !== 403) throw lastErr;
+		} catch (e) {
+			lastErr = e;
+			if (!(e instanceof DataVoiceError && e.code === "http-transport")) throw e;
+		}
+	}
+	if (lastErr) throw lastErr;
+	throw new DataVoiceError("bq-auth", "BigQuery 暂无可用访问令牌（可复用 gcloud 登录态或点击一键授权 BigQuery）");
+}
+async function resolveProjectId(cfg) {
+	const p = String(cfg.params?.projectId || cfg.params?.project || "").trim();
+	if (p) return safeIdentProject(p);
+	const dp = await defaultProjectId();
+	if (dp) return dp;
+	throw new DataVoiceError("bad-params", "请填写 BigQuery 项目 ID（projectId）");
+}
+function safeIdentProject(p) {
+	if (!/^[A-Za-z0-9:-]+$/.test(p)) throw new DataVoiceError("bad-params", "项目 ID 格式不正确: " + p.slice(0, 60));
+	return p;
+}
+let bqProjectsCache = {
+	at: 0,
+	list: []
+};
+async function inspectBqAccess() {
+	const dp = await defaultProjectId();
+	let readyNow = false;
+	let authModeLabel = "";
+	const cands = await getBqTokenCandidates();
+	for (const idx of [0, 1]) {
+		const c = cands[idx === 0 ? 0 : 1] || cands[0];
+		if (!c || !c.accessToken) continue;
+		try {
+			const r = await curlJson("GET", "https://bigquery.googleapis.com/bigquery/v2" + (dp ? "/projects/" + encodeURIComponent(dp) + "/datasets?maxResults=1" : "/projects/sjsj-385106/datasets?maxResults=1"), {
+				headers: { Authorization: "Bearer " + c.accessToken },
+				timeoutSec: 8
+			});
+			if (r.status >= 200 && r.status < 300) {
+				readyNow = true;
+				authModeLabel = c.sourceLabel;
+				break;
+			}
+			if (!dp) continue;
+		} catch {}
+	}
+	if (!readyNow && findBqCli()) try {
+		const { stdout } = await execFileP$3("gcloud", [
+			"auth",
+			"list",
+			"--filter=status:ACTIVE",
+			"--format=value(account)"
+		], { timeout: 8e3 });
+		if (String(stdout || "").trim()) {
+			readyNow = true;
+			authModeLabel = "gcloud 已登录账号（bq CLI）";
+		}
+	} catch {}
+	if (Date.now() - bqProjectsCache.at > 6e4) for (const c of cands) try {
+		const r = await curlJson("GET", "https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE&pageSize=50", {
+			headers: { Authorization: "Bearer " + c.accessToken },
+			timeoutSec: 6
+		});
+		if (r.status >= 200 && r.status < 300 && r.data && Array.isArray(r.data.projects)) {
+			bqProjectsCache = {
+				at: Date.now(),
+				list: r.data.projects.map((p) => String(p.projectId || "")).filter(Boolean)
+			};
+			break;
+		}
+	} catch {}
+	const projects = Array.from(new Set([dp, ...bqProjectsCache.list].filter(Boolean)));
+	return {
+		readyNow,
+		authModeLabel: authModeLabel || "需授权 BigQuery 读取权限",
+		defaultProject: dp,
+		projects
+	};
+}
+function clearBqCache() {
+	lastGoodCandIdx = 0;
+}
+function mapBqType(t) {
+	const u = String(t || "").toUpperCase();
+	if (u === "INT64" || u === "INTEGER") return "int";
+	if (u === "FLOAT64" || u === "FLOAT" || u === "NUMERIC" || u === "BIGNUMERIC") return "float";
+	if (u === "BOOL" || u === "BOOLEAN") return "bool";
+	if (u === "DATE" || u === "DATETIME" || u === "TIMESTAMP" || u === "TIME") return "date";
+	return "string";
+}
+function unwrapCell(v) {
+	if (v === null || v === void 0) return null;
+	if (typeof v === "object") {
+		const o = v;
+		if (Array.isArray(o.f)) return JSON.stringify(o.f.map((x) => x && typeof x === "object" && "v" in x ? unwrapCell(x.v) : x));
+		return JSON.stringify(v);
+	}
+	return v;
+}
+const tableMetaCache = /* @__PURE__ */ new Map();
+const dataSampleCache = /* @__PURE__ */ new Map();
+async function getTableMetaCached(p, ds, tbl) {
+	const ck = p + ":" + ds + "." + tbl;
+	const hit = tableMetaCache.get(ck);
+	if (hit && Date.now() - hit.at < 6e4) return hit.info;
+	const info = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets/" + ds + "/tables/" + tbl);
+	tableMetaCache.set(ck, {
+		at: Date.now(),
+		info
+	});
+	return info;
+}
+async function restSample(cfg, ds, tbl, limit) {
+	const p = await resolveProjectId(cfg);
+	const ck = p + ":" + ds + "." + tbl + ":" + limit;
+	const hit = dataSampleCache.get(ck);
+	if (hit && Date.now() - hit.at < 1e4) return {
+		rows: hit.rows,
+		fields: hit.fields
+	};
+	const info = await getTableMetaCached(p, ds, tbl);
+	const fields = (info.schema && Array.isArray(info.schema.fields) ? info.schema.fields : []).map((f) => ({
+		name: String(f.name),
+		type: String(f.type || "STRING"),
+		mode: f.mode
+	}));
+	const d = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets/" + ds + "/tables/" + tbl + "/data?maxResults=" + limit);
+	const rows = (Array.isArray(d.rows) ? d.rows : []).map((r) => {
+		const o = {};
+		fields.forEach((f) => {
+			const idx = fields.indexOf(f);
+			o[f.name] = r && Array.isArray(r.f) && r.f[idx] ? unwrapCell(r.f[idx].v) : null;
+		});
+		return o;
+	});
+	dataSampleCache.set(ck, {
+		at: Date.now(),
+		rows,
+		fields
+	});
+	return {
+		rows,
+		fields
+	};
+}
+async function describeOnlySchema(cfg, ds, tbl) {
+	const info = await getTableMetaCached(await resolveProjectId(cfg), ds, tbl);
+	return (info.schema && Array.isArray(info.schema.fields) ? info.schema.fields : []).map((f) => ({
+		name: String(f.name),
+		type: String(f.type || "STRING"),
+		mode: f.mode
+	}));
+}
+async function cliSample(cfg, ds, tbl, limit) {
+	const cli = findBqCli();
+	if (!cli) throw new DataVoiceError("bq-missing", "未找到 bq CLI，且当前 Google 凭据无 BigQuery 权限——请点「一键授权 BigQuery」");
+	const p = await resolveProjectId(cfg);
+	const n = Math.max(1, Math.min(500, limit));
+	const sql = "SELECT * FROM `" + p + "." + ds + "." + tbl + "` LIMIT " + n;
+	const r = await execFileP$3(cli, [
+		"query",
+		"--project_id=" + p,
+		"--nouse_legacy_sql",
+		"--format=json",
+		"--max_rows=" + n,
+		"--maximum_bytes_billed=10737418240",
+		sql
+	], {
+		timeout: 6e4,
+		maxBuffer: 33554432
+	});
+	const arr = JSON.parse(r.stdout || "[]");
+	return Array.isArray(arr) ? arr : [];
+}
 // src/adapters/contract.ts
 const REGISTRY = {
 	demo: demoAdapter,
 	local: localAdapter,
 	sqlite: sqliteAdapter,
 	pg: pgAdapter,
+	bq: {
+		kind: "bq",
+		auth: "cli-login",
+		prerequisites: [],
+		async listTables(cfg) {
+			const p = await resolveProjectId(cfg);
+			const dsFilter = cfg.params && cfg.params.dataset ? safeIdent(cfg.params.dataset, "dataset") : "";
+			try {
+				const dsResp = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets?maxResults=200");
+				const dss = (Array.isArray(dsResp.datasets) ? dsResp.datasets : []).map((d) => safeIdent(d.datasetReference.datasetId, "dataset"));
+				const targets = (dsFilter ? dss.filter((d) => d === dsFilter) : dss).slice(0, 40);
+				const out = [];
+				let cursor = 0;
+				const worker = async () => {
+					while (cursor < targets.length && out.length < 300) {
+						const ds = targets[cursor++];
+						try {
+							const tr = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets/" + ds + "/tables?maxResults=1000");
+							for (const t of Array.isArray(tr.tables) ? tr.tables : []) {
+								const type = String(t.type || "TABLE");
+								if (type !== "TABLE" && type !== "VIEW" && type !== "MATERIALIZED_VIEW") continue;
+								const tid = safeIdent(t.tableReference.tableId, "table");
+								out.push({
+									sourceId: cfg.id,
+									tableId: ds + "." + tid,
+									displayName: ds + "." + tid,
+									tags: dsFilter ? [] : [ds]
+								});
+							}
+						} catch {}
+					}
+				};
+				await Promise.all([
+					worker(),
+					worker(),
+					worker(),
+					worker(),
+					worker(),
+					worker()
+				]);
+				if (out.length) return out;
+			} catch (e) {
+				if (e instanceof DataVoiceError && e.code === "bq-auth") {} else if (!(e instanceof DataVoiceError && e.code === "http-transport")) throw e;
+			}
+			const cli = findBqCli();
+			if (!cli) throw new DataVoiceError("bq-auth", "BigQuery 暂无可用读取权限。请在右侧点击「一键授权 BigQuery」完成一次 Google 授权，或先执行 gcloud auth application-default login 登录。");
+			const dsOut = await execFileP$3(cli, [
+				"ls",
+				"--project_id=" + p,
+				"--format=json",
+				"--max_results=40"
+			], {
+				timeout: 6e4,
+				maxBuffer: 16777216
+			});
+			const dsList = JSON.parse(dsOut.stdout || "[]");
+			const out = [];
+			for (const d of Array.isArray(dsList) ? dsList.slice(0, 20) : []) {
+				const ds = safeIdent(d.datasetReference && d.datasetReference.datasetId, "dataset");
+				if (dsFilter && ds !== dsFilter) continue;
+				try {
+					const tOut = await execFileP$3(cli, [
+						"ls",
+						"--project_id=" + p,
+						"--format=json",
+						"--max_results=200",
+						ds
+					], {
+						timeout: 6e4,
+						maxBuffer: 16777216
+					});
+					const tList = JSON.parse(tOut.stdout || "[]");
+					for (const t of Array.isArray(tList) ? tList : []) {
+						const tid = safeIdent(t.tableReference && t.tableReference.tableId, "table");
+						out.push({
+							sourceId: cfg.id,
+							tableId: ds + "." + tid,
+							displayName: ds + "." + tid,
+							tags: dsFilter ? [] : [ds]
+						});
+					}
+				} catch {}
+				if (out.length >= 300) break;
+			}
+			if (!out.length && dsFilter) return [];
+			return out;
+		},
+		async describeSchema(cfg, tableId) {
+			const { ds, tbl } = parseBqTableId(tableId);
+			const probedAt = (/* @__PURE__ */ new Date()).toISOString();
+			try {
+				const fields = await describeOnlySchema(cfg, ds, tbl);
+				const rows = [];
+				return {
+					columns: fields.map((f) => {
+						const vals = rows.map((r) => r[f.name]).filter((v) => v !== null && v !== void 0 && v !== "");
+						return {
+							name: f.name,
+							type: mapBqType(f.type),
+							nullable: f.mode !== "REQUIRED" || vals.length < rows.length,
+							...vals.length ? { sample: String(vals[0]).slice(0, 80) } : {}
+						};
+					}),
+					probedAt
+				};
+			} catch {}
+			const cli = findBqCli();
+			if (!cli) return {
+				columns: [],
+				probedAt
+			};
+			const p = await resolveProjectId(cfg);
+			const { stdout } = await execFileP$3(cli, [
+				"show",
+				"--format=json",
+				p + ":" + ds + "." + tbl
+			], {
+				timeout: 6e4,
+				maxBuffer: 16777216
+			});
+			const info = JSON.parse(stdout || "{}");
+			const rows = await cliSample(cfg, ds, tbl, 5).catch(() => []);
+			return {
+				columns: (info.schema && Array.isArray(info.schema.fields) ? info.schema.fields : []).map((f) => {
+					const vals = rows.map((r) => r[f.name]).filter((v) => v !== null && v !== void 0 && v !== "");
+					return {
+						name: f.name,
+						type: mapBqType(f.type),
+						nullable: f.mode !== "REQUIRED" || vals.length < rows.length,
+						...vals.length ? { sample: String(vals[0]).slice(0, 80) } : {}
+					};
+				}),
+				probedAt
+			};
+		},
+		async sampleRows(cfg, tableId, n) {
+			if (!Number.isFinite(n) || n <= 0) return [];
+			const { ds, tbl } = parseBqTableId(tableId);
+			const limit = Math.min(500, Math.trunc(n));
+			try {
+				const { rows } = await restSample(cfg, ds, tbl, limit);
+				if (rows.length) return rows;
+			} catch {}
+			return cliSample(cfg, ds, tbl, limit);
+		}
+	},
 	"lark-base": larkBaseAdapter,
 	"lark-sheet": larkSheetAdapter,
 	"gws-sheet": gwsSheetAdapter
 };
 function getAdapter(kind) {
 	const a = REGISTRY[kind];
-	if (!a) throw new DataVoiceError("not-supported", "源类型 " + kind + " 暂未实现（支持 demo/local/sqlite/pg/lark-base/lark-sheet/gws-sheet）");
+	if (!a) throw new DataVoiceError("not-supported", "源类型 " + kind + " 暂未实现（支持 demo/local/sqlite/pg/bq/lark-base/lark-sheet/gws-sheet）");
 	return a;
 }
 // src/preview-cache.ts
@@ -3926,6 +4499,10 @@ function createFeishuSetup(deps) {
 	};
 }
 // src/source-preview.ts
+var source_preview_exports = /* @__PURE__ */ __exportAll({
+	buildCandidatePreview: () => buildCandidatePreview,
+	candidatePreviewKey: () => candidatePreviewKey
+});
 function candidatePreviewKey(kind, params) {
 	const keys = Object.keys(params || {}).sort();
 	const sorted = {};
@@ -3942,6 +4519,7 @@ const TYPE_LABEL = {
 	"lark-sheet": "飞书电子表格",
 	"lark-base": "飞书多维表格",
 	"gws-sheet": "Google 表格",
+	bq: "BigQuery 数据仓库",
 	demo: "示例数据"
 };
 async function buildCandidatePreview(kind, params) {
@@ -3960,17 +4538,29 @@ async function buildCandidatePreview(kind, params) {
 	try {
 		const adapter = getAdapter(kind);
 		const refs = await adapter.listTables(cfg);
-		const slice = refs.slice(0, 12);
-		const tables = await Promise.all(slice.map(async (ref) => {
-			const schema = await adapter.describeSchema(cfg, ref.tableId).catch(() => null);
-			const rows = await adapter.sampleRows(cfg, ref.tableId, 5).catch(() => []);
-			return {
-				tableId: ref.tableId,
-				displayName: ref.displayName || ref.tableId,
-				columns: schema ? schema.columns.map((c) => c.name).slice(0, 24) : [],
-				sampleRows: sanitizePreviewRows(rows, 5)
-			};
-		}));
+		const slice = refs.slice(0, 6);
+		const tables = new Array(slice.length);
+		let cur = 0;
+		const worker = async () => {
+			while (cur < slice.length) {
+				const idx = cur++;
+				const ref = slice[idx];
+				const cleanRows = sanitizePreviewRows(await adapter.sampleRows(cfg, ref.tableId, 5).catch(() => []), 5);
+				const schema = cleanRows.length ? null : await adapter.describeSchema(cfg, ref.tableId).catch(() => null);
+				const colNames = cleanRows.length ? Array.from(new Set(cleanRows.flatMap((r) => Object.keys(r)))) : schema ? schema.columns.map((c) => c.name) : [];
+				tables[idx] = {
+					tableId: ref.tableId,
+					displayName: ref.displayName || ref.tableId,
+					columns: colNames.slice(0, 24),
+					sampleRows: cleanRows
+				};
+			}
+		};
+		await Promise.all([
+			worker(),
+			worker(),
+			worker()
+		]);
 		return {
 			key,
 			ok: true,
@@ -3978,7 +4568,7 @@ async function buildCandidatePreview(kind, params) {
 			typeLabel,
 			totalTables: refs.length,
 			tables,
-			...refs.length > 12 ? { truncated: true } : {},
+			...refs.length > 6 ? { truncated: true } : {},
 			updatedAt: now
 		};
 	} catch (e) {
@@ -4008,8 +4598,13 @@ function createCredentialController(deps) {
 	let pendingResolveUrl = "";
 	let running = false;
 	let pendingAction = null;
-	const buildAndPublish = async () => {
-		const d = await discoverCredentials(deps.dataDir, false);
+	let migratedOnce = false;
+	let lastBqInfo;
+	let lastDiscovery = null;
+	let bqProbeInflight = false;
+	const emitSnapshot = async () => {
+		if (!lastDiscovery) return;
+		const d = lastDiscovery;
 		const snap = {
 			hiddenDir: d.hiddenDir,
 			updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -4033,9 +4628,32 @@ function createCredentialController(deps) {
 				hasLarkCli: d.hasLarkCli,
 				hasGwsCli: d.hasGwsCli
 			},
+			...lastBqInfo ? { bq: lastBqInfo } : {},
 			...oauthFlow.status !== "idle" ? { oauthFlow } : {}
 		};
 		await deps.publish(snap);
+	};
+	const refreshBqInfoBg = async () => {
+		if (bqProbeInflight) return;
+		bqProbeInflight = true;
+		try {
+			const info = await inspectBqAccess().catch(() => null);
+			if (info) {
+				lastBqInfo = info;
+				await emitSnapshot();
+			}
+		} finally {
+			bqProbeInflight = false;
+		}
+	};
+	const buildAndPublish = async () => {
+		if (!migratedOnce) {
+			migratedOnce = true;
+			await migrateToSingleGoogleFile(deps.dataDir).catch(() => {});
+		}
+		lastDiscovery = await discoverCredentials(deps.dataDir, false);
+		await emitSnapshot();
+		refreshBqInfoBg();
 	};
 	const testFeishuOption = async (optionId) => {
 		try {
@@ -4156,6 +4774,7 @@ function createCredentialController(deps) {
 			const optionId = String(cmd.optionId || "");
 			await saveAuthSettings(dir, platform === "feishu" ? { feishuOptionId: optionId } : { googleOptionId: optionId });
 			clearTokenCaches();
+			clearBqCache();
 			await buildAndPublish();
 			testAndPublish(platform, optionId).catch(() => {});
 			await deps.onCredentialChanged(platform).catch(() => {});
@@ -4176,6 +4795,7 @@ function createCredentialController(deps) {
 			});
 			await saveAuthSettings(dir, { feishuOptionId: id });
 			clearTokenCaches();
+			clearBqCache();
 			await buildAndPublish();
 			testAndPublish("feishu", id).catch(() => {});
 			await deps.onCredentialChanged("feishu");
@@ -4219,6 +4839,7 @@ function createCredentialController(deps) {
 			await writeSecretJson(path.join(getHiddenCredDir(dir), "google", id + ".json"), rec);
 			await saveAuthSettings(dir, { googleOptionId: id });
 			clearTokenCaches();
+			clearBqCache();
 			await buildAndPublish();
 			testAndPublish("google", id).catch(() => {});
 			await deps.onCredentialChanged("google");
@@ -4293,6 +4914,7 @@ function createCredentialController(deps) {
 				await saveAuthSettings(dir, { googleOptionId: id });
 			}
 			clearTokenCaches();
+			clearBqCache();
 			await buildAndPublish();
 			testAndPublish(platform, id).catch(() => {});
 			await deps.onCredentialChanged(platform);
@@ -4347,12 +4969,23 @@ function createCredentialController(deps) {
 				return;
 			}
 			pendingResolveUrl = String(cmd.urlToResolve || "").trim();
-			await runLoopbackOAuth(clientId, clientSecret, String(cmd.label || "Google Sheets 账号授权"), dir);
+			const purpose = cmd.purpose === "bigquery" ? "bigquery" : "sheets";
+			let finalScopes = (Array.isArray(cmd.scopes) && cmd.scopes.length ? cmd.scopes.map((x) => String(x)) : purpose === "bigquery" ? [GOOGLE_SCOPE_BQ] : [GOOGLE_SCOPE_SHEETS]).slice();
+			if (cmd.keepExistingScopes !== false) try {
+				const mainFile = path.join(getHiddenCredDir(dir), "google", "google-account.json");
+				if (existsSync(mainFile)) {
+					const rec = JSON.parse(await readFile(mainFile, "utf8"));
+					const ex = Array.isArray(rec.scopes) ? rec.scopes.map(String) : [];
+					for (const s2 of ex) if (!finalScopes.includes(s2)) finalScopes.push(s2);
+				}
+			} catch {}
+			const labelAuto = purpose === "bigquery" ? "Google 授权（BigQuery）" : String(cmd.label || "Google Sheets 账号授权");
+			await runLoopbackOAuth(clientId, clientSecret, labelAuto, dir, finalScopes, purpose);
 			return;
 		}
 	};
-	const runLoopbackOAuth = async (clientId, clientSecret, label, dir) => {
-		const scope = "https://www.googleapis.com/auth/spreadsheets.readonly";
+	const runLoopbackOAuth = async (clientId, clientSecret, label, dir, scopeList, purpose) => {
+		const scope = scopeList.join(" ");
 		const stateParam = crypto.randomBytes(16).toString("hex");
 		let redirectUri = "";
 		const server = http.createServer();
@@ -4400,24 +5033,15 @@ function createCredentialController(deps) {
 							finish();
 							return;
 						}
-						const tkResp = await fetch("https://oauth2.googleapis.com/token", {
-							method: "POST",
-							headers: { "Content-Type": "application/x-www-form-urlencoded" },
-							body: new URLSearchParams({
-								code,
-								client_id: clientId,
-								client_secret: clientSecret,
-								redirect_uri: redirectUri,
-								grant_type: "authorization_code"
-							}).toString(),
-							signal: AbortSignal.timeout(15e3)
-						});
-						const tk = await tkResp.json().catch(() => ({}));
-						clearTimeout(timer);
-						if (!tkResp.ok || !tk.access_token) {
+						let tk;
+						try {
+							tk = await exchangeGoogleCode(clientId, clientSecret, code, redirectUri);
+						} catch (e) {
+							clearTimeout(timer);
 							oauthFlow = {
 								status: "error",
-								message: "换取 Google token 失败：" + String(tk.error_description || tk.error || "HTTP " + tkResp.status).slice(0, 140)
+								message: String(e?.message || e).slice(0, 160),
+								purpose
 							};
 							await buildAndPublish();
 							res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -4425,30 +5049,30 @@ function createCredentialController(deps) {
 							finish();
 							return;
 						}
-						const id = makeId("goauth");
-						const scopes = String(tk.scope || scope).split(/\s+/).filter(Boolean);
-						await writeSecretJson(path.join(getHiddenCredDir(dir), "google", id + ".json"), {
-							id,
-							kind: "oauth",
-							label,
+						clearTimeout(timer);
+						const id = MAIN_GOOGLE_ID;
+						const scopes = String(tk.scope || scope).split(" ").join(" ").split(" ").filter(Boolean);
+						const extraSc = String(tk.scope || "").split(" ").filter(Boolean);
+						const merged = Array.from(/* @__PURE__ */ new Set([...scopes, ...extraSc]));
+						await mergeAndSaveMainGoogle(dir, {
 							client_id: clientId,
 							client_secret: clientSecret,
-							refresh_token: tk.refresh_token || "",
+							...tk.refresh_token ? { refresh_token: tk.refresh_token } : {},
 							access_token: tk.access_token,
 							expiry_date: Date.now() + Number(tk.expires_in || 3600) * 1e3,
-							scopes,
-							createdAt: (/* @__PURE__ */ new Date()).toISOString()
-						});
-						if (tk.refresh_token) await saveAuthSettings(dir, { googleOptionId: id });
+							scopes: merged
+						}, true);
 						clearTokenCaches();
+						clearBqCache();
 						testResults[id] = {
-							ok: scopes.some((s) => s.includes("spreadsheets")),
-							message: "✓ Google 授权成功，含表格只读权限，refresh_token 已存入隐藏目录",
+							ok: true,
+							message: "✓ Google 授权成功（权限合并保存到隐藏目录单一文件，自动续期）",
 							checkedAt: (/* @__PURE__ */ new Date()).toISOString()
 						};
 						oauthFlow = {
 							status: "success",
-							message: "Google 授权成功！凭据已保存到隐藏目录并设为当前 Google 凭据，正在自动读取表格…"
+							purpose,
+							message: "Google 授权成功！凭据已原地保存到隐藏目录单一文件，正在自动读取…"
 						};
 						await buildAndPublish();
 						res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -4489,7 +5113,7 @@ function createCredentialController(deps) {
 		if (!await tryListen(19876)) await tryListen(0);
 		const addr = server.address();
 		redirectUri = "http://127.0.0.1:" + (typeof addr === "object" && addr ? addr.port : 0) + "/oauth2callback";
-		const authUrl = "https://accounts.google.com/o/oauth2/v2/auth?client_id=" + encodeURIComponent(clientId) + "&redirect_uri=" + encodeURIComponent(redirectUri) + "&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fspreadsheets.readonly&access_type=offline&prompt=consent&state=" + encodeURIComponent(stateParam);
+		const authUrl = "https://accounts.google.com/o/oauth2/v2/auth?client_id=" + encodeURIComponent(clientId) + "&redirect_uri=" + encodeURIComponent(redirectUri) + "&response_type=code&scope=" + encodeURIComponent(scope) + "&access_type=offline&prompt=consent&include_granted_scopes=true&state=" + encodeURIComponent(stateParam);
 		let qrDataUrl;
 		try {
 			const qrFile = path.join(dir, "google-oauth-qr.png");
@@ -4504,6 +5128,7 @@ function createCredentialController(deps) {
 		} catch {}
 		oauthFlow = {
 			status: "authorizing",
+			purpose,
 			verificationUrl: authUrl,
 			...qrDataUrl ? { qrDataUrl } : {},
 			message: "请在自动打开的浏览器页面里登录 Google 账号并允许表格只读权限（也可扫码），完成后此处自动填入表格标题"
@@ -4666,8 +5291,14 @@ function apply(ctx, config = {}) {
 			return [];
 		}
 	};
-	const sync = async () => {
-		await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState, probeErrors, candidatePreviewState, credentialsState);
+	let syncChain = Promise.resolve();
+	const sync = () => {
+		const next = syncChain.then(async () => {
+			if (disposed) return;
+			await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState, probeErrors, candidatePreviewState, credentialsState);
+		}).catch(() => {});
+		syncChain = next;
+		return next;
 	};
 	const toolDisposer = registerDataVoiceTools(ctx, {
 		store,
@@ -4850,7 +5481,22 @@ function apply(ctx, config = {}) {
 		}
 		if (!spec || !spec.kind || !spec.params) return;
 		const nonceAtStart = Number(readField("previewNonce") || 0);
-		const res = await buildCandidatePreview(spec.kind, spec.params);
+		const timeoutP = new Promise((_, rej) => setTimeout(() => rej(/* @__PURE__ */ new Error("预览拉取超时（超过 45 秒），可缩小数据集范围后点「刷新预览」重试")), 45e3));
+		let res;
+		try {
+			res = await Promise.race([buildCandidatePreview(spec.kind, spec.params), timeoutP]);
+		} catch (e) {
+			res = {
+				key: (await Promise.resolve().then(() => source_preview_exports)).candidatePreviewKey(spec.kind, spec.params),
+				ok: false,
+				kind: spec.kind,
+				typeLabel: "数据源",
+				totalTables: 0,
+				tables: [],
+				error: String(e?.message || e),
+				updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+			};
+		}
 		if (nonceAtStart !== Number(readField("previewNonce") || 0)) return;
 		candidatePreviewState = res;
 		await sync();
@@ -4977,4 +5623,4 @@ function apply(ctx, config = {}) {
 		} catch {}
 	};
 }
-export { Config, DataVoiceError, DataVoiceStore, apply, buildCandidatePreview, candidatePreviewKey, configureCredentials, createCredentialController, createDataVoiceTools, createFeishuSetup, demoAdapter, discoverCredentials, discoverLocalDatabases, ensureLocalPgCluster, extractByKeyPath, extractFeishuFromObj, extractGoogleFromObj, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseDotenvText, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveGoogleAuth, resolveLarkLink, resolveLinkInfo, sanitizePreviewRows, setPreview, sqliteAdapter };
+export { Config, DataVoiceError, DataVoiceStore, apply, buildCandidatePreview, candidatePreviewKey, configureCredentials, createCredentialController, createDataVoiceTools, createFeishuSetup, curlJson, demoAdapter, discoverCredentials, discoverLocalDatabases, ensureLocalPgCluster, extractByKeyPath, extractFeishuFromObj, extractGoogleFromObj, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseDotenvText, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveGoogleAuth, resolveLarkLink, resolveLinkInfo, sanitizePreviewRows, setPreview, sqliteAdapter };

@@ -312,7 +312,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const blankDraft = () => ({
     mode: "local", kind: "local", name: "", autoName: "", visibility: "personal", owner: "current-user",
     rootPath: "", dbSubKind: "sqlite", dbPath: "", pgHost: "127.0.0.1", pgPort: "5432", pgUser: "", pgDatabase: "",
-    selectedDbId: "", url: "", tags: [],
+    selectedDbId: "", url: "", bqProject: "", bqDataset: "", tags: [],
   });
 
   const [index, setIndex] = React.useState(() => __dvLastSnapshot || null);
@@ -331,6 +331,11 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const updCf = (patch) => setCf((prev) => Object.assign({}, prev, patch));
   const cs = index && index.credentials ? index.credentials : null;
   const settingsTriedRef = React.useRef(false);
+  React.useEffect(() => {
+    const dp = cs && cs.bq && cs.bq.defaultProject ? cs.bq.defaultProject : "";
+    if (dp) setDraft((prev) => (prev.bqProject ? prev : Object.assign({}, prev, { bqProject: dp })));
+  }, [cs && cs.bq && cs.bq.defaultProject]);
+  // bqDefaultPrefill 标记
   React.useEffect(() => {
     if (!cs || !cs.oauthFlow || cs.oauthFlow.status !== "authorizing") return undefined;
     const t = setInterval(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, 1200);
@@ -430,11 +435,12 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (s.kind === "sqlite") return "SQLite · " + basename(p.dbPath || "");
     if (s.kind === "pg") return "PostgreSQL · " + String(p.host || "127.0.0.1") + ":" + String(p.port || "5432") + (p.database ? " · " + p.database : "");
     if (s.kind === "gws-sheet") return "Google 表格";
+    if (s.kind === "bq") return "BigQuery · " + (p.projectId || "");
     if (s.kind === "lark-base") return "飞书多维表格";
     if (s.kind === "lark-sheet") return "飞书电子表格";
     return s.kind;
   };
-  const kindShort = (k) => ({ demo: "示例", local: "本地", sqlite: "SQLite", pg: "PG", "lark-base": "多维表", "lark-sheet": "飞书表格", "gws-sheet": "Google 表" })[k] || k;
+  const kindShort = (k) => ({ demo: "示例", local: "本地", sqlite: "SQLite", pg: "PG", bq: "BQ", "lark-base": "多维表", "lark-sheet": "飞书表格", "gws-sheet": "Google 表" })[k] || k;
 
   const isDigits = (s) => {
     if (!s) return false;
@@ -615,7 +621,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     const id = "src-" + Date.now().toString(36);
     const params = Object.assign({}, cand.params);
     const kind = cand.kind;
-    const autoName = params.database || basename(params.dbPath || params.rootPath || "") || (linkMeta && linkMeta.title) || id;
+    const autoName = params.database || params.projectId || basename(params.dbPath || params.rootPath || "") || (linkMeta && linkMeta.title) || id;
     const entry = {
       id, kind, name: draft.name.trim() || autoName,
       visibility: draft.visibility, owner: draft.owner.trim() || "current-user", params,
@@ -776,6 +782,11 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       }
       return draft.dbPath.trim() ? { kind: "sqlite", params: { dbPath: draft.dbPath.trim() } } : null;
     }
+    if (draft.mode === "bq") {
+      const pj = (draft.bqProject || "").trim();
+      const dsF = (draft.bqDataset || "").trim();
+      return pj ? { kind: "bq", params: Object.assign({ projectId: pj }, dsF ? { dataset: dsF } : {}) } : null;
+    }
     if (draft.mode === "link") {
       const u = draft.url.trim();
       if (!u) return null;
@@ -794,6 +805,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (!curCand) return "尚未选择预览对象";
     if (curCand.kind === "local") return "本地文件 · " + shortenPath(curCand.params.rootPath);
     if (curCand.kind === "sqlite") return "SQLite · " + basename(curCand.params.dbPath);
+    if (curCand.kind === "bq") return "BigQuery · " + curCand.params.projectId;
     if (curCand.kind === "pg") return "PostgreSQL · " + curCand.params.database;
     return (curCand.kind === "gws-sheet" ? "Google 表格 · " : "飞书 · ") + draft.name.trim();
   };
@@ -825,8 +837,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (!curCand || !curCandKey || draftDupSource()) return undefined;
     if (draft.mode === "link" && !(linkMeta && linkMeta.ok && linkMeta.url === draft.url.trim())) return undefined;
     if (autoPrevRef.current.key === curCandKey) return undefined;
-    autoPrevRef.current.key = curCandKey;
-    const timer = setTimeout(() => { void runCandidatePreview(curCand, false); }, 350);
+    const timer = setTimeout(() => { autoPrevRef.current.key = curCandKey; void runCandidatePreview(curCand, false); }, 350);
     return () => clearTimeout(timer);
   }, [curCandKey, showForm, draft.mode, linkMeta && linkMeta.ok, linkMeta && linkMeta.url]);
   const SourceRow = (s) => {
@@ -944,7 +955,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     ),
   );
 
-  const gsAuthorizing = !!(cs && cs.oauthFlow && cs.oauthFlow.status === "authorizing" && cs.oauthFlow.verificationUrl);
+  const gsAuthorizing = !!(cs && cs.oauthFlow && cs.oauthFlow.status === "authorizing" && cs.oauthFlow.verificationUrl && cs.oauthFlow.purpose !== "bigquery");
   const googleLinkFailed = !!(isGoogleLink && linkMeta && linkMeta.url === draft.url.trim() && !linkMeta.ok);
   const noGoogleOAuthClient = !!(cs && cs.google && cs.google.hasClientForOAuth === false);
   const oauthRedirectUri = (() => {
@@ -953,7 +964,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   })();
   async function startInlineGoogleAuth(urlForLink) {
     setLinkMeta(null); setFormErr("");
-    await runCred({ action: "start-google-oauth", urlToResolve: String(urlForLink || "").trim() || undefined });
+    await runCred({ action: "start-google-oauth", purpose: "sheets", urlToResolve: String(urlForLink || "").trim() || undefined });
   }
   const extLink = (href, label) => React.createElement("a", { href, target: "_blank", rel: "noreferrer", style: { color: "#2563eb", textDecoration: "none", borderBottom: "1px solid rgba(37,99,235,0.35)" } }, label);
 
@@ -1056,7 +1067,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       : cp && cp.ok
         ? React.createElement("div", null,
             React.createElement("div", { style: { fontSize: "12px", color: "#16a34a", fontWeight: 500, marginBottom: "10px" } },
-              "✓ 共找到 " + cp.totalTables + " 张表" + (cp.truncated ? "（下方展示前 12 张）" : "") + " · " + cp.typeLabel),
+              "✓ 共找到 " + cp.totalTables + " 张表" + (cp.truncated ? "（下方展示前 6 张）" : "") + " · " + cp.typeLabel),
             cp.tables.length > 0 ? React.createElement("div", { className: "dv-ws-split" },
               React.createElement("div", { className: "dv-ws-tables", style: { maxHeight: "260px", overflowY: "auto" } },
                 cp.tables.map((t, i) => React.createElement("div", {
@@ -1096,7 +1107,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
             ) : React.createElement("div", { style: small }, "该源内暂未发现表格"),
           )
         : React.createElement("div", { style: { padding: "18px 12px", textAlign: "center", fontSize: "12px", color: "var(--dsw-alias-label-tertiary)" } },
-            curCand ? ("正在为「" + candSummaryText() + "」自动拉取预览，稍候…") : "在上方任选一栏选择文件、数据库或粘贴链接，预览会自动出现在这里");
+            pvBusy ? ("正在为「" + candSummaryText() + "」自动拉取预览，稍候…") : (draft.mode === "link" && linkMeta && linkMeta.url === draft.url.trim() && !linkMeta.ok ? "链接读取需要权限或未能识别（按上方提示处理，识别通过后会自动显示预览）" : (curCand ? ("点击上方「刷新预览」或重新选择，立即拉取「" + candSummaryText() + "」的表与样本") : "在上方任选一栏选择文件、数据库或粘贴链接，预览会自动出现在这里")));
 
   const nativeDirDialog = (() => {
     try {
@@ -1319,16 +1330,61 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
 
   if (showSettings) return settingsView;
 
+  // 第 4 张并列卡片：BigQuery（复用 Google 统一凭据或 gcloud 登录态）
+  const bqAuthorizing = !!(cs && cs.oauthFlow && cs.oauthFlow.status === "authorizing" && cs.oauthFlow.purpose === "bigquery");
+  const bqInfo = cs && cs.bq ? cs.bq : null;
+  const bqProjectSuggestions = bqInfo && Array.isArray(bqInfo.projects) ? bqInfo.projects : [];
+  const bqAuthView = bqAuthorizing
+    ? React.createElement("div", { style: { marginTop: "10px", padding: "10px", borderRadius: "10px", background: "rgba(59,130,246,0.06)" } },
+        React.createElement("div", { style: { display: "flex", gap: "10px", alignItems: "center" } },
+          renderQr(cs.oauthFlow.qrDataUrl),
+          React.createElement("div", null,
+            React.createElement("div", { style: { fontWeight: 600 } }, "正在授权 BigQuery 读取权限…"),
+            React.createElement("div", { style: { marginTop: "6px" } }, primaryLink(cs.oauthFlow.verificationUrl, "在浏览器授权")),
+            React.createElement("div", { style: { ...small, fontSize: "10.5px", marginTop: "5px" } }, "增量追加 scope，与表格共用同一凭据文件"))))
+    : bqInfo && bqInfo.readyNow
+      ? React.createElement("div", { style: { marginTop: "10px", padding: "9px 10px", borderRadius: "9px", background: "rgba(34,197,94,0.07)", fontSize: "11.5px", lineHeight: 1.55 } },
+          React.createElement("div", { style: { color: "#16a34a", fontWeight: 600 } }, "✓ 当前即可读取 BigQuery"),
+          React.createElement("div", { style: { color: "var(--dsw-alias-label-secondary)", fontSize: "11px", marginTop: "2px" } }, bqInfo.authModeLabel + " · 无需重复认证"),
+          React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", paddingLeft: 0, marginTop: "3px" }, onClick: () => runCred({ action: "start-google-oauth", purpose: "bigquery", keepExistingScopes: cf.bqKeepScopes !== false }) }, "改用 OAuth 授权其他 Google 账号"))
+      : React.createElement("div", { style: { marginTop: "10px", padding: "10px", borderRadius: "9px", background: "var(--dsw-alias-bg-base, #fff)", border: "1px solid rgba(59,130,246,0.18)", fontSize: "11.5px" } },
+          React.createElement("div", { style: { fontWeight: 600 } }, "BigQuery 需要一次 Google 读取权限"),
+          React.createElement("div", { style: { marginTop: "8px" } }, React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runCred({ action: "start-google-oauth", purpose: "bigquery", keepExistingScopes: cf.bqKeepScopes !== false }) }, "一键授权 BigQuery")),
+          React.createElement("label", { style: { display: "flex", alignItems: "center", gap: "5px", marginTop: "7px", fontSize: "11px", color: "var(--dsw-alias-label-secondary)", cursor: "pointer" } },
+            React.createElement("input", { type: "checkbox", checked: cf.bqKeepScopes !== false, onChange: (e) => updCf({ bqKeepScopes: e.target.checked }) }),
+            "保留已有 Google 表格权限（增量合并）"));
+
+  const addColBq = React.createElement("div", { className: "dv-clean-card dv-add-card" + (draft.mode === "bq" ? " dv-add-card-on" : "") },
+    React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px", cursor: "pointer" }, onClick: () => { setDraft((prev) => ({ ...prev, mode: "bq" })); setFormErr(""); } },
+      React.createElement("span", { className: "dv-radio-dot" + (draft.mode === "bq" ? " dv-radio-on" : "") }),
+      React.createElement("span", { style: { fontSize: "13.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "BigQuery"),
+      React.createElement(TagC, { tone: "quiet" }, "数据仓库"),
+    ),
+    React.createElement("div", { style: { ...small, fontSize: "11px", marginBottom: "4px" } }, "GCP 项目 ID（projectId，可手输也可选下拉建议）"),
+    React.createElement("input", {
+      className: "dv-in", list: "dv-bq-project-list", value: draft.bqProject || "", placeholder: "例如 sjsj-385106",
+      style: { fontSize: "12px", height: "33px", marginBottom: "8px" },
+      onChange: (e) => { const v = e.target.value; setDraft((prev) => ({ ...prev, mode: "bq", bqProject: v, ...fillName(v ? ("BQ-" + v) : "", prev) })); },
+    }),
+    React.createElement("datalist", { id: "dv-bq-project-list" }, bqProjectSuggestions.map((pj) => React.createElement("option", { key: pj, value: pj }))),
+    React.createElement("div", { style: { ...small, fontSize: "11px", marginBottom: "4px" } }, "指定数据集（可选，留空列出整个项目的表）"),
+    React.createElement("input", {
+      className: "dv-in", value: draft.bqDataset || "", placeholder: "例如 signal_hunter_dw（留空全部）",
+      style: { fontSize: "12px", height: "32px" },
+      onChange: (e) => { const v = e.target.value; setDraft((prev) => ({ ...prev, mode: "bq", bqDataset: v })); },
+    }),
+    bqAuthView,
+  );
   if (showForm) {
     return React.createElement("div", { className: "dv-panel-root", style: { padding: "20px 26px", width: "100%", maxWidth: "none", flex: "1 1 0%", minWidth: 0, height: "100%", overflowY: "auto", boxSizing: "border-box" } },
       nativeDirDialog,
-      React.createElement("div", { style: { maxWidth: "1260px", margin: "0 auto" } },
+      React.createElement("div", { style: { maxWidth: "1420px", margin: "0 auto" } },
         React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "12px", marginBottom: "14px" } },
           React.createElement("button", { type: "button", className: "dv-back-btn", style: { marginLeft: "-10px" }, onClick: () => { setShowForm(false); setFormErr(""); } }, "← 返回数据源"),
           React.createElement("span", { style: { fontSize: "17px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)" } }, "添加数据源"),
-          React.createElement("span", { style: { ...small, fontSize: "12px" } }, "三种方式并列展示，在任意一栏操作即自动选中该类型"),
+          React.createElement("span", { style: { ...small, fontSize: "12px" } }, "四种方式并列展示（本地文件 / 本地数据库 / 在线表格 / BigQuery），在任意一栏操作即选中该类型"),
         ),
-        React.createElement("div", { className: "dv-add-cols" }, addColLocal, addColDb, addColLink),
+        React.createElement("div", { className: "dv-add-cols" }, addColLocal, addColDb, addColLink, addColBq),
         // 公共设置横排带
         React.createElement("div", { className: "dv-clean-card", style: { marginTop: "14px", padding: "13px 16px" } },
           React.createElement("div", { className: "dv-form-band" },
@@ -1478,7 +1534,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
             React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "16px", justifyContent: "space-between", flexWrap: "wrap" } },
               React.createElement("div", null,
                 React.createElement("div", { style: { fontSize: "14px", fontWeight: 500, color: "var(--dsw-alias-label-primary)" } }, loaded ? "还没有数据源，从下面任意一种方式添加第一个" : "正在读取数据源…"),
-                React.createElement("div", { style: { ...small, marginTop: "5px" } }, "三种方式并列：本地文件夹 / 本地数据库 / 在线表格链接，选好后可先预览再添加"),
+                React.createElement("div", { style: { ...small, marginTop: "5px" } }, "四种方式并列：本地文件夹 / 本地数据库 / 在线表格链接 / BigQuery，选好后自动预览再保存"),
               ),
               React.createElement(Btn, { variant: "primary", onClick: () => { setShowForm(true); setFormErr(""); } }, "＋ 添加数据源"),
             ),
@@ -1822,7 +1878,7 @@ function apply(ctx) {
       '@media (max-width:1580px){.dv-browse-grid{grid-template-columns:148px 238px minmax(0,1fr)}.dv-ws-split{grid-template-columns:200px minmax(0,1fr)}}',
       '@media (max-width:1180px){.dv-browse-grid{grid-template-columns:244px minmax(0,1fr)}.dv-facet-col{display:none}.dv-facet-select-wrap{display:flex}}',
       '@media (max-width:960px){.dv-ws-split{grid-template-columns:1fr}.dv-ws-tables{max-height:210px!important}}',
-      '.dv-add-cols{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;align-items:stretch}',
+      '.dv-add-cols{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;align-items:stretch}',
       '.dv-add-card{padding:15px 16px;border:1.5px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.08));transition:border-color .15s,box-shadow .15s}',
       '.dv-add-card-on{border-color:#4f8cff!important;box-shadow:0 0 0 3px rgba(79,140,255,0.10)}',
       '.dv-radio-dot{width:14px;height:14px;border-radius:50%;border:1.5px solid #cbd5e1;background:#fff;flex-shrink:0;box-sizing:border-box}',
@@ -1830,7 +1886,8 @@ function apply(ctx) {
       '.dv-add-entry-btn{width:100%;height:33px;border-radius:9px;border:1px solid rgba(59,130,246,0.28);background:rgba(59,130,246,0.06);color:#2563eb;font:inherit;font-size:12.5px;font-weight:500;cursor:pointer;transition:background .14s,border-color .14s}',
       '.dv-add-entry-btn:hover{background:rgba(59,130,246,0.12);border-color:rgba(59,130,246,0.45)}',
       '.dv-form-band{display:grid;grid-template-columns:minmax(180px,1.05fr) minmax(180px,0.85fr) minmax(280px,1.7fr);gap:16px;align-items:start}',
-      '@media (max-width:1200px){.dv-add-cols{grid-template-columns:1fr}.dv-form-band{grid-template-columns:1fr}}',
+      '@media (max-width:1600px){.dv-add-cols{grid-template-columns:repeat(2,minmax(0,1fr))}}',
+      '@media (max-width:960px){.dv-add-cols{grid-template-columns:1fr}.dv-form-band{grid-template-columns:1fr}}',
       '.dv-vis-pill{height:24px;padding:0 10px;border-radius:999px;border:1px solid transparent;background:transparent;color:var(--dsw-alias-label-secondary,#64748b);font:inherit;font-size:11.5px;line-height:22px;cursor:pointer;transition:all .14s}',
       '.dv-vis-pill:hover:not(:disabled){border-color:rgba(59,130,246,0.35);color:#2563eb}',
       '.dv-vis-pill:disabled{cursor:default}',

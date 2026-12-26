@@ -11,14 +11,16 @@ import {
   ensureHiddenDir, getHiddenCredDir, getCredentialsDataDir, clearTokenCaches,
   readCredentialFileSync, extractFeishuFromObj, extractGoogleFromObj, getFeishuTenantToken,
   getGoogleAccessToken, resolveFeishuAuth, resolveGoogleAuth, maskSecret, readShellEnv,
+  mergeAndSaveMainGoogle, migrateToSingleGoogleFile, exchangeGoogleCode, GOOGLE_SCOPE_SHEETS, GOOGLE_SCOPE_BQ, MAIN_GOOGLE_ID,
   type KeyMap,
 } from "./credentials.js";
+import { inspectBqAccess, clearBqCache } from "./adapters/bq.js";
 import type { FeishuSafeOption, GoogleSafeOption } from "./credentials.js";
 
 const execFileP = promisify(execFile);
 
 export interface CredOptionTest { ok: boolean; message: string; checkedAt: string }
-export interface OAuthFlowState { status: "idle" | "authorizing" | "success" | "error"; message: string; verificationUrl?: string; qrDataUrl?: string }
+export interface OAuthFlowState { status: "idle" | "authorizing" | "success" | "error"; message: string; verificationUrl?: string; qrDataUrl?: string; purpose?: string }
 
 export interface CredentialSnapshot {
   hiddenDir: string;
@@ -27,6 +29,7 @@ export interface CredentialSnapshot {
   google: { activeOptionId: string; hasClientForOAuth: boolean; oauthClientInfo: string; options: Array<GoogleSafeOption & { test?: CredOptionTest }> };
   cliStatus: { hasLarkCli: boolean; hasGwsCli: boolean };
   oauthFlow?: OAuthFlowState;
+  bq?: { readyNow: boolean; authModeLabel: string; defaultProject: string; projects: string[] };
 }
 
 interface Deps {
@@ -45,8 +48,15 @@ export function createCredentialController(deps: Deps) {
   let running = false;
   let pendingAction: string | null = null;
 
-  const buildAndPublish = async () => {
-    const d = await discoverCredentials(deps.dataDir, false);
+  let migratedOnce = false;
+  let lastBqInfo: { readyNow: boolean; authModeLabel: string; defaultProject: string; projects: string[] } | undefined;
+  let lastDiscovery: Awaited<ReturnType<typeof discoverCredentials>> | null = null;
+  let bqProbeInflight = false;
+  let lastSnapSent: CredentialSnapshot | null = null;
+
+  const emitSnapshot = async () => {
+    if (!lastDiscovery) return;
+    const d = lastDiscovery;
     const snap: CredentialSnapshot = {
       hiddenDir: d.hiddenDir,
       updatedAt: new Date().toISOString(),
@@ -58,11 +68,29 @@ export function createCredentialController(deps: Deps) {
         options: d.google.map((o) => ({ ...o, ...(testResults[o.id] ? { test: testResults[o.id] } : {}) })),
       },
       cliStatus: { hasLarkCli: d.hasLarkCli, hasGwsCli: d.hasGwsCli },
+      ...(lastBqInfo ? { bq: lastBqInfo } : {}),
       ...(oauthFlow.status !== "idle" ? { oauthFlow } : {}),
     };
+    lastSnapSent = snap;
     await deps.publish(snap);
   };
 
+  const refreshBqInfoBg = async () => {
+    if (bqProbeInflight) return;
+    bqProbeInflight = true;
+    try {
+      const info = await inspectBqAccess().catch(() => null);
+      if (info) { lastBqInfo = info; await emitSnapshot(); }
+    } finally { bqProbeInflight = false; }
+  };
+
+  const buildAndPublish = async () => {
+    if (!migratedOnce) { migratedOnce = true; await migrateToSingleGoogleFile(deps.dataDir).catch(() => {}); }
+    lastDiscovery = await discoverCredentials(deps.dataDir, false);
+    await emitSnapshot();
+    // 后台异步检测 BQ 可用态（不阻塞当前快照，测完自动补发）
+    void refreshBqInfoBg();
+  };
   const testFeishuOption = async (optionId: string): Promise<CredOptionTest> => {
     try {
       const auth = await resolveFeishuAuth(deps.dataDir, optionId);
@@ -136,7 +164,7 @@ export function createCredentialController(deps: Deps) {
       const platform = cmd.platform === "feishu" ? "feishu" : "google";
       const optionId = String(cmd.optionId || "");
       await saveAuthSettings(dir, platform === "feishu" ? { feishuOptionId: optionId } : { googleOptionId: optionId });
-      clearTokenCaches();
+      clearTokenCaches(); clearBqCache();
       await buildAndPublish();
       void testAndPublish(platform, optionId).catch(() => {});
       await deps.onCredentialChanged(platform).catch(() => {});
@@ -149,7 +177,7 @@ export function createCredentialController(deps: Deps) {
       const id = makeId("fei");
       await writeSecretJson(path.join(getHiddenCredDir(dir), "feishu", id + ".json"), { id, label: String(cmd.label || "").trim() || ("飞书应用 " + maskSecret(appId)), appId, appSecret, brand: String(cmd.brand || "feishu"), createdAt: new Date().toISOString() });
       await saveAuthSettings(dir, { feishuOptionId: id });
-      clearTokenCaches();
+      clearTokenCaches(); clearBqCache();
       await buildAndPublish();
       void testAndPublish("feishu", id).catch(() => {});
       await deps.onCredentialChanged("feishu");
@@ -171,7 +199,7 @@ export function createCredentialController(deps: Deps) {
       }
       await writeSecretJson(path.join(getHiddenCredDir(dir), "google", id + ".json"), rec);
       await saveAuthSettings(dir, { googleOptionId: id });
-      clearTokenCaches();
+      clearTokenCaches(); clearBqCache();
       await buildAndPublish();
       void testAndPublish("google", id).catch(() => {});
       await deps.onCredentialChanged("google");
@@ -212,7 +240,7 @@ export function createCredentialController(deps: Deps) {
           await saveAuthSettings(dir, { googleOptionId: id });
         }
       }
-      clearTokenCaches();
+      clearTokenCaches(); clearBqCache();
       await buildAndPublish();
       void testAndPublish(platform, id).catch(() => {});
       await deps.onCredentialChanged(platform);
@@ -257,13 +285,29 @@ export function createCredentialController(deps: Deps) {
         return;
       }
       pendingResolveUrl = String(cmd.urlToResolve || "").trim();
-      await runLoopbackOAuth(clientId, clientSecret, String(cmd.label || "Google Sheets 账号授权"), dir);
+      const purpose = cmd.purpose === "bigquery" ? "bigquery" : "sheets";
+      const reqScopes: string[] = Array.isArray(cmd.scopes) && cmd.scopes.length
+        ? cmd.scopes.map((x: any) => String(x))
+        : (purpose === "bigquery" ? [GOOGLE_SCOPE_BQ] : [GOOGLE_SCOPE_SHEETS]);
+      let finalScopes = reqScopes.slice();
+      if (cmd.keepExistingScopes !== false) {
+        try {
+          const mainFile = path.join(getHiddenCredDir(dir), "google", MAIN_GOOGLE_ID + ".json");
+          if (existsSync(mainFile)) {
+            const rec = JSON.parse(await readFile(mainFile, "utf8"));
+            const ex = Array.isArray(rec.scopes) ? rec.scopes.map(String) : [];
+            for (const s2 of ex) if (!finalScopes.includes(s2)) finalScopes.push(s2);
+          }
+        } catch { }
+      }
+      const labelAuto = purpose === "bigquery" ? "Google 授权（BigQuery）" : String(cmd.label || "Google Sheets 账号授权");
+      await runLoopbackOAuth(clientId, clientSecret, labelAuto, dir, finalScopes, purpose);
       return;
     }
   };
 
-  const runLoopbackOAuth = async (clientId: string, clientSecret: string, label: string, dir: string): Promise<void> => {
-    const scope = "https://www.googleapis.com/auth/spreadsheets.readonly";
+  const runLoopbackOAuth = async (clientId: string, clientSecret: string, label: string, dir: string, scopeList: string[], purpose: string): Promise<void> => {
+    const scope = scopeList.join(" ");
     const stateParam = crypto.randomBytes(16).toString("hex");
     let redirectUri = "";
     const server = http.createServer();
@@ -291,32 +335,32 @@ export function createCredentialController(deps: Deps) {
               finish();
               return;
             }
-            const tkResp = await fetch("https://oauth2.googleapis.com/token", {
-              method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
-              body: new URLSearchParams({ code, client_id: clientId, client_secret: clientSecret, redirect_uri: redirectUri, grant_type: "authorization_code" }).toString(),
-              signal: AbortSignal.timeout(15000),
-            });
-            const tk: any = await tkResp.json().catch(() => ({}));
-            clearTimeout(timer);
-            if (!tkResp.ok || !tk.access_token) {
-              oauthFlow = { status: "error", message: "换取 Google token 失败：" + String(tk.error_description || tk.error || ("HTTP " + tkResp.status)).slice(0, 140) };
+                        let tk: any;
+            try {
+              tk = await exchangeGoogleCode(clientId, clientSecret, code, redirectUri);
+            } catch (e) {
+              clearTimeout(timer);
+              oauthFlow = { status: "error", message: String((e as Error)?.message || e).slice(0, 160), purpose };
               await buildAndPublish();
               res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
               res.end("<meta charset=utf-8><h3>授权换取 token 失败</h3><p>请回数说面板查看原因并重试。</p>");
               finish();
               return;
             }
-            const id = makeId("goauth");
-            const scopes = String(tk.scope || scope).split(/\s+/).filter(Boolean);
-            await writeSecretJson(path.join(getHiddenCredDir(dir), "google", id + ".json"), {
-              id, kind: "oauth", label, client_id: clientId, client_secret: clientSecret,
-              refresh_token: tk.refresh_token || "", access_token: tk.access_token, expiry_date: Date.now() + Number(tk.expires_in || 3600) * 1000,
-              scopes, createdAt: new Date().toISOString(),
-            });
-            if (tk.refresh_token) await saveAuthSettings(dir, { googleOptionId: id });
-            clearTokenCaches();
-            testResults[id] = { ok: scopes.some((s) => s.includes("spreadsheets")), message: "✓ Google 授权成功，含表格只读权限，refresh_token 已存入隐藏目录", checkedAt: new Date().toISOString() };
-            oauthFlow = { status: "success", message: "Google 授权成功！凭据已保存到隐藏目录并设为当前 Google 凭据，正在自动读取表格…" };
+            clearTimeout(timer);
+            const id = MAIN_GOOGLE_ID;
+            const scopes = String(tk.scope || scope).split(" ").join(" ").split(" ").filter(Boolean);
+            const extraSc = String(tk.scope || "").split(" ").filter(Boolean);
+            const merged = Array.from(new Set([...scopes, ...extraSc]));
+            await mergeAndSaveMainGoogle(dir, {
+              client_id: clientId, client_secret: clientSecret,
+              ...(tk.refresh_token ? { refresh_token: tk.refresh_token } : {}),
+              access_token: tk.access_token, expiry_date: Date.now() + Number(tk.expires_in || 3600) * 1000,
+              scopes: merged,
+            }, true);
+            clearTokenCaches(); clearBqCache();
+            testResults[id] = { ok: true, message: "✓ Google 授权成功（权限合并保存到隐藏目录单一文件，自动续期）", checkedAt: new Date().toISOString() };
+            oauthFlow = { status: "success", purpose, message: "Google 授权成功！凭据已原地保存到隐藏目录单一文件，正在自动读取…" };
             await buildAndPublish();
             res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
             res.end("<meta charset=utf-8><body style='font-family:system-ui;padding:40px;text-align:center'><h2 style='color:#16a34a'>✓ Google Sheets 授权成功</h2><p>凭据已安全保存到数说隐藏目录。你可以关闭此页面回到数说。</p></body>");
@@ -355,7 +399,7 @@ export function createCredentialController(deps: Deps) {
     const authUrl = "https://accounts.google.com/o/oauth2/v2/auth?client_id=" + encodeURIComponent(clientId)
       + "&redirect_uri=" + encodeURIComponent(redirectUri)
       + "&response_type=code&scope=" + encodeURIComponent(scope)
-      + "&access_type=offline&prompt=consent&state=" + encodeURIComponent(stateParam);
+      + "&access_type=offline&prompt=consent&include_granted_scopes=true&state=" + encodeURIComponent(stateParam);
     let qrDataUrl: string | undefined;
     try {
       const qrFile = path.join(dir, "google-oauth-qr.png");
@@ -363,7 +407,7 @@ export function createCredentialController(deps: Deps) {
       const buf = await readFile(qrFile);
       qrDataUrl = "data:image/png;base64," + buf.toString("base64");
     } catch { /* 无 lark-cli 时只展示链接 */ }
-    oauthFlow = { status: "authorizing", verificationUrl: authUrl, ...(qrDataUrl ? { qrDataUrl } : {}), message: "请在自动打开的浏览器页面里登录 Google 账号并允许表格只读权限（也可扫码），完成后此处自动填入表格标题" };
+    oauthFlow = { status: "authorizing", purpose, verificationUrl: authUrl, ...(qrDataUrl ? { qrDataUrl } : {}), message: "请在自动打开的浏览器页面里登录 Google 账号并允许表格只读权限（也可扫码），完成后此处自动填入表格标题" };
     await buildAndPublish();
     // macOS 下自动在默认浏览器打开 Google 授权页（失败也不影响面板里的按钮与二维码）
     try {

@@ -123,11 +123,10 @@ test("demo: 内置三表开箱可用（orders/customers/refunds，脏数据考�
   assert.equal(rows.length, 5);
 });
 
-test("getAdapter: 一期零依赖类可取；云源抛 not-supported（Plan 2）", () => {
-  for (const kind of ["demo", "local"]) {
-    const a = getAdapter(kind);
-    assert.equal(a.kind, kind);
-    assert.deepEqual(a.prerequisites, []);
+test("getAdapter: 零依赖与云源已实现的注册项可取；未知类型抛 not-supported", () => {
+  for (const kind of ["demo", "local", "sqlite", "pg", "bq", "lark-base", "lark-sheet", "gws-sheet"]) {
+    assert.equal(getAdapter(kind).kind, kind);
   }
-  assert.throws(() => getAdapter("bq"), (e) => e instanceof DataVoiceError && e.code === "not-supported");
+  assert.deepEqual(getAdapter("demo").prerequisites, []);
+  assert.throws(() => getAdapter("unknown-db"), (e) => e instanceof DataVoiceError && e.code === "not-supported");
 });

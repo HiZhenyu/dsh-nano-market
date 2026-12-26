@@ -11,6 +11,14 @@ import { homedir } from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { DataVoiceError, type SourceKind } from "./types.js";
+import { curlJson } from "./http-curl.js";
+
+export const GOOGLE_SCOPE_SHEETS = "https://www.googleapis.com/auth/spreadsheets.readonly";
+export const GOOGLE_SCOPE_BQ = "https://www.googleapis.com/auth/bigquery.readonly";
+
+export function tokenScopeText(v: unknown): string { return typeof v === "string" ? v : (Array.isArray(v) ? v.join(" ") : ""); }
+export function scopeHasSheets(sc: string): boolean { return sc.includes("spreadsheets") || sc.includes("auth/drive"); }
+export function scopeHasBq(sc: string): boolean { return sc.includes("bigquery") || sc.includes("cloud-platform"); }
 
 const execFileP = promisify(execFile);
 
@@ -34,6 +42,70 @@ export async function writeSecretJson(filePath: string, data: unknown): Promise<
   await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
   await writeFile(filePath, JSON.stringify(data, null, 2), { mode: 0o600 });
   await chmod(filePath, 0o600).catch(() => {});
+}
+
+export const MAIN_GOOGLE_ID = "google-account";
+
+/** 统一收敛到隐藏目录下唯一的 Google OAuth 主凭据文件 google-account.json（原地更新、不再每次新建 goauth-* 文件） */
+export async function mergeAndSaveMainGoogle(dataDir: string | undefined, patch: Record<string, unknown>, setActive: boolean): Promise<Record<string, unknown>> {
+  const hiddenDir = await ensureHiddenDir(dataDir);
+  const gdir = path.join(hiddenDir, "google");
+  const mainFile = path.join(gdir, MAIN_GOOGLE_ID + ".json");
+  let old: Record<string, unknown> = {};
+  try { old = JSON.parse(await readFile(mainFile, "utf8")); } catch { }
+  const oldScopes = Array.isArray(old.scopes) ? old.scopes.map(String) : String(old.scopes || "").split(/\s+/).filter(Boolean);
+  const addScopes = Array.isArray(patch.scopes) ? patch.scopes.map(String) : String(patch.scopes || "").split(/\s+/).filter(Boolean);
+  const mergedScopes = Array.from(new Set([...oldScopes, ...addScopes]));
+  const rec = {
+    ...old, ...patch,
+    id: MAIN_GOOGLE_ID, kind: "oauth",
+    client_id: String(patch.client_id || old.client_id || ""),
+    client_secret: String(patch.client_secret || old.client_secret || ""),
+    refresh_token: String(patch.refresh_token || old.refresh_token || ""),
+    scopes: mergedScopes,
+    label: "Google 授权（" + ([mergedScopes.some((s) => s.includes("spreadsheets")) ? "表格" : "", mergedScopes.some((s) => scopeHasBq(s)) ? "BigQuery" : ""].filter(Boolean).join(" + ") || "云端服务") + "）",
+    updatedAt: new Date().toISOString(),
+  };
+  await writeSecretJson(mainFile, rec);
+  if (setActive) await saveAuthSettings(dataDir, { googleOptionId: MAIN_GOOGLE_ID });
+  // 清理插件以前每次授权新建的旧 goauth-*.json，保证隐藏目录里只有一个主 OAuth 凭据文件
+  try {
+    for (const f of await readdir(gdir)) {
+      if (/^goauth-.*\.json$/.test(f)) await (await import("node:fs/promises")).unlink(path.join(gdir, f)).catch(() => {});
+    }
+  } catch { }
+  return rec;
+}
+
+export async function migrateToSingleGoogleFile(dataDir?: string): Promise<void> {
+  const hiddenDir = await ensureHiddenDir(dataDir);
+  const gdir = path.join(hiddenDir, "google");
+  try {
+    const settings = await loadAuthSettings(dataDir);
+    const files = (await readdir(gdir)).filter((f) => /^goauth-.*\.json$/.test(f));
+    if (!files.length) return;
+    // 选 settings 指向的那个或最新修改的一个做种子，把其余 scope 一并并入后删除
+    let seedFile = files.find((f) => "google/" + f && settings.googleOptionId && f === settings.googleOptionId + ".json") || files[0];
+    const mergeAll: Record<string, unknown> = {};
+    const allScopes: string[] = [];
+    for (const f of files) {
+      try {
+        const rec = JSON.parse(await readFile(path.join(gdir, f), "utf8"));
+        if (f === seedFile) Object.assign(mergeAll, rec);
+        const sc = Array.isArray(rec.scopes) ? rec.scopes.map(String) : String(rec.scopes || "").split(/\s+/).filter(Boolean);
+        for (const s of sc) if (!allScopes.includes(s)) allScopes.push(s);
+      } catch { }
+    }
+    const activeWasLegacy = settings.googleOptionId ? files.some((f) => f === settings.googleOptionId + ".json") : false;
+    if (!activeWasLegacy) {
+      // 若当前选中不是 goauth-*（例如用户自己选的别的 token），只迁移清理旧 goauth 文件，不覆盖用户当前选择
+      await writeSecretJson(path.join(gdir, MAIN_GOOGLE_ID + ".json"), { ...mergeAll, id: MAIN_GOOGLE_ID, kind: "oauth", scopes: allScopes });
+    } else {
+      await mergeAndSaveMainGoogle(dataDir, { ...mergeAll, scopes: allScopes }, true);
+      return;
+    }
+    for (const f of files) await (await import("node:fs/promises")).unlink(path.join(gdir, f)).catch(() => {});
+  } catch { }
 }
 
 export function maskSecret(v: string | undefined | null): string {
@@ -251,7 +323,7 @@ export async function discoverCredentials(dataDir?: string, force = false): Prom
         const id = String(rec.id || f.replace(".json", ""));
         if (rec.kind === "oauth" || (rec.refresh_token && rec.client_id)) {
           const sc = rec.scopes ? (Array.isArray(rec.scopes) ? rec.scopes.join(" ") : String(rec.scopes)) : "";
-          google.push({ id, label: String(rec.label || "插件内 Google OAuth"), category: "hidden-oauth", categoryLabel: "插件凭据库 · OAuth", sourceDetail: "插件隐藏目录 · 自动刷新 token", scopes: sc || undefined, hasSheetsScope: sc ? sc.includes("spreadsheets") : undefined });
+          google.push({ id, label: id === MAIN_GOOGLE_ID ? ("我的 Google 账号授权" + (sc.includes("spreadsheets") || scopeHasBq(sc) ? " · " + (sc.includes("spreadsheets") ? "表格" : "") + (scopeHasBq(sc) ? (sc.includes("spreadsheets") ? " + " : "") + "BigQuery" : "") : "")) : String(rec.label || "插件内 Google OAuth"), category: "hidden-oauth", categoryLabel: "插件凭据库 · 统一 Google 凭据", sourceDetail: "插件隐藏目录 · 原地更新单文件 · 自动刷新 token", scopes: sc || undefined, hasSheetsScope: sc ? scopeHasSheets(sc) : undefined });
         } else if (rec.kind === "oauth-client" || (rec.client_id && rec.client_secret && !rec.refresh_token)) {
           google.push({ id, label: String(rec.label || "OAuth 客户端配置"), category: "oauth-client", categoryLabel: "OAuth 客户端（待授权）", sourceDetail: "插件隐藏目录 · 需一键授权获取 token" });
         } else if (rec.kind === "service_account" || rec.client_email) {
@@ -348,7 +420,8 @@ export async function discoverCredentials(dataDir?: string, force = false): Prom
 
   let activeGoogleId = settings.googleOptionId && google.some((g) => g.id === settings.googleOptionId) ? settings.googleOptionId : "";
   if (!activeGoogleId) {
-    const hiddenSheets = google.find((g) => g.hasSheetsScope === true && g.category.startsWith("hidden"));
+    const mainG = google.find((g) => g.id === MAIN_GOOGLE_ID);
+    const hiddenSheets = mainG || google.find((g) => g.hasSheetsScope === true && g.category.startsWith("hidden"));
     activeGoogleId = hiddenSheets ? hiddenSheets.id : (google.find((g) => g.category === "gws-file")?.id || "");
   }
 
@@ -479,14 +552,14 @@ export async function getGoogleAccessToken(dataDir: string | undefined, optionId
   if (auth.mode === "access-token") return { accessToken: auth.accessToken, modeLabel: "Access Token" };
   if (auth.mode === "oauth") {
     const cached = tokenCache.get("g:" + auth.optionId);
-    if (cached && cached.expiresAt > Date.now() + 30000) return { accessToken: cached.accessToken, scope: cached.scope || cached.accessToken ? cached.scope : undefined, modeLabel: "OAuth" };
-    const resp = await fetch("https://oauth2.googleapis.com/token", {
-      method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ grant_type: "refresh_token", client_id: auth.clientId, client_secret: auth.clientSecret, refresh_token: auth.refreshToken }).toString(),
-      signal: AbortSignal.timeout(15000),
-    });
-    const j: any = await resp.json().catch(() => ({}));
-    if (!resp.ok || !j.access_token) throw new DataVoiceError("gws-auth", "Google refresh_token 换取 access_token 失败（HTTP " + resp.status + "）：" + String(j.error_description || j.error || "").slice(0, 120) + "。请在「凭据设置」重新授权 Google Sheets。");
+    if (cached && cached.expiresAt > Date.now() + 30000) return { accessToken: cached.accessToken, scope: cached.scope, modeLabel: "OAuth" };
+    const bodyForm = new URLSearchParams({ grant_type: "refresh_token", client_id: auth.clientId, client_secret: auth.clientSecret, refresh_token: auth.refreshToken }).toString();
+    const cr = await curlJson("POST", "https://oauth2.googleapis.com/token", { headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: bodyForm, timeoutSec: 20 });
+    const j: any = cr.data || {};
+    if (cr.status < 200 || cr.status >= 300 || !j.access_token) {
+      const errMsg = typeof j.error === "object" && j.error ? (j.error.message || JSON.stringify(j.error)) : (j.error_description || j.error || "");
+      throw new DataVoiceError("gws-auth", "Google refresh_token 换取 access_token 失败（HTTP " + cr.status + "）：" + String(errMsg).slice(0, 140) + "。请重新授权 Google 凭据。");
+    }
     const expiresAt = Date.now() + Number(j.expires_in || 3600) * 1000;
     tokenCache.set("g:" + auth.optionId, { accessToken: j.access_token, expiresAt, scope: String(j.scope || "") });
     if (auth.hiddenFile) {
@@ -501,19 +574,26 @@ export async function getGoogleAccessToken(dataDir: string | undefined, optionId
     const claim = Buffer.from(JSON.stringify({ iss: auth.clientEmail, scope, aud: "https://oauth2.googleapis.com/token", iat: now, exp: now + 3600 })).toString("base64url");
     const sig = crypto.sign("RSA-SHA256", Buffer.from(header + "." + claim), auth.privateKey.replace(/\\n/g, "\n")).toString("base64url");
     const assertion = header + "." + claim + "." + sig;
-    const resp = await fetch("https://oauth2.googleapis.com/token", {
-      method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }).toString(),
-      signal: AbortSignal.timeout(15000),
-    });
-    const j: any = await resp.json().catch(() => ({}));
-    if (!resp.ok || !j.access_token) throw new DataVoiceError("gws-auth", "服务账号换取 token 失败：" + String(j.error_description || j.error || "").slice(0, 140));
+    const cr = await curlJson("POST", "https://oauth2.googleapis.com/token", { headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }).toString(), timeoutSec: 20 });
+    const j: any = cr.data || {};
+    if (cr.status < 200 || cr.status >= 300 || !j.access_token) throw new DataVoiceError("gws-auth", "服务账号换取 token 失败：" + String(j.error_description || j.error || "").slice(0, 140));
     tokenCache.set("g:sa:" + auth.clientEmail, { accessToken: j.access_token, expiresAt: Date.now() + 3500 * 1000, scope });
     return { accessToken: j.access_token, scope, modeLabel: "服务账号" };
   }
   return { modeLabel: "未配置" };
 }
 
+export async function exchangeGoogleCode(clientId: string, clientSecret: string, code: string, redirectUri: string): Promise<any> {
+  const cr = await curlJson("POST", "https://oauth2.googleapis.com/token", {
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ code, client_id: clientId, client_secret: clientSecret, redirect_uri: redirectUri, grant_type: "authorization_code" }).toString(),
+    timeoutSec: 20,
+  });
+  if (cr.status < 200 || cr.status >= 300 || !(cr.data && cr.data.access_token)) {
+    throw new DataVoiceError("gws-auth", "换取 Google token 失败：" + String((cr.data && (cr.data.error_description || cr.data.error)) || ("HTTP " + cr.status)).slice(0, 140));
+  }
+  return cr.data;
+}
 export async function getFeishuTenantToken(appId: string, appSecret: string, brand = "feishu"): Promise<string> {
   const ck = appId + ":" + brand;
   const hit = feishuTokenCache.get(ck);
