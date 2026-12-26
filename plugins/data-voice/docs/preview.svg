@@ -28,9 +28,13 @@
     <path d="M110 178 C 180 178, 220 158, 286 152"/>
     <path d="M110 230 C 180 230, 220 168, 286 158"/>
   </g>
-  <!-- 中心枢纽：DSH（一个圆点）-->
+  <!-- 中心枢纽：DSH（圆 + 锤子 = 加工数据）-->
   <circle cx="322" cy="150" r="24" fill="#3b82f6"/>
   <circle cx="322" cy="150" r="36" fill="none" stroke="#dbeafe" stroke-width="2"/>
+  <g transform="rotate(-32 322 150)" fill="#ffffff">
+    <rect x="310" y="133" width="24" height="9" rx="2.5"/>
+    <rect x="319" y="142" width="6" height="22" rx="2.5"/>
+  </g>
   <g fill="none" stroke="#dbe4f0" stroke-width="2.5" stroke-linecap="round">
     <path d="M358 138 C 400 130, 420 96, 452 84"/>
     <path d="M362 150 C 410 150, 430 150, 452 150"/>
