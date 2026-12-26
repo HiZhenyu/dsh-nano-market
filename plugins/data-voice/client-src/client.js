@@ -898,18 +898,23 @@ function createDataVoiceSource(ctx) {
       clipboardText(ref) {
         return dvRefToClip(ref);
       },
-      serialize(ref) {
+      async serialize(ref) {
         const clip = dvRefToClip(ref);
-        if (typeof ref === 'string' && ref.startsWith('tbl:')) {
-          const r = ref.slice(4); const i = r.indexOf(':');
-          const src = i > 0 ? r.slice(0, i) : r; const tbl = i > 0 ? r.slice(i + 1) : '';
-          return Promise.resolve('<data_source ref="' + clip + '" sourceId="' + src + '" tableId="' + tbl + '"/>');
+        const esc = (s) => String(s).split("&").join("&amp;").split('"').join("&quot;");
+        if (typeof ref === "string" && ref.startsWith("tbl:")) {
+          const r = ref.slice(4); const i = r.indexOf(":");
+          const src = i > 0 ? r.slice(0, i) : r; const tbl = i > 0 ? r.slice(i + 1) : "";
+          const label = src + "." + tbl; // 与 onPick 的 insert.label 完全一致
+          return "<data_source ref=\"" + esc(clip) + "\" label=\"" + esc(label) + "\" appearance=\"file\" sourceId=\"" + esc(src) + "\" tableId=\"" + esc(tbl) + "\"/>";
         }
-        if (typeof ref === 'string' && ref.startsWith('src:')) {
+        if (typeof ref === "string" && ref.startsWith("src:")) {
           const src = ref.slice(4);
-          return Promise.resolve('<data_source ref="' + clip + '" sourceId="' + src + '"/>');
+          const idx = await getIndex();
+          const s = (Array.isArray(idx.sources) ? idx.sources : []).find((x) => x.id === src);
+          const label = s ? (s.name || s.id) : src; // 与输入框里的显示名完全一致
+          return "<data_source ref=\"" + esc(clip) + "\" label=\"" + esc(label) + "\" appearance=\"folder\" sourceId=\"" + esc(src) + "\"/>";
         }
-        return Promise.resolve(clip);
+        return clip;
       },
     },
     openReference() { return false; },
@@ -1024,32 +1029,39 @@ function apply(ctx) {
             scope.effect(() => scope.uiConversation.userText.register({
               id: "dataSource", order: 20,
               match(text, from) {
-                if (typeof text !== 'string') return undefined;
-                const idx = text.indexOf('<data_source ', from);
+                if (typeof text !== "string") return undefined;
+                const idx = text.indexOf("<data_source ", from);
                 if (idx < 0) return undefined;
-                const gt = text.indexOf('>', idx);
+                const gt = text.indexOf(">", idx);
                 if (gt < 0) return undefined;
                 let end = gt + 1;
-                if (text[gt - 1] !== '/') {
-                  const closeTag = '</data_source>';
-                  const ci = text.indexOf(closeTag, gt);
+                if (text[gt - 1] !== "/") {
+                  const ci = text.indexOf("</data_source>", gt);
                   if (ci < 0) return undefined;
-                  end = ci + closeTag.length;
+                  end = ci + "</data_source>".length;
                 }
                 const head = text.slice(idx, gt);
-                const r0 = head.indexOf('ref="');
-                let label = '@数据源';
-                if (r0 >= 0) { const r1 = head.indexOf('"', r0 + 5); if (r1 > r0 + 5) label = head.slice(r0 + 5, r1); }
-                return { id: 'dataSource', start: idx, end, data: { label } };
+                const attr = (k) => {
+                  const m = head.match(new RegExp(k + '="([^"]*)"'));
+                  return m ? m[1].split("&quot;").join('"').split("&amp;").join("&") : "";
+                };
+                const refVal = attr("ref") || attr("sourceId");
+                const label = attr("label") || refVal || "@数据源";
+                let appearance = attr("appearance");
+                if (appearance !== "file" && appearance !== "folder") appearance = attr("tableId") ? "file" : "folder";
+                return { id: "dataSource", start: idx, end, data: { label, appearance } };
               },
             }), "data-voice: userText rule");
             scope.effect(() => scope.slots.inject("conversation.user.text.node", () => scope.slots.register({
               name: "conversation.user.text.node", key: "dataSource", priority: 100,
             }, (props) => {
-              const label = (props && props.node && props.node.data && props.node.data.label) || '@数据源';
-              const inner = React.createElement('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '12px' } }, label);
-              return React.createElement('span', { title: (props && props.raw) || label, style: { display: 'inline-block' } },
-                typeof P.Tag === 'function' ? React.createElement(P.Tag, { tone: 'neutral' }, inner) : inner);
+              const nd = (props && props.node && props.node.data) || {};
+              const label = nd.label || "@数据源";
+              const appearance = (nd.appearance === "file" || nd.appearance === "folder") ? nd.appearance : "folder";
+              if (typeof P.ReferenceChip === "function") {
+                return React.createElement(P.ReferenceChip, { appearance, label, title: label });
+              }
+              return React.createElement("span", { style: { color: "#3b82f6", fontWeight: 500 } }, label);
             })), "data-voice: transcript chip slot");
           } catch (e) { try { window.__DV_TAG_ERR__ = String(e && e.message || e); } catch { } }
         });
