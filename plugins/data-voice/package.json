@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "icon": "./icon.svg",
   "private": false,
-  "description": "DataVoice (数说) — team data-analysis workspace for DSH: multi-source registration (local files/SQLite, phase 2 BigQuery/Feishu/Google Sheets), @source.table references with self-evolving table profiles, and a sidebar panel.",
+  "description": "DataVoice (数说) — your data-analysis workspace for DSH: connect multiple data sources (local files, SQLite, demo data; BigQuery/Feishu/Google Sheets coming), explore, analyze and surface insights, and produce reports.",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.mjs",

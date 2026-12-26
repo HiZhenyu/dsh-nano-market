@@ -14,7 +14,8 @@ import { probeSource } from "./probes.js";
 import { registerDataVoiceTools } from "./tools.js";
 import { writeIndexSnapshots } from "./snapshot.js";
 
-export const inject = ["tools", "workspaceRegistry"];
+// configEditor：源注册表写回宿主配置的必经服务（未声明 inject 则 ctx.configEditor 为 undefined）
+export const inject = ["tools", "workspaceRegistry", "configEditor"];
 
 export const Config = z.object({
   enabled: z.boolean().default(true),
@@ -79,43 +80,24 @@ export function apply(ctx: any, config: any = {}) {
   const plain = plainConfig(config);
   if (!plain.enabled) return () => {};
 
-  // v2 源注册表：config.sources 单一事实源。store 走 override 模式，写操作经 configEditor 落回
-  // 配置（宿主 reconcile + 插件重跑）；config.sources 为空且旧 sources.json 有数据时一次性迁移
-  // （旧文件改名 .migrated，幂等）。configEditor 缺席 → 降级文件模式（工具可用，面板添加不可用）。
+  // v2 源注册表：config.sources 单一事实源（configEditorReady 时启用 config 模式）。
+  // 迁移策略：宿主侧不做迁移（apply 事务内 configEditor.edit 必嵌套死锁，真机实证）——
+  // 由面板首次保存自然迁移：面板把「索引快照中的现有源 + 新源」整体写入 config.sources，
+  // config 非空后自动切 config 模式；文件模式期间面板/工具照常读旧注册表。
   let entryId: unknown = undefined;
   try {
-    entryId = ctx.configEditor?.entries?.().find?.((e: { name?: string }) => e.name === "@oh-summy/data-voice");
+    const entries = ctx.configEditor?.entries?.() ?? [];
+    entryId = entries.find((e: { name?: string; id?: string }) => e.id === "include:data-voice" || e.name === "@oh-summy/data-voice");
   } catch { entryId = undefined; }
   const configEditorReady = !!entryId && typeof ctx.configEditor?.edit === "function";
-  let storeOptions: { sources?: Array<Record<string, unknown>>; onPersist?: (s: Array<Record<string, unknown>>) => Promise<void> } | undefined;
-  if (configEditorReady) {
-    if (plain.sources.length === 0) {
-      // 一次性迁移：旧 sources.json 有数据 → 写入 config + 旧文件改名（幂等）。
-      // 迁移是异步的（apply 同步）：本次装配保持文件模式，config 写入触发重跑后切换 config 模式。
-      void (async () => {
-        try {
-          const legacyPath = path.join(plain.dataDir || path.join(homedir(), ".datavoice"), "sources.json");
-          const raw = JSON.parse(await readFile(legacyPath, "utf8"));
-          const legacy = Array.isArray(raw) ? raw : Array.isArray(raw?.sources) ? raw.sources : [];
-          if (legacy.length > 0) {
-            await ctx.configEditor.edit(entryId, (current: Record<string, unknown>) => ({ ...current, sources: legacy }));
-            await rename(legacyPath, legacyPath + ".migrated");
-          }
-        } catch { /* 无旧文件或读失败：跳过迁移 */ }
-      })();
-    } else {
-      storeOptions = {
-        sources: plain.sources as Array<Record<string, unknown>>,
-        onPersist: async (next: Array<Record<string, unknown>>) => {
-          await ctx.configEditor.edit(entryId, (current: Record<string, unknown>) => ({ ...current, sources: next }));
-        },
-      };
-    }
-  } else {
+  if (!configEditorReady) {
     ctx?.logger?.warn?.("[data-voice] configEditor 不可用——源注册表降级文件模式，面板添加不可用");
   }
-
-  // plain.sources 来自宿主 config（宽松 Record），store 构造器内再做 SourceConfig 级校验
+  const storeOptions = configEditorReady
+    ? { sources: plain.sources as never, onPersist: async (next: Array<Record<string, unknown>>) => {
+        await ctx.configEditor.edit(entryId, (current: Record<string, unknown>) => ({ ...current, sources: next }));
+      } }
+    : undefined;
   const store = new DataVoiceStore(plain.dataDir, storeOptions as never);
 
   // 服务注册：client 面板（Task 6/7）与后续任务经 ctx.dataVoice 消费；

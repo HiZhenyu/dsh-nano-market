@@ -1221,6 +1221,7 @@ async function buildIndexSnapshot(store, tenant) {
 			visibility: s.visibility,
 			owner: s.owner,
 			params: s.params ?? {},
+			createdAt: s.createdAt ?? "",
 			...s.lastProbe !== void 0 ? { lastProbe: s.lastProbe } : {},
 			...s.probeOk !== void 0 ? { probeOk: s.probeOk } : {}
 		})),
@@ -1242,7 +1243,11 @@ async function writeIndexSnapshots(store, tenant, workspaceRoots = []) {
 	} catch {}
 }
 // src/index.ts
-const inject = ["tools", "workspaceRegistry"];
+const inject = [
+	"tools",
+	"workspaceRegistry",
+	"configEditor"
+];
 const Config = z.object({
 	enabled: z.boolean().default(true),
 	dataDir: z.string().default(""),
@@ -1287,37 +1292,21 @@ function apply(ctx, config = {}) {
 	if (!plain.enabled) return () => {};
 	let entryId = void 0;
 	try {
-		entryId = ctx.configEditor?.entries?.().find?.((e) => e.name === "@oh-summy/data-voice");
+		entryId = (ctx.configEditor?.entries?.() ?? []).find((e) => e.id === "include:data-voice" || e.name === "@oh-summy/data-voice");
 	} catch {
 		entryId = void 0;
 	}
 	const configEditorReady = !!entryId && typeof ctx.configEditor?.edit === "function";
-	let storeOptions;
-	if (configEditorReady) {
-		if (plain.sources.length === 0) (async () => {
-			try {
-				const legacyPath = path.join(plain.dataDir || path.join(homedir(), ".datavoice"), "sources.json");
-				const raw = JSON.parse(await readFile(legacyPath, "utf8"));
-				const legacy = Array.isArray(raw) ? raw : Array.isArray(raw?.sources) ? raw.sources : [];
-				if (legacy.length > 0) {
-					await ctx.configEditor.edit(entryId, (current) => ({
-						...current,
-						sources: legacy
-					}));
-					await rename(legacyPath, legacyPath + ".migrated");
-				}
-			} catch {}
-		})();
-		else storeOptions = {
-			sources: plain.sources,
-			onPersist: async (next) => {
-				await ctx.configEditor.edit(entryId, (current) => ({
-					...current,
-					sources: next
-				}));
-			}
-		};
-	} else ctx?.logger?.warn?.("[data-voice] configEditor 不可用——源注册表降级文件模式，面板添加不可用");
+	if (!configEditorReady) ctx?.logger?.warn?.("[data-voice] configEditor 不可用——源注册表降级文件模式，面板添加不可用");
+	const storeOptions = configEditorReady ? {
+		sources: plain.sources,
+		onPersist: async (next) => {
+			await ctx.configEditor.edit(entryId, (current) => ({
+				...current,
+				sources: next
+			}));
+		}
+	} : void 0;
 	const store = new DataVoiceStore(plain.dataDir, storeOptions);
 	try {
 		ctx.dataVoice = {

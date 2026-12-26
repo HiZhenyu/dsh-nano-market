@@ -60,6 +60,8 @@ export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string):
     sources: sources.map((s) => ({
       id: s.id, name: s.name, kind: s.kind, visibility: s.visibility, owner: s.owner,
       params: s.params ?? {},
+      // 面板首次保存自然迁移需要完整 SourceConfig 字段（合并进 config.sources）
+      createdAt: s.createdAt ?? "",
       ...(s.lastProbe !== undefined ? { lastProbe: s.lastProbe } : {}),
       ...(s.probeOk !== undefined ? { probeOk: s.probeOk } : {}),
     })),

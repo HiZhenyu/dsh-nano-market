@@ -228,8 +228,15 @@ function DataVoicePanel(ctx, writer) {
     if (!writer) return;
     const id = draft.id.trim();
     if (!/^[A-Za-z0-9_.-]+$/.test(id)) { setFormErr(t.badId); return; }
-    const list = writer.current();
-    if (list.some((s) => s.id === id)) { setFormErr(t.dupId); return; }
+    // 基座合并：config.sources 非空用它；为空（文件模式首存）用索引快照里的现有源——
+    // 这样首次保存即把旧注册表整体迁入 config（宿主侧迁移因 HMR 事务死锁已移除）
+    const configList = writer.current();
+    const indexSources = (index && Array.isArray(index.sources)) ? index.sources : [];
+    const base = configList.length > 0 ? configList : indexSources.map((s) => ({
+      id: s.id, kind: s.kind, name: s.name, visibility: s.visibility,
+      owner: s.owner || "current-user", params: s.params || {}, tags: s.tags || [], createdAt: s.createdAt || "",
+    }));
+    if (base.some((s) => s.id === id)) { setFormErr(t.dupId); return; }
     const params = {};
     if (draft.kind === "local" && draft.rootPath.trim()) params.rootPath = draft.rootPath.trim();
     if (draft.kind === "sqlite" && draft.dbPath.trim()) params.dbPath = draft.dbPath.trim();
@@ -241,7 +248,7 @@ function DataVoicePanel(ctx, writer) {
     };
     setSaveState("saving"); setFormErr("");
     try {
-      await writer.save(list.concat([entry]));
+      await writer.save(base.concat([entry]));
       setSaveState("saved"); setShowForm(false);
       setDraft({ ...draft, id: "", name: "", rootPath: "", dbPath: "", tags: "" });
       setTimeout(() => refresh(), 1200); setTimeout(() => refresh(), 4000);
