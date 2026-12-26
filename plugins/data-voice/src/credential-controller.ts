@@ -33,12 +33,15 @@ interface Deps {
   dataDir: string;
   publish: (s: CredentialSnapshot) => Promise<void>;
   onCredentialChanged: (platform: "feishu" | "google") => Promise<void>;
+  resolveLink?: (url: string) => Promise<unknown>;
+  onResolvedLink?: (res: unknown) => Promise<void>;
 }
 
 export function createCredentialController(deps: Deps) {
   const testResults: Record<string, CredOptionTest> = {};
   let oauthFlow: OAuthFlowState = { status: "idle", message: "" };
   let currentServer: http.Server | null = null;
+  let pendingResolveUrl = '';
   let running = false;
   let pendingAction: string | null = null;
 
@@ -234,6 +237,7 @@ export function createCredentialController(deps: Deps) {
         await buildAndPublish();
         return;
       }
+      pendingResolveUrl = String(cmd.urlToResolve || "").trim();
       await runLoopbackOAuth(clientId, clientSecret, String(cmd.label || "Google Sheets 账号授权"), dir);
       return;
     }
@@ -297,6 +301,14 @@ export function createCredentialController(deps: Deps) {
             await buildAndPublish();
             res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
             res.end("<meta charset=utf-8><body style='font-family:system-ui;padding:40px;text-align:center'><h2 style='color:#16a34a'>✓ Google Sheets 授权成功</h2><p>凭据已安全保存到数说隐藏目录。你可以关闭此页面回到数说。</p></body>");
+            // 续跑授权前挂起的链接识别（在添加页原地授权的场景）
+            if (pendingResolveUrl && deps.resolveLink && deps.onResolvedLink) {
+              const targetUrl = pendingResolveUrl;
+              try {
+                const lr = await deps.resolveLink(targetUrl);
+                await deps.onResolvedLink(lr);
+              } catch { }
+            }
             await deps.onCredentialChanged("google").catch(() => {});
             finish();
           } catch (e) {
@@ -325,8 +337,15 @@ export function createCredentialController(deps: Deps) {
       const buf = await readFile(qrFile);
       qrDataUrl = "data:image/png;base64," + buf.toString("base64");
     } catch { /* 无 lark-cli 时只展示链接 */ }
-    oauthFlow = { status: "authorizing", verificationUrl: authUrl, ...(qrDataUrl ? { qrDataUrl } : {}), message: "请打开链接（或扫码）用 Google 账号登录并允许表格只读权限，完成后自动保存到隐藏目录" };
+    oauthFlow = { status: "authorizing", verificationUrl: authUrl, ...(qrDataUrl ? { qrDataUrl } : {}), message: "请在自动打开的浏览器页面里登录 Google 账号并允许表格只读权限（也可扫码），完成后此处自动填入表格标题" };
     await buildAndPublish();
+    // macOS 下自动在默认浏览器打开 Google 授权页（失败也不影响面板里的按钮与二维码）
+    try {
+      if (process.platform === "darwin") {
+        const child = execFile("open", [authUrl], { timeout: 8000 }, () => {});
+        child.unref?.();
+      }
+    } catch { }
     await finished;
   };
 

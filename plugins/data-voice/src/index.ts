@@ -288,6 +288,8 @@ export function apply(ctx: any, config: any = {}) {
   const credController = createCredentialController({
     dataDir: store.dataDir,
     publish: async (s) => { credentialsState = s; await sync(); },
+    resolveLink: async (url) => resolveLinkInfo(url),
+    onResolvedLink: async (res) => { linkResolution = { ...(res as LinkResolution), nonce: Date.now() }; await sync(); },
     onCredentialChanged: async (platform) => {
       // 凭据变更后：自动重拉该平台的源，并重试当前未成功的链接识别
       const list = await store.listSources();

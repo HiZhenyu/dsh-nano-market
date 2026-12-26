@@ -4005,6 +4005,7 @@ function createCredentialController(deps) {
 		message: ""
 	};
 	let currentServer = null;
+	let pendingResolveUrl = "";
 	let running = false;
 	let pendingAction = null;
 	const buildAndPublish = async () => {
@@ -4324,6 +4325,7 @@ function createCredentialController(deps) {
 				await buildAndPublish();
 				return;
 			}
+			pendingResolveUrl = String(cmd.urlToResolve || "").trim();
 			await runLoopbackOAuth(clientId, clientSecret, String(cmd.label || "Google Sheets 账号授权"), dir);
 			return;
 		}
@@ -4430,6 +4432,13 @@ function createCredentialController(deps) {
 						await buildAndPublish();
 						res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
 						res.end("<meta charset=utf-8><body style='font-family:system-ui;padding:40px;text-align:center'><h2 style='color:#16a34a'>✓ Google Sheets 授权成功</h2><p>凭据已安全保存到数说隐藏目录。你可以关闭此页面回到数说。</p></body>");
+						if (pendingResolveUrl && deps.resolveLink && deps.onResolvedLink) {
+							const targetUrl = pendingResolveUrl;
+							try {
+								const lr = await deps.resolveLink(targetUrl);
+								await deps.onResolvedLink(lr);
+							} catch {}
+						}
 						await deps.onCredentialChanged("google").catch(() => {});
 						finish();
 					} catch (e) {
@@ -4466,9 +4475,12 @@ function createCredentialController(deps) {
 			status: "authorizing",
 			verificationUrl: authUrl,
 			...qrDataUrl ? { qrDataUrl } : {},
-			message: "请打开链接（或扫码）用 Google 账号登录并允许表格只读权限，完成后自动保存到隐藏目录"
+			message: "请在自动打开的浏览器页面里登录 Google 账号并允许表格只读权限（也可扫码），完成后此处自动填入表格标题"
 		};
 		await buildAndPublish();
+		try {
+			if (process.platform === "darwin") execFile("open", [authUrl], { timeout: 8e3 }, () => {}).unref?.();
+		} catch {}
 		await finished;
 	};
 	const handle = async (raw) => {
@@ -4753,6 +4765,14 @@ function apply(ctx, config = {}) {
 		dataDir: store.dataDir,
 		publish: async (s) => {
 			credentialsState = s;
+			await sync();
+		},
+		resolveLink: async (url) => resolveLinkInfo(url),
+		onResolvedLink: async (res) => {
+			linkResolution = {
+				...res,
+				nonce: Date.now()
+			};
 			await sync();
 		},
 		onCredentialChanged: async (platform) => {

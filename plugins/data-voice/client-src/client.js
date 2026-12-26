@@ -331,6 +331,11 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const updCf = (patch) => setCf((prev) => Object.assign({}, prev, patch));
   const cs = index && index.credentials ? index.credentials : null;
   const settingsTriedRef = React.useRef(false);
+  React.useEffect(() => {
+    if (!cs || !cs.oauthFlow || cs.oauthFlow.status !== "authorizing") return undefined;
+    const t = setInterval(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, 1200);
+    return () => clearInterval(t);
+  }, [cs && cs.oauthFlow && cs.oauthFlow.status, ctx]);
   const [formErr, setFormErr] = React.useState("");
   const [saveState, setSaveState] = React.useState("idle");
   const [confirmId, setConfirmId] = React.useState(null);
@@ -856,7 +861,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
             React.createElement("div", { style: { fontWeight: 600, color: "#16a34a" } }, "✓ " + (linkMeta.typeLabel || "") + " · " + (linkMeta.title || "")),
             linkMeta.tableCount !== undefined ? React.createElement("div", { style: { color: "var(--dsw-alias-label-secondary)", marginTop: "2px" } }, "共 " + linkMeta.tableCount + " 张表") : null)
         : linkMeta && !linkMeta.ok && isGoogleLink
-          ? React.createElement("div", { style: { marginTop: "8px", fontSize: "11.5px", color: "#d97706" } }, "Google 表格暂未直接读到——可点「⚙ 凭据设置」一键授权 Google Sheets，或点底部「预览」重试")
+          ? null
           : null
   ) : null;
 
@@ -925,6 +930,32 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     ),
   );
 
+  const gsAuthorizing = !!(cs && cs.oauthFlow && cs.oauthFlow.status === "authorizing" && cs.oauthFlow.verificationUrl);
+  const googleLinkFailed = !!(isGoogleLink && linkMeta && linkMeta.url === draft.url.trim() && !linkMeta.ok);
+  async function startInlineGoogleAuth(urlForLink) {
+    setLinkMeta(null); setFormErr("");
+    await runCred({ action: "start-google-oauth", urlToResolve: String(urlForLink || "").trim() || undefined });
+  }
+
+  const googleAuthInline = isGoogleLink && (googleLinkFailed || gsAuthorizing) ? React.createElement("div", { className: "dv-clean-card", style: { marginTop: "10px", padding: "12px 13px", background: "var(--dsw-alias-bg-layer-2, #f8fafc)", borderRadius: "10px", border: "1px solid rgba(59,130,246,0.2)" } },
+    gsAuthorizing
+      ? React.createElement("div", { style: { display: "flex", gap: "12px", alignItems: "center" } },
+          renderQr(cs.oauthFlow.qrDataUrl),
+          React.createElement("div", { style: { minWidth: 0 } },
+            React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "请在刚打开的 Google 页面里登录授权"),
+            React.createElement("div", { style: { marginTop: "8px" } },
+              React.createElement("a", { className: "dv-primary-btn", href: cs.oauthFlow.verificationUrl, target: "_blank", rel: "noreferrer", style: { display: "inline-block", textDecoration: "none", fontSize: "12px", padding: "6px 12px" } }, "在浏览器中授权 Google Sheets")),
+            React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "也可用手机/另一台设备扫码；授权成功后这里自动填入标题"))
+        )
+      : React.createElement("div", null,
+          React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "这个 Google 表格需要账号授权才能读取"),
+          React.createElement("div", { style: { ...small, fontSize: "11.5px", marginTop: "4px" } }, "点一下会自动打开 Google 登录页，授权后这里自动拉出所有 sheet"),
+          React.createElement("div", { style: { display: "flex", gap: "8px", alignItems: "center", marginTop: "10px", flexWrap: "wrap" } },
+            React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => startInlineGoogleAuth(draft.url) }, "一键授权 Google Sheets"),
+            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)" }, onClick: () => setShowSettings(true) }, "手动设置 Token")),
+          cs && cs.oauthFlow && cs.oauthFlow.status === "error" && cs.oauthFlow.message ? React.createElement("div", { style: { marginTop: "6px", fontSize: "11.5px", color: "#d97706" } }, cs.oauthFlow.message) : null
+        )
+  ) : null;
   const addColLink = React.createElement("div", { className: "dv-clean-card dv-add-card" + (draft.mode === "link" ? " dv-add-card-on" : "") },
     addCardHead("link", "sheet", "在线表格链接", null),
     React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "5px" } }, "粘贴飞书 wiki / base / sheets 或 Google Sheets 链接"),
@@ -934,8 +965,9 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       onFocus: () => { if (draft.url.trim()) setDraft((p) => ({ ...p, mode: "link" })); },
     }),
     linkStatusView,
+    googleAuthInline,
     feishuCard,
-    !linkStatusView && !feishuCard ? React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "粘贴后自动识别标题，也可点下方「预览」拉取全部表") : null,
+    !linkStatusView && !feishuCard && !googleAuthInline ? React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "粘贴后自动识别标题，也可点下方「预览」拉取全部表") : null,
     dupNotice(draftUrlDup()),
   );
 
@@ -1279,8 +1311,9 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       errIsLark ? ("已读到《" + (viewSrc.name || "") + "》的标题，还差读取表格内容的权限") : "暂时没能拉取到表"),
     React.createElement("div", { style: { fontSize: "12.5px", color: "var(--dsw-alias-label-secondary)", marginTop: "5px", lineHeight: 1.6 } },
       errIsLark ? "授权飞书个人身份（或给应用勾选表格权限）后，会把里面的所有 sheet / 数据表自动全部拉回来。" : probeErr.message),
+    gsAuthorizing && viewSrc && viewSrc.kind === "gws-sheet" ? React.createElement("div", { key: "gwsQrBlockProbe", style: { display: "flex", gap: "12px", alignItems: "center", marginTop: "12px", padding: "10px", borderRadius: "10px", background: "#fff" } }, renderQr(cs.oauthFlow.qrDataUrl), React.createElement("a", { className: "dv-primary-btn", href: cs.oauthFlow.verificationUrl, target: "_blank", rel: "noreferrer", style: { display: "inline-block", textDecoration: "none", fontSize: "12px", padding: "6px 12px" } }, "在浏览器中授权 Google Sheets")) : null,
     React.createElement("div", { style: { display: "flex", gap: "10px", alignItems: "center", marginTop: "12px", flexWrap: "wrap" } },
-      !fsAuthorizing ? React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runFs("auth", (viewSrc.params && viewSrc.params.url) ? viewSrc.params.url : "") }, "一键授权飞书并自动拉表") : null,
+      viewSrc && viewSrc.kind === "gws-sheet" ? (!gsAuthorizing ? React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => startInlineGoogleAuth("") }, "一键授权 Google Sheets") : React.createElement("span", { style: { fontSize: "12px", color: "#3b82f6" } }, "正在等待 Google 授权完成…（二维码/链接见上方或已打开的浏览器页）")) : (!fsAuthorizing ? React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runFs("auth", (viewSrc.params && viewSrc.params.url) ? viewSrc.params.url : "") }, "一键授权飞书并自动拉表") : null),
       errIsLark && scopeApplyUrl ? React.createElement("a", { className: "dv-sub-btn", href: scopeApplyUrl, target: "_blank", rel: "noreferrer", style: { textDecoration: "none", display: "inline-block", fontSize: "12.5px" } }, "去飞书后台勾选表格权限 ↗") : null
     )
   ) : null;
