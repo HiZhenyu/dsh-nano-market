@@ -248,7 +248,7 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
   // ⑤ 登记数据源（v1：注册走对话——UI 向导后补；visibility 仅登记不做判定，§16.1）
   const addSource: DataVoiceToolDef = {
     name: 'datavoice_add_source',
-    description: '登记一个数据源到 data-voice：kind 决定适配器（demo=内置示例/local=本地文件或文件夹/sqlite=本地 SQLite 库/pg=PostgreSQL）；登记后用 datavoice_list_tables 浏览表。local 源 params.rootPath 填文件夹或单文件路径（支持 CSV/TSV/JSON/JSONL）；sqlite 源 params.dbPath 填 .db/.sqlite 文件路径；pg 源 params 填 host/port/user/database（可选 password）。',
+    description: '登记一个数据源到 data-voice：kind 决定适配器（demo=内置示例/local=本地文件或文件夹/sqlite=本地 SQLite 库/pg=PostgreSQL）；登记后用 datavoice_list_tables 浏览表。local 源 params.rootPath 填文件夹或单文件路径（支持 CSV/TSV/Excel(.xlsx/.xls)/JSON/JSONL，Excel 读首个工作表）；sqlite 源 params.dbPath 填 .db/.sqlite 文件路径；pg 源 params 填 host/port/user/database（可选 password）。',
     parameters: {
       type: 'object',
       properties: {

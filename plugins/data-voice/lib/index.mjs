@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import z from "@deepseek-ai/schemastery";
 import { isVolatile } from "@deepseek-ai/cosmokit";
 import { accessSync, constants, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
@@ -33,8 +34,9 @@ const SOURCE_KINDS = [
 ];
 const VISIBILITIES = ["personal", "shared"];
 const ID_WHITELIST = /^[A-Za-z0-9_.-]+$/;
+const TABLE_ID_WHITELIST = /^[\p{L}\p{N}_]([\p{L}\p{N}_. -]*[\p{L}\p{N}_-])?$/u;
 function checkId(value, what) {
-	if (typeof value !== "string" || value.length === 0 || !ID_WHITELIST.test(value) || value.includes("..")) throw new DataVoiceError("bad-id", what + " 不在白名单 [A-Za-z0-9_.-]+（即计划所称的 [w 反斜杠 . -] 类）或含 .. 逃逸段: " + JSON.stringify(value));
+	if (!(what === "tableId" ? typeof value === "string" && value.length > 0 && value.length <= 120 && TABLE_ID_WHITELIST.test(value) && !value.includes("..") : typeof value === "string" && value.length > 0 && ID_WHITELIST.test(value) && !value.includes(".."))) throw new DataVoiceError("bad-id", what + (what === "tableId" ? " 含非法字符或逃逸段（支持中文/英文/数字，禁斜杠与 ..）: " : " 不在白名单 [A-Za-z0-9_.-]+ 或含 .. 逃逸段: ") + JSON.stringify(value));
 	return value;
 }
 async function readRegistry(dir) {
@@ -743,11 +745,42 @@ async function probeSource(cfg) {
 	}
 }
 // src/adapters/local.ts
+const nodeRequire = createRequire(import.meta.url);
+function xlsxMod() {
+	return nodeRequire("xlsx");
+}
+function sheetVal(v) {
+	if (v instanceof Date) return v.toISOString().slice(0, 10);
+	return v;
+}
+async function readSheetRecords(file) {
+	try {
+		const XLSX = xlsxMod();
+		const wb = XLSX.read(await readFile(file), {
+			type: "buffer",
+			cellDates: true
+		});
+		if (!wb.SheetNames.length) throw new Error("工作簿无工作表");
+		const ws = wb.Sheets[wb.SheetNames[0]];
+		return XLSX.utils.sheet_to_json(ws, {
+			defval: null,
+			raw: true
+		}).map((r) => {
+			const out = {};
+			for (const [k, v] of Object.entries(r)) out[k] = sheetVal(v);
+			return out;
+		});
+	} catch (error) {
+		throw new DataVoiceError("bad-data", "Excel 文件读取失败（非有效 xlsx/xls 或无数据）: " + path.basename(file) + "（" + error.message + "）");
+	}
+}
 const TABLE_EXTS = [
 	"csv",
 	"tsv",
 	"json",
-	"jsonl"
+	"jsonl",
+	"xlsx",
+	"xls"
 ];
 const MAX_PROBE_ROWS = 20;
 const MAX_SAMPLE_ROWS$1 = 2e3;
@@ -763,6 +796,7 @@ function tableIdOf(relNoExt) {
 	return relNoExt.split(path.sep).join("__");
 }
 function parseDelimited(text, delim) {
+	if (text.charCodeAt(0) === 65279) text = text.slice(1);
 	const rows = [];
 	let cur = [];
 	let field = "";
@@ -926,6 +960,25 @@ async function describeTableInRoot(root, cfg, tableId) {
 			probedAt
 		};
 	}
+	if (ext === "xlsx" || ext === "xls") {
+		const recs = (await readSheetRecords(file)).slice(0, MAX_PROBE_ROWS);
+		if (recs.length === 0) throw new DataVoiceError("bad-data", "Excel 表为空（无数据行）: " + tableId);
+		const keys = [];
+		for (const r of recs) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
+		return {
+			columns: keys.map((name) => {
+				const values = recs.map((r) => r[name] === void 0 || r[name] === null ? "" : String(r[name])).filter((v) => v !== "");
+				const nullable = recs.some((r) => r[name] === void 0 || r[name] === null || r[name] === "");
+				return {
+					name,
+					type: inferColumnType(values),
+					nullable,
+					...values.length > 0 ? { sample: values[0] } : {}
+				};
+			}),
+			probedAt
+		};
+	}
 	throw new DataVoiceError("bad-table", "不支持的表扩展名: " + ext);
 }
 /** shared：root + tableId → 前 n 行（n 截断；上限 2000；n<=0 空）。CSV/TSV 值保持原样字符串。 */
@@ -961,6 +1014,7 @@ async function sampleTableInRoot(root, cfg, tableId, n) {
 		}
 		return out;
 	}
+	if (ext === "xlsx" || ext === "xls") return (await readSheetRecords(file)).slice(0, limit);
 	throw new DataVoiceError("bad-table", "不支持的表扩展名: " + ext);
 }
 const localAdapter = {
@@ -1318,7 +1372,7 @@ function createDataVoiceTools(deps) {
 		},
 		{
 			name: "datavoice_add_source",
-			description: "登记一个数据源到 data-voice：kind 决定适配器（demo=内置示例/local=本地文件或文件夹/sqlite=本地 SQLite 库/pg=PostgreSQL）；登记后用 datavoice_list_tables 浏览表。local 源 params.rootPath 填文件夹或单文件路径（支持 CSV/TSV/JSON/JSONL）；sqlite 源 params.dbPath 填 .db/.sqlite 文件路径；pg 源 params 填 host/port/user/database（可选 password）。",
+			description: "登记一个数据源到 data-voice：kind 决定适配器（demo=内置示例/local=本地文件或文件夹/sqlite=本地 SQLite 库/pg=PostgreSQL）；登记后用 datavoice_list_tables 浏览表。local 源 params.rootPath 填文件夹或单文件路径（支持 CSV/TSV/Excel(.xlsx/.xls)/JSON/JSONL，Excel 读首个工作表）；sqlite 源 params.dbPath 填 .db/.sqlite 文件路径；pg 源 params 填 host/port/user/database（可选 password）。",
 			parameters: {
 				type: "object",
 				properties: {

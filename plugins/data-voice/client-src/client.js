@@ -49,7 +49,7 @@ const zh = {
   visPersonal: "个人（仅本人）",
   visShared: "公共（团队共享）",
   formOwner: "登记人",
-  formPathLocal: "本地路径（文件夹或 CSV/TSV/JSON/JSONL 文件）",
+  formPathLocal: "本地路径（文件夹或 CSV/Excel/TSV/JSON/JSONL 文件）",
   formPathSqlite: "SQLite 文件路径（.db / .sqlite）",
   formTags: "业务标签（逗号分隔，初始键：订单/客户/财务…）",
   submit: "登记并探查",
@@ -499,7 +499,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
         onClick: () => setDraft((prev) => ({ ...prev, mode: key })),
       }, label))),
     draft.mode === 'local' ? React.createElement('div', { style: { display: 'flex', gap: '8px', alignItems: 'flex-end' } },
-      React.createElement('div', { style: { flex: 1 } }, input('本地路径（文件夹或 CSV/TSV/JSON/JSONL 文件）', 'rootPath', '/path/to/folder-or-file.csv', (v) => {
+      React.createElement('div', { style: { flex: 1 } }, input('本地路径（文件夹或 CSV/Excel/TSV/JSON/JSONL 文件）', 'rootPath', '/path/to/folder-or-file.csv', (v) => {
         const base = basename(v);
         if (base) setDraft((prev) => ({ ...prev, rootPath: v, ...fillName(base, prev) }));
       })),
@@ -605,6 +605,12 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
 }
 
 // ---- 原生 @ 引用源（宿主 ctx.inputTriggers.registerSource；复用 DSH 菜单与 chip 渲染）----
+function dvRefToClip(ref) {
+  if (typeof ref !== 'string') return String(ref || '');
+  if (ref.startsWith('src:')) return '@' + ref.slice(4);
+  if (ref.startsWith('tbl:')) { const r = ref.slice(4); const i = r.indexOf(':'); return i > 0 ? '@' + r.slice(0, i) + '.' + r.slice(i + 1) : '@' + r; }
+  return ref;
+}
 function createDataVoiceSource(ctx) {
   let cached = null;
   let cachedAt = 0;
@@ -623,7 +629,7 @@ function createDataVoiceSource(ctx) {
   const kindLabel = (k) => KIND_LABEL[k] || k || '';
   return {
     trigger: '@',
-    name: 'data-voice',
+    name: 'dataVoice', // 必须与 onPick insert.source 一致（controller.serializeReference 按 s.name === source 查 codec）
     order: 3,
     showGroupTitle: false,
     async candidates(_session, req) {
@@ -706,13 +712,10 @@ function createDataVoiceSource(ctx) {
     },
     codec: {
       clipboardText(ref) {
-        if (typeof ref !== 'string') return String(ref || '');
-        if (ref.startsWith('src:')) return '@' + ref.slice(4);
-        if (ref.startsWith('tbl:')) { const r = ref.slice(4); const i = r.indexOf(':'); return i > 0 ? '@' + r.slice(0, i) + '.' + r.slice(i + 1) : '@' + r; }
-        return ref;
+        return dvRefToClip(ref);
       },
       serialize(ref) {
-        const clip = this.clipboardText(ref);
+        const clip = dvRefToClip(ref);
         if (typeof ref === 'string' && ref.startsWith('tbl:')) {
           const r = ref.slice(4); const i = r.indexOf(':');
           const src = i > 0 ? r.slice(0, i) : r; const tbl = i > 0 ? r.slice(i + 1) : '';
@@ -804,6 +807,42 @@ function apply(ctx) {
       } catch (e) { try { window.__DV_AT_ERR__ = String(e && e.message || e); } catch { } }
     }, "data-voice: inputTriggers inject");
   } catch (e) { try { window.__DV_AT_ERR__ = String(e && e.message || e); } catch { } }
+
+  // 已发送消息中的 <data_source ...>…</data_source> 渲染成原生 Tag 胶囊（不暴露 XML 原文）
+  try {
+    ctx.effect(() => {
+      try {
+        return ctx.inject(["uiConversation", "slots"], (scope) => {
+          try {
+            scope.effect(() => scope.uiConversation.userText.register({
+              id: "dataSource", order: 20,
+              match(text, from) {
+                if (typeof text !== 'string') return undefined;
+                const idx = text.indexOf('<data_source ', from);
+                if (idx < 0) return undefined;
+                const closeTag = '</data_source>';
+                const ci = text.indexOf(closeTag, idx);
+                if (ci < 0) return undefined;
+                const head = text.slice(idx, ci);
+                const r0 = head.indexOf('ref="');
+                let label = '@数据源';
+                if (r0 >= 0) { const r1 = head.indexOf('"', r0 + 5); if (r1 > r0 + 5) label = head.slice(r0 + 5, r1); }
+                return { id: 'dataSource', start: idx, end: ci + closeTag.length, data: { label } };
+              },
+            }), "data-voice: userText rule");
+            scope.slots.inject("conversation.user.text.node", () => scope.slots.register({
+              name: "conversation.user.text.node", key: "dataSource", priority: 100,
+            }, (props) => {
+              const label = (props && props.node && props.node.data && props.node.data.label) || '@数据源';
+              const inner = React.createElement('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '12px' } }, label);
+              return React.createElement('span', { title: (props && props.raw) || label, style: { display: 'inline-block' } },
+                typeof P.Tag === 'function' ? React.createElement(P.Tag, { tone: 'neutral' }, inner) : inner);
+            }));
+          } catch (e) { try { window.__DV_TAG_ERR__ = String(e && e.message || e); } catch { } }
+        });
+      } catch { return () => {}; }
+    }, "data-voice: transcript chip");
+  } catch { }
   } catch (error) {
     try { window.__DV_APPLY_ERR__ = (error && error.stack || String(error)); } catch { }
     try { ctx?.logger?.warn?.("[data-voice] client apply 失败: " + (error && error.message)); } catch { }

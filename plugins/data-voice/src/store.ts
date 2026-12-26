@@ -16,9 +16,14 @@ const VISIBILITIES: readonly string[] = ['personal', 'shared'];
 // 白名单（等价 [\w.-]+，显式字符类避免正则转义歧义）+ 禁 '..' 段
 const ID_WHITELIST = /^[A-Za-z0-9_.-]+$/;
 
+const TABLE_ID_WHITELIST = /^[\p{L}\p{N}_]([\p{L}\p{N}_. -]*[\p{L}\p{N}_-])?$/u; // 支持中文/英文/数字表名，禁斜杠与首尾点空格
+
 function checkId(value: string, what: string): string {
-  if (typeof value !== 'string' || value.length === 0 || !ID_WHITELIST.test(value) || value.includes('..')) {
-    throw new DataVoiceError('bad-id', what + ' 不在白名单 [A-Za-z0-9_.-]+（即计划所称的 [w 反斜杠 . -] 类）或含 .. 逃逸段: ' + JSON.stringify(value));
+  const ok = what === 'tableId'
+    ? (typeof value === 'string' && value.length > 0 && value.length <= 120 && TABLE_ID_WHITELIST.test(value) && !value.includes('..'))
+    : (typeof value === 'string' && value.length > 0 && ID_WHITELIST.test(value) && !value.includes('..'));
+  if (!ok) {
+    throw new DataVoiceError('bad-id', what + (what === 'tableId' ? ' 含非法字符或逃逸段（支持中文/英文/数字，禁斜杠与 ..）: ' : ' 不在白名单 [A-Za-z0-9_.-]+ 或含 .. 逃逸段: ') + JSON.stringify(value));
   }
   return value;
 }

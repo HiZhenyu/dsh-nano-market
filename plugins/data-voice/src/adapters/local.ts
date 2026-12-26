@@ -1,15 +1,47 @@
-// local 适配器：文件夹/文件（CSV/TSV/JSON/JSONL），零依赖。
+// local 适配器：文件夹/文件（CSV/TSV/JSON/JSONL/Excel xlsx,xls）。Excel 经 SheetJS（Apache-2.0）读首个工作表。
 // 行为契约（Plan 1 Task 3）：
 //   listTables：遍历 params.rootPath（单文件或一层目录），扩展名白名单 .csv/.tsv/.json/.jsonl；
 //     TXT/MD 等非结构化不作为数据源（设计 §15）；tableId = 相对路径去扩展名（/ → __）
 //   describeSchema：CSV/TSV 首行表头 + 前 20 行类型推断（int/float/bool/string/date）；
 //     JSON 数组取首对象键；JSONL 逐行取并集键
 import { readFile, readdir, stat } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
+
+const nodeRequire = createRequire(import.meta.url);
+// SheetJS xlsx（Apache-2.0）：读取 .xlsx / .xls 首个工作表
+interface SheetWorkbook { SheetNames: string[]; Sheets: Record<string, unknown>; }
+interface XlsxMod {
+  read(data: Buffer, opts: { type: 'buffer'; cellDates: boolean }): SheetWorkbook;
+  utils: { sheet_to_json(ws: unknown, opts: { defval: null; raw: boolean }): Array<Record<string, unknown>> };
+}
+function xlsxMod(): XlsxMod { return nodeRequire('xlsx') as XlsxMod; }
+
+function sheetVal(v: unknown): unknown {
+  if (v instanceof Date) return v.toISOString().slice(0, 10);
+  return v;
+}
+
+async function readSheetRecords(file: string): Promise<Array<Record<string, unknown>>> {
+  try {
+    const XLSX = xlsxMod();
+    const wb = XLSX.read(await readFile(file), { type: 'buffer', cellDates: true });
+    if (!wb.SheetNames.length) throw new Error('工作簿无工作表');
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    const raw = XLSX.utils.sheet_to_json(ws, { defval: null, raw: true });
+    return raw.map((r) => {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(r)) out[k] = sheetVal(v);
+      return out;
+    });
+  } catch (error) {
+    throw new DataVoiceError('bad-data', 'Excel 文件读取失败（非有效 xlsx/xls 或无数据）: ' + path.basename(file) + '（' + (error as Error).message + '）');
+  }
+}
 import { DataVoiceError, type ColumnSchema, type SourceConfig, type TableRef } from '../types.js';
 import type { DataAdapter } from './contract.js';
 
-const TABLE_EXTS: readonly string[] = ['csv', 'tsv', 'json', 'jsonl'];
+const TABLE_EXTS: readonly string[] = ['csv', 'tsv', 'json', 'jsonl', 'xlsx', 'xls'];
 const MAX_PROBE_ROWS = 20;    // 类型推断只看前 20 行
 const MAX_SAMPLE_ROWS = 2000;  // 设计 §15：查询结果上限 2000 行
 
@@ -31,6 +63,7 @@ function tableIdOf(relNoExt: string): string {
 
 // 带引号的最小 CSV/TSV 解析（双引号字段、"" 转义、CRLF）
 function parseDelimited(text: string, delim: string): string[][] {
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // 去 UTF-8 BOM（Excel 导出的 CSV 常带 BOM）
   const rows: string[][] = [];
   let cur: string[] = [];
   let field = '';
@@ -190,6 +223,18 @@ export async function describeTableInRoot(root: string, cfg: SourceConfig, table
     });
     return { columns, probedAt };
   }
+  if (ext === 'xlsx' || ext === 'xls') {
+    const recs = (await readSheetRecords(file)).slice(0, MAX_PROBE_ROWS);
+    if (recs.length === 0) throw new DataVoiceError('bad-data', 'Excel 表为空（无数据行）: ' + tableId);
+    const keys: string[] = [];
+    for (const r of recs) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
+    const columns = keys.map((name) => {
+      const values = recs.map((r) => (r[name] === undefined || r[name] === null ? '' : String(r[name]))).filter((v) => v !== '');
+      const nullable = recs.some((r) => r[name] === undefined || r[name] === null || r[name] === '');
+      return { name, type: inferColumnType(values), nullable, ...(values.length > 0 ? { sample: values[0] } : {}) };
+    });
+    return { columns, probedAt };
+  }
   throw new DataVoiceError('bad-table', '不支持的表扩展名: ' + ext);
 }
 
@@ -223,6 +268,9 @@ export async function sampleTableInRoot(root: string, cfg: SourceConfig, tableId
       out.push(JSON.parse(t) as Record<string, unknown>);
     }
     return out;
+  }
+  if (ext === 'xlsx' || ext === 'xls') {
+    return (await readSheetRecords(file)).slice(0, limit);
   }
   throw new DataVoiceError('bad-table', '不支持的表扩展名: ' + ext);
 }
