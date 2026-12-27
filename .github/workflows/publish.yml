@@ -49,6 +49,8 @@ jobs:
       # 判 lib/ 用 git status --porcelain（git diff 漏掉未跟踪文件 = 假绿），且要求 lib/ 真实存在。
       # 注：build job 是 main 的 required status check，本守卫红灯会阻断合并。
       - name: Plugin build + test sync guard
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -e
           drifted=0
@@ -101,11 +103,13 @@ jobs:
             git add plugins/
             git commit -m "chore(nano-market): 同步市场快照与构建产物（registry 漂移自愈，run ${{ github.run_id }})"
             git push origin "$branch"
-            gh pr create --base main --head "$branch" \
+            if gh pr create --base main --head "$branch" \
               --title "chore: 自动同步市场快照与构建产物" \
-              --body "publish 构建时检测到生成物与提交内容漂移（registry 新版本发布所致）。内容 = 以当前源码 + 实时 registry 重新生成的构建产物；合并后仓库内快照归位，下一次重建恢复绿。" \
-            || echo "(PR 创建失败或已存在——不阻断部署)"
-            echo "自愈 PR 已创建；部署继续。"
+              --body "publish 构建时检测到生成物与提交内容漂移（registry 新版本发布所致）。内容 = 以当前源码 + 实时 registry 重新生成的构建产物；合并后仓库内快照归位，下一次重建恢复绿。（触发指令出处：负责人授权的发版/索引刷新流水线自动自愈步骤，run ${{ github.run_id }}）"; then
+              echo "自愈 PR 已创建；部署继续。"
+            else
+              echo "⚠️ 自愈 PR 创建失败（不阻断本次部署，但分支已推送）"
+            fi
           else
             echo "guard: all in-repo plugin build outputs in sync."
           fi
@@ -115,8 +119,8 @@ jobs:
           path: dist
   deploy:
     needs: build
-    # deploy only on real main pushes, never on PR runs
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule'
+    # deploy on real main pushes, 6h schedules and manual/release-triggered workflow_dispatch (never on PR runs)
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     permissions:
       pages: write
       id-token: write
