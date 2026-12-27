@@ -33,7 +33,7 @@ test("tools: 假 ctx 注册 6 工具（名称逐字）+ 全链路", async () => 
     const disposer = registerDataVoiceTools(ctx, { store, tenant: "default" });
     assert.deepEqual(
       registered.map((t) => t.name),
-      ["datavoice_list_sources", "datavoice_list_tables", "datavoice_read_profile", "datavoice_refresh_schema", "datavoice_add_source", "datavoice_remove_source"],
+      ["datavoice_query", "datavoice_list_sources", "datavoice_list_tables", "datavoice_read_profile", "datavoice_refresh_schema", "datavoice_add_source", "datavoice_remove_source"],
     );
     const byName = Object.fromEntries(registered.map((t) => [t.name, t]));
 
@@ -80,7 +80,7 @@ test("tools: 假 ctx 注册 6 工具（名称逐字）+ 全链路", async () => 
 
 test("createDataVoiceTools: 导出 6 定义且 output.schema 齐备", () => {
   const defs = createDataVoiceTools({ store: new DataVoiceStore(path.join(tmpdir(), "da-noop-")), tenant: "default" });
-  assert.equal(defs.length, 6);
+  assert.equal(defs.length, 7);
   for (const t of defs) {
     assert.equal(typeof t.description, "string");
     assert.ok(t.output?.schema, t.name + " 缺 output.schema");
@@ -128,12 +128,12 @@ test("apply(): 假 ctx 装配（ctx.dataVoice 服务 + 6 工具注册 + disposer
     assert.equal(ctx.dataVoice.store, undefined || ctx.dataVoice.store, "store 在场");
     assert.ok(ctx.dataVoice.store instanceof mod.DataVoiceStore);
     assert.equal(typeof ctx.dataVoice.probeSource, "function");
-    assert.deepEqual(registered, ["datavoice_list_sources", "datavoice_list_tables", "datavoice_read_profile", "datavoice_refresh_schema", "datavoice_add_source", "datavoice_remove_source"]);
+    assert.deepEqual(registered, ["datavoice_query", "datavoice_list_sources", "datavoice_list_tables", "datavoice_read_profile", "datavoice_refresh_schema", "datavoice_add_source", "datavoice_remove_source"]);
     // enabled: false → 不装配
     const ctx2 = { tools: { register(def) { registered.push(def.name + "-off"); return () => {}; } }, logger: { warn() {} } };
     const noop = mod.apply(ctx2, { enabled: false, dataDir: d, activeTenant: "default" });
     assert.ok(typeof noop === "function");
-    assert.equal(registered.length, 6, "disabled 不注册");
+    assert.equal(registered.length, 7, "disabled 不注册");
     await Promise.resolve(disposer());
   } finally { rmSync(d, { recursive: true, force: true }); }
 });

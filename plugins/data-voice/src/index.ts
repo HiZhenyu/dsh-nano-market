@@ -190,7 +190,33 @@ export function apply(ctx: any, config: any = {}) {
     syncChain = next;
     return next;
   };
+const DATA_VOICE_PROMPT_GUIDE = [
+  "<data_source> 标签是用户通过「数说」数据源插件 @ 引用的结构化数据对象（不是文件路径，不要用 read/bash 去读取 ref 属性字符串）。",
+  "- 标签正文中已经直接给出了该数据对象的数据类型（kind）、连接目标、表清单/列名与取数建议，请直接使用这些信息，无需再调 list_sources 反查、无需 find/ls 满盘找文件、无需运行 --help 探索 CLI。",
+  "- 首选查询工具是 datavoice_query（只读安全、自动处理底层连接与密码）：",
+  "  · 看真实数据样本：datavoice_query({ sourceId, limit }) —— 一次调用即返回该源全部相关表的真实行样本；已拿过一次整源样本后不要再按 tableId 逐表重复拉样本；",
+  "  · 统计/筛选/跨表 JOIN（多个维度时首选批量 queries 一次提交，避免拆成十几次查询刷屏）：datavoice_query({ sourceId, queries: [{ name: '维度名', sql: 'SELECT ...' }] }) —— 一次工具调用返回全部统计结果表；单条统计也可用 datavoice_query({ sourceId, sql: 'SELECT ...' })；均在插件隔离内存库执行，不修改源数据，表名含点号或特殊字符时用双引号包裹，表名以返回的 sqlNames 为准。",
+  "- 只有极少数 datavoice_query 报错的情况，才考虑标签中给出的底层命令行建议（如 lark-cli、bq）；且同一问题不要反复写临时脚本到 /tmp。",
+].join("\n");
   const toolDisposer = registerDataVoiceTools(ctx, { store, tenant: plain.activeTenant, sync });
+
+  // 向所有会话注入精炼的 <data_source> 使用指引（与官方 FILE_REFERENCE_PROMPT 同一机制），确保 AI 看到 @ 引用就直奔 datavoice_query
+  try {
+    const ctxAny: any = ctx;
+    if (typeof ctxAny.inject === 'function') {
+      ctxAny.inject(['systemPrompt'], (scope: any) => {
+        try {
+          scope.effect(() => scope.systemPrompt.section({
+            name: 'context:data-voice',
+            order: (typeof scope.systemPrompt.getSectionOrder === 'function' ? (scope.systemPrompt.getSectionOrder('FILE_REFERENCE') || 900) : 900) + 5,
+            text: DATA_VOICE_PROMPT_GUIDE,
+            retirement: '数说 <data_source> 引用使用指引已不再适用。',
+          }), 'data-voice: prompt section');
+        } catch { }
+      });
+    }
+  } catch { }
+
   void sync().catch(() => {}); // 装配即刷一次快照（best effort）
 
   // volatile config 热更新不重跑 apply：监听配置提交事件 → 防抖重建快照。
@@ -435,3 +461,5 @@ export function apply(ctx: any, config: any = {}) {
     try { delete ctx.dataVoice; } catch { /* 只读 ctx：保留（无害） */ }
   };
 }
+
+export { assertReadOnlySql, querySourceData } from "./query-tool.js";

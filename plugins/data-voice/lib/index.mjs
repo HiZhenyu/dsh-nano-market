@@ -3228,7 +3228,7 @@ async function chQuery(cfg, sql, maxRows = 1e4) {
 	const j = JSON.parse(text);
 	return Array.isArray(j.data) ? j.data : [];
 }
-function qIdent(s) {
+function qIdent$1(s) {
 	const v = String(s || "");
 	if (!/^[A-Za-z0-9_-]{1,128}$/.test(v)) throw new DataVoiceError("bad-table", "ClickHouse 标识符不合法: " + JSON.stringify(v));
 	return "`" + v.split("`").join("``") + "`";
@@ -3270,7 +3270,7 @@ const clickhouseAdapter = {
 		}
 		if (!db || !tbl) throw new DataVoiceError("bad-table", "ClickHouse 表查询需指定 database 参数");
 		const rows = await chQuery(cfg, "SELECT name, type FROM system.columns WHERE database = " + sqlStr(db) + " AND table = " + sqlStr(tbl) + " ORDER BY position");
-		const sample = await chQuery(cfg, "SELECT * FROM " + qIdent(db) + "." + qIdent(tbl) + " LIMIT 5", 10).catch(() => []);
+		const sample = await chQuery(cfg, "SELECT * FROM " + qIdent$1(db) + "." + qIdent$1(tbl) + " LIMIT 5", 10).catch(() => []);
 		return {
 			columns: rows.map((x) => {
 				const name = String(x.name);
@@ -3296,7 +3296,7 @@ const clickhouseAdapter = {
 			tbl = parts[1];
 		}
 		if (!db || !tbl) throw new DataVoiceError("bad-table", "ClickHouse 表查询需指定 database 参数");
-		return chQuery(cfg, "SELECT * FROM " + qIdent(db) + "." + qIdent(tbl) + " LIMIT " + limit, limit);
+		return chQuery(cfg, "SELECT * FROM " + qIdent$1(db) + "." + qIdent$1(tbl) + " LIMIT " + limit, limit);
 	}
 };
 // src/probes.ts
@@ -3796,6 +3796,369 @@ function getAdapter(kind) {
 	if (!a) throw new DataVoiceError("not-supported", "源类型 " + kind + " 暂未实现（支持 demo/local/sqlite/pg/mysql/clickhouse/bq/lark-base/lark-sheet/gws-sheet）");
 	return a;
 }
+// src/query-tool.ts
+const FORBIDDEN_SQL = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|MERGE|GRANT|REVOKE|COPY)\b/i;
+/** 严格只读 SQL 校验：仅允许单条 SELECT/WITH，剥离字符串字面量后拒绝多语句分号逃逸与写/管理关键字。 */
+function assertReadOnlySql(input) {
+	let s = String(input || "").trim();
+	while (s.endsWith(";")) s = s.slice(0, -1).trim();
+	if (!s) throw new DataVoiceError("bad-sql", "SQL 不能为空");
+	if (!/^(SELECT\b|WITH\b)/i.test(s)) throw new DataVoiceError("bad-sql", "仅支持只读 SELECT 或 WITH 查询，禁止写操作");
+	let stripped = "";
+	let inStr = false;
+	for (let i = 0; i < s.length; i++) {
+		const ch = s[i];
+		if (ch === "'") {
+			if (inStr && s[i + 1] === "'") {
+				stripped += "  ";
+				i++;
+				continue;
+			}
+			inStr = !inStr;
+			stripped += " ";
+			continue;
+		}
+		stripped += inStr ? " " : ch;
+	}
+	if (stripped.includes(";")) throw new DataVoiceError("bad-sql", "禁止包含多条 SQL 语句（分号逃逸）");
+	if (FORBIDDEN_SQL.test(stripped)) throw new DataVoiceError("bad-sql", "检测到非只读 SQL 关键字（仅允许 SELECT/WITH 查询）");
+	return s;
+}
+function qIdent(name) {
+	return "\"" + String(name).split("\"").join("\"\"") + "\"";
+}
+function toSqlValue(v) {
+	if (v === null || v === void 0) return null;
+	if (typeof v === "number") return Number.isFinite(v) ? v : null;
+	if (typeof v === "boolean") return v ? 1 : 0;
+	const s = String(v);
+	if (/^-?\d+(\.\d+)?$/.test(s) && s.length < 18) {
+		const n = Number(s);
+		if (Number.isFinite(n)) return n;
+	}
+	return s;
+}
+async function resolveSource(store, sourceId) {
+	const all = await store.listSources();
+	const found = all.find((s) => s.id === sourceId) || all.find((s) => s.name === sourceId);
+	if (!found) throw new DataVoiceError("not-found", "未找到数据源 '" + sourceId + "'，可先调 datavoice_list_sources 查看当前可用源");
+	return found;
+}
+async function querySourceData(deps, args) {
+	const sourceId = String(args?.sourceId || "").trim();
+	if (!sourceId) throw new DataVoiceError("bad-params", "sourceId 必填（取自 @ 引用标签中的 sourceId 属性）");
+	const cfg = await resolveSource(deps.store, sourceId);
+	const adapter = getAdapter(cfg.kind);
+	const limit = Math.max(1, Math.min(500, Math.trunc(Number(args?.limit) || 50)));
+	let targetIds = [];
+	if (Array.isArray(args?.tables) && args.tables.length) targetIds = args.tables.map(String).map((s) => s.trim()).filter(Boolean);
+	else if (args?.tableId && String(args.tableId).trim()) targetIds = [String(args.tableId).trim()];
+	const hasBatch = Array.isArray(args?.queries) && args.queries.length > 0;
+	const hasSql = hasBatch || !!(args?.sql && String(args.sql).trim());
+	if (!targetIds.length) targetIds = (await adapter.listTables(cfg)).slice(0, hasSql ? 10 : 6).map((r) => r.tableId);
+	if (!hasSql) {
+		const perLimit = Math.min(limit, 150);
+		const groupedSamples = [];
+		const tablesLoaded = [];
+		for (const tid of targetIds.slice(0, 8)) try {
+			const rs = await adapter.sampleRows(cfg, tid, perLimit);
+			const cols = Array.from(new Set(rs.flatMap((r) => Object.keys(r || {})))).slice(0, 30);
+			const clean = rs.slice(0, perLimit).map((r) => {
+				const o = {};
+				for (const c of cols) o[c] = r[c];
+				return o;
+			});
+			groupedSamples.push({
+				table: tid,
+				columns: cols,
+				rows: clean
+			});
+			tablesLoaded.push({
+				table: tid,
+				sqlNames: [tid],
+				loadedRows: clean.length,
+				columns: cols
+			});
+		} catch (e) {
+			groupedSamples.push({
+				table: tid,
+				columns: ["error"],
+				rows: [{ error: String(e?.message || e).slice(0, 200) }]
+			});
+			tablesLoaded.push({
+				table: tid,
+				sqlNames: [tid],
+				loadedRows: 0,
+				columns: []
+			});
+		}
+		if (groupedSamples.length === 1) return {
+			mode: "sample",
+			sourceId: cfg.id,
+			sourceName: cfg.name,
+			kind: cfg.kind,
+			tablesLoaded,
+			columns: groupedSamples[0].columns,
+			rows: groupedSamples[0].rows,
+			rowCount: groupedSamples[0].rows.length
+		};
+		return {
+			mode: "sample",
+			sourceId: cfg.id,
+			sourceName: cfg.name,
+			kind: cfg.kind,
+			tablesLoaded,
+			rows: [],
+			groupedSamples
+		};
+	}
+	const sql = hasBatch ? "SELECT 1" : assertReadOnlySql(args.sql);
+	const db = new DatabaseSync(":memory:");
+	try {
+		const usedNames = /* @__PURE__ */ new Set();
+		const tablesLoaded = [];
+		const maxScan = Math.max(200, Math.min(5e3, Math.trunc(Number(args?.maxRows) || 2e3)));
+		for (const tid of targetIds.slice(0, 12)) {
+			const rows = await adapter.sampleRows(cfg, tid, maxScan);
+			const cols = Array.from(new Set(rows.flatMap((r) => Object.keys(r || {})))).slice(0, 40);
+			if (!cols.length) {
+				try {
+					db.exec("CREATE TABLE " + qIdent(tid) + " (__empty TEXT)");
+					usedNames.add(tid);
+					tablesLoaded.push({
+						table: tid,
+						sqlNames: [tid],
+						loadedRows: 0,
+						columns: []
+					});
+				} catch {}
+				continue;
+			}
+			const shortPart = tid.includes(".") ? tid.split(".").pop() : tid;
+			const primaryName = !usedNames.has(shortPart) ? shortPart : !usedNames.has(tid) ? tid : "t_" + usedNames.size;
+			db.exec("CREATE TABLE " + qIdent(primaryName) + " (" + cols.map((c) => qIdent(c)).join(", ") + ")");
+			usedNames.add(primaryName);
+			const stmt = db.prepare("INSERT INTO " + qIdent(primaryName) + " VALUES (" + cols.map(() => "?").join(",") + ")");
+			for (const r of rows) stmt.run(...cols.map((c) => toSqlValue(r[c])));
+			const names = [primaryName];
+			if (tid !== primaryName && !usedNames.has(tid)) try {
+				db.exec("CREATE VIEW " + qIdent(tid) + " AS SELECT * FROM " + qIdent(primaryName));
+				usedNames.add(tid);
+				names.push(tid);
+			} catch {}
+			tablesLoaded.push({
+				table: tid,
+				sqlNames: names,
+				loadedRows: rows.length,
+				columns: cols
+			});
+		}
+		if (hasBatch) {
+			const batchResults = [];
+			const list = args.queries.slice(0, 20);
+			for (let i = 0; i < list.length; i++) {
+				const item = list[i] || {};
+				const label = String(item.name || item.title || "查询" + (i + 1));
+				try {
+					const q = assertReadOnlySql(item.sql);
+					const rawRows = db.prepare("SELECT * FROM (" + q + ") LIMIT " + limit).all();
+					const cols = rawRows.length ? Object.keys(rawRows[0]) : [];
+					const cleanRows = rawRows.map((r) => {
+						const o = {};
+						for (const k of cols) {
+							const v = r[k];
+							o[k] = typeof v === "bigint" ? Number(v) : v;
+						}
+						return o;
+					});
+					batchResults.push({
+						name: label,
+						columns: cols,
+						rows: cleanRows,
+						rowCount: cleanRows.length
+					});
+				} catch (e) {
+					batchResults.push({
+						name: label,
+						columns: [],
+						rows: [],
+						rowCount: 0,
+						error: String(e?.message || e).slice(0, 180)
+					});
+				}
+			}
+			return {
+				mode: "sql",
+				sourceId: cfg.id,
+				sourceName: cfg.name,
+				kind: cfg.kind,
+				tablesLoaded,
+				rows: [],
+				batchResults
+			};
+		}
+		const wrapped = "SELECT * FROM (" + sql + ") LIMIT " + limit;
+		let outRows = [];
+		try {
+			outRows = db.prepare(wrapped).all();
+		} catch (e) {
+			return {
+				mode: "sql",
+				sourceId: cfg.id,
+				sourceName: cfg.name,
+				kind: cfg.kind,
+				tablesLoaded,
+				error: "SQL 执行报错: " + String(e.message).slice(0, 200) + "（请对照上方 tablesLoaded 的 sqlNames 与 columns 调整表名/列名后重试）"
+			};
+		}
+		const cols = outRows.length ? Object.keys(outRows[0]) : [];
+		const cleanRows = outRows.map((r) => {
+			const o = {};
+			for (const k of cols) {
+				const v = r[k];
+				o[k] = typeof v === "bigint" ? Number(v) : v;
+			}
+			return o;
+		});
+		return {
+			mode: "sql",
+			sourceId: cfg.id,
+			sourceName: cfg.name,
+			kind: cfg.kind,
+			tablesLoaded,
+			columns: cols,
+			rows: cleanRows,
+			rowCount: cleanRows.length,
+			truncated: cleanRows.length >= limit
+		};
+	} finally {
+		try {
+			db.close();
+		} catch {}
+	}
+}
+function mdEscape(v) {
+	if (v === null || v === void 0) return "NULL";
+	return (typeof v === "object" ? JSON.stringify(v) : String(v)).split("|").join("\\|").split("\n").join(" ").slice(0, 120);
+}
+function renderTable(rows, colsHint) {
+	const cols = colsHint && colsHint.length ? colsHint : Array.from(new Set(rows.flatMap((r) => Object.keys(r || {})))).slice(0, 12);
+	if (!cols.length || !rows.length) return "（无数据行）";
+	return [
+		"| " + cols.join(" | ") + " |",
+		"| " + cols.map(() => "---").join(" | ") + " |",
+		...rows.map((r) => "| " + cols.map((c) => mdEscape(r[c])).join(" | ") + " |")
+	].join("\n");
+}
+function makeQueryTool(deps) {
+	return {
+		name: "datavoice_query",
+		description: "直接读取 data-voice 数据源的真实数据行或执行只读 SQL 分析（首选取数工具）。当用户 @ 了数据源/表或询问某源数据时首选它，无需先调 list_tables/read_profile，不要用 bash 搜文件或猜命令行。不传 sql/queries 返回各表真实样本行（一次已含全部表样本，无需再按 tableId 重复拉）；做多个维度统计时优先用 queries 数组一次提交多条只读 SELECT（一次工具调用返回全部统计结果，避免拆成十几次查询刷屏）；也可用单条 sql（支持跨表 JOIN/GROUP BY）。密码凭据由插件自动处理。",
+		parameters: {
+			type: "object",
+			properties: {
+				sourceId: {
+					type: "string",
+					description: "数据源 id（取自 @ 引用标签的 sourceId 属性，如 demo、desktop-samples）"
+				},
+				tableId: {
+					type: "string",
+					description: "可选：指定单张表的 tableId"
+				},
+				tables: {
+					type: "array",
+					items: { type: "string" },
+					description: "可选：指定多张表的 tableId 列表"
+				},
+				sql: {
+					type: "string",
+					description: "可选：单条只读 SELECT/WITH SQL（支持跨表 JOIN、GROUP BY 聚合；含点号或特殊字符的表名/列名用双引号包裹，参考返回中的 sqlNames 与 columns）"
+				},
+				queries: {
+					type: "array",
+					items: {
+						type: "object",
+						properties: {
+							name: {
+								type: "string",
+								description: "统计项名称，如 大区成交额"
+							},
+							sql: {
+								type: "string",
+								description: "只读 SELECT/WITH SQL"
+							}
+						},
+						required: ["sql"],
+						additionalProperties: false
+					},
+					description: "可选（多维统计首选）：一次提交多条只读 SELECT（最多 20 条），在同一份全量载入内存表上执行并一次返回所有结果表，避免发起十几次单独工具调用"
+				},
+				limit: {
+					type: "number",
+					description: "可选：返回行数上限，默认 50，最大 500"
+				},
+				maxRows: {
+					type: "number",
+					description: "可选：SQL 模式下每张表载入内存参与计算的行数上限，默认 2000，最大 5000"
+				}
+			},
+			required: ["sourceId"],
+			additionalProperties: false
+		},
+		output: {
+			schema: {
+				type: "object",
+				properties: {},
+				additionalProperties: true
+			},
+			render: (_args, value) => {
+				const v = value;
+				const lines = ["数据源: " + v.sourceName + "（id=" + v.sourceId + "，类型=" + v.kind + "）"];
+				if (v.mode === "sql") {
+					if (v.tablesLoaded && v.tablesLoaded.length) {
+						lines.push("已载入可查询表（SQL 中用 sqlNames 引用）：");
+						for (const t of v.tablesLoaded) lines.push("- 原表 " + t.table + " → sqlNames=" + JSON.stringify(t.sqlNames) + "，已载入 " + t.loadedRows + " 行，列=" + t.columns.slice(0, 16).join(", "));
+					}
+					if (v.batchResults) for (const b of v.batchResults) {
+						lines.push("");
+						lines.push("### 统计项: " + b.name + (b.error ? "（执行失败: " + b.error + "）" : "（" + b.rowCount + " 行）"));
+						if (!b.error) lines.push(renderTable(b.rows, b.columns));
+					}
+					else if (v.error) {
+						lines.push("");
+						lines.push("执行未成功：" + v.error);
+					} else {
+						lines.push("");
+						lines.push("查询结果：返回 " + (v.rowCount ?? 0) + " 行" + (v.truncated ? "（已达返回上限，可加 LIMIT 或过滤条件缩小）" : "") + "：");
+						lines.push(renderTable(v.rows || [], v.columns));
+					}
+				} else {
+					const gs = v.groupedSamples;
+					if (gs && gs.length > 1) for (const g of gs) {
+						lines.push("");
+						lines.push("### 表: " + g.table + "（" + g.rows.length + " 行样本，列: " + g.columns.join(", ") + "）");
+						lines.push(renderTable(g.rows, g.columns));
+					}
+					else {
+						const t0 = (v.tablesLoaded || [])[0];
+						lines.push("表 " + (t0?.table || "") + " 的真实样本（列：" + (t0?.columns || []).slice(0, 20).join(", ") + "），共 " + (v.rows?.length || 0) + " 行：");
+						lines.push(renderTable(v.rows || [], v.columns));
+					}
+				}
+				return [{
+					type: "text",
+					text: lines.join("\n")
+				}];
+			}
+		},
+		async execute(args) {
+			return querySourceData({
+				store: deps.store,
+				tenant: deps.tenant
+			}, args || {});
+		}
+	};
+}
 // src/preview-cache.ts
 const cache = /* @__PURE__ */ new Map();
 const MAX_KEYS = 600;
@@ -3911,313 +4274,320 @@ function rawText(_args, value) {
 }
 function createDataVoiceTools(deps) {
 	const { store, tenant } = deps;
-	return [
-		{
-			name: "datavoice_list_sources",
-			description: "列出 data-voice 已登记的全部数据源（id、kind、名称、visibility/owner 登记、连接参数与最近探查状态）。无参数。需要分析数据时先调用它拿到 sourceId，再用 datavoice_list_tables 看该源的表清单。",
-			parameters: {
-				type: "object",
-				properties: {},
-				additionalProperties: false
-			},
-			output: {
-				schema: {
-					type: "array",
-					items: {
-						type: "object",
-						properties: {
-							id: { type: "string" },
-							kind: { type: "string" },
-							name: { type: "string" },
-							visibility: { type: "string" },
-							owner: { type: "string" },
-							params: { type: "object" },
-							createdAt: { type: "string" },
-							lastProbe: { type: "string" },
-							probeOk: { type: "boolean" }
-						}
-					}
-				},
-				render: jsonText
-			},
-			async execute() {
-				return store.listSources();
-			}
+	const listSources = {
+		name: "datavoice_list_sources",
+		description: "列出 data-voice 已登记的全部数据源（id、kind、名称、visibility/owner 登记、连接参数与最近探查状态）。无参数。需要分析数据时先调用它拿到 sourceId，再用 datavoice_list_tables 看该源的表清单。",
+		parameters: {
+			type: "object",
+			properties: {},
+			additionalProperties: false
 		},
-		{
-			name: "datavoice_list_tables",
-			description: "列出数据源下的全部表（tableId + displayName）；无档案的表自动懒建档（登记 schema 快照），无需再单独建档。单次最多返回 200 张表，超出部分被截断。",
-			parameters: {
-				type: "object",
-				properties: { sourceId: {
-					type: "string",
-					description: "数据源 id，取自 datavoice_list_sources（如 demo / 本地源 id）"
-				} },
-				required: ["sourceId"],
-				additionalProperties: false
-			},
-			output: {
-				schema: {
-					type: "array",
-					items: {
-						type: "object",
-						properties: {
-							sourceId: { type: "string" },
-							tableId: { type: "string" },
-							displayName: { type: "string" },
-							tags: {
-								type: "array",
-								items: { type: "string" }
-							}
-						}
+		output: {
+			schema: {
+				type: "array",
+				items: {
+					type: "object",
+					properties: {
+						id: { type: "string" },
+						kind: { type: "string" },
+						name: { type: "string" },
+						visibility: { type: "string" },
+						owner: { type: "string" },
+						params: { type: "object" },
+						createdAt: { type: "string" },
+						lastProbe: { type: "string" },
+						probeOk: { type: "boolean" }
 					}
-				},
-				render: jsonText
-			},
-			async execute(args) {
-				const sourceId = String(args?.sourceId ?? "").trim();
-				const cfg = await findSource(store, sourceId);
-				const refs = await getAdapter(cfg.kind).listTables(cfg);
-				const out = [];
-				for (const ref of refs) {
-					if (out.length >= LIST_TABLES_LIMIT) break;
-					await ensureProfile(store, tenant, cfg, ref.tableId);
-					out.push(ref);
 				}
-				await deps.sync?.();
-				return out;
-			}
+			},
+			render: jsonText
 		},
-		{
-			name: "datavoice_read_profile",
-			description: "读一张表的数据档案全文：schema 快照（列名/类型/可空/示例）+ 标签 + 规则 + 正文小节；档案缺失时先自动建档再返回。分析 @ 源.表 引用前先取上下文用。",
-			parameters: {
-				type: "object",
-				properties: {
-					sourceId: {
-						type: "string",
-						description: "数据源 id，取自 datavoice_list_sources"
-					},
-					tableId: {
-						type: "string",
-						description: "表的 tableId（datavoice_list_tables 返回值，不是 displayName）"
-					}
-				},
-				required: ["sourceId", "tableId"],
-				additionalProperties: false
-			},
-			output: {
-				schema: { type: "string" },
-				render: rawText
-			},
-			async execute(args) {
-				const sourceId = String(args?.sourceId ?? "").trim();
-				const tableId = String(args?.tableId ?? "").trim();
-				const cfg = await findSource(store, sourceId);
-				const doc = await ensureProfile(store, tenant, cfg, tableId);
-				const file = await store.readProfileFile(tenant, cfg.id, tableId);
-				await deps.sync?.();
-				return renderProfileText(cfg, tableId, doc, file?.body ?? "");
-			}
+		async execute() {
+			return store.listSources();
+		}
+	};
+	const listTables = {
+		name: "datavoice_list_tables",
+		description: "列出数据源下的全部表（tableId + displayName）；无档案的表自动懒建档（登记 schema 快照），无需再单独建档。单次最多返回 200 张表，超出部分被截断。",
+		parameters: {
+			type: "object",
+			properties: { sourceId: {
+				type: "string",
+				description: "数据源 id，取自 datavoice_list_sources（如 demo / 本地源 id）"
+			} },
+			required: ["sourceId"],
+			additionalProperties: false
 		},
-		{
-			name: "datavoice_refresh_schema",
-			description: "手动刷新一张表的 schema 快照：重新探查源侧列结构并更新档案的 schemaSnapshot 与 freshness（最后探查时间）；标签/规则保留不动。真实取数始终以源为准，快照只是上下文缓存——怀疑源表结构变化后再调用。",
-			parameters: {
-				type: "object",
-				properties: {
-					sourceId: {
-						type: "string",
-						description: "数据源 id，取自 datavoice_list_sources"
-					},
-					tableId: {
-						type: "string",
-						description: "表的 tableId（datavoice_list_tables 返回值）"
-					}
-				},
-				required: ["sourceId", "tableId"],
-				additionalProperties: false
-			},
-			output: {
-				schema: {
+		output: {
+			schema: {
+				type: "array",
+				items: {
 					type: "object",
 					properties: {
 						sourceId: { type: "string" },
 						tableId: { type: "string" },
-						probedAt: { type: "string" },
-						columnCount: { type: "number" },
-						freshness: { type: "string" }
-					},
-					additionalProperties: false
-				},
-				render: jsonText
+						displayName: { type: "string" },
+						tags: {
+							type: "array",
+							items: { type: "string" }
+						}
+					}
+				}
 			},
-			async execute(args) {
-				const sourceId = String(args?.sourceId ?? "").trim();
-				const tableId = String(args?.tableId ?? "").trim();
-				const cfg = await findSource(store, sourceId);
-				const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
-				const now = (/* @__PURE__ */ new Date()).toISOString();
-				const existing = await store.readProfile(tenant, cfg.id, tableId);
-				const doc = {
-					source: cfg.id,
-					table: tableId,
-					...existing?.displayName ? { displayName: existing.displayName } : {},
-					updatedAt: now,
-					schemaSnapshot: schema,
-					tags: existing?.tags ?? [],
-					access: existing?.access ?? accessText(cfg.kind),
-					freshness: now,
-					rules: existing?.rules ?? []
-				};
-				await store.writeProfile(tenant, doc);
-				await deps.sync?.();
-				return {
-					sourceId: cfg.id,
-					tableId,
-					probedAt: schema.probedAt,
-					columnCount: schema.columns.length,
-					freshness: now
-				};
-			}
+			render: jsonText
 		},
-		{
-			name: "datavoice_add_source",
-			description: "登记一个数据源到 data-voice：kind 决定适配器（demo=内置示例/local=本地文件或文件夹/sqlite=本地 SQLite 库/pg=PostgreSQL）；登记后用 datavoice_list_tables 浏览表。local 源 params.rootPath 填文件夹或单文件路径（支持 CSV/TSV/Excel(.xlsx/.xls)/JSON/JSONL，Excel 读首个工作表）；sqlite 源 params.dbPath 填 .db/.sqlite 文件路径；pg 源 params 填 host/port/user/database（可选 password）。",
-			parameters: {
+		async execute(args) {
+			const sourceId = String(args?.sourceId ?? "").trim();
+			const cfg = await findSource(store, sourceId);
+			const refs = await getAdapter(cfg.kind).listTables(cfg);
+			const out = [];
+			for (const ref of refs) {
+				if (out.length >= LIST_TABLES_LIMIT) break;
+				await ensureProfile(store, tenant, cfg, ref.tableId);
+				out.push(ref);
+			}
+			await deps.sync?.();
+			return out;
+		}
+	};
+	const readProfile = {
+		name: "datavoice_read_profile",
+		description: "读一张表的静态 schema 档案（注意：档案只含字段说明与少量样本，需要真实数据行或统计请直接用 datavoice_query）。读一张表的数据档案全文：schema 快照（列名/类型/可空/示例）+ 标签 + 规则 + 正文小节；档案缺失时先自动建档再返回。分析 @ 源.表 引用前先取上下文用。",
+		parameters: {
+			type: "object",
+			properties: {
+				sourceId: {
+					type: "string",
+					description: "数据源 id，取自 datavoice_list_sources"
+				},
+				tableId: {
+					type: "string",
+					description: "表的 tableId（datavoice_list_tables 返回值，不是 displayName）"
+				}
+			},
+			required: ["sourceId", "tableId"],
+			additionalProperties: false
+		},
+		output: {
+			schema: { type: "string" },
+			render: rawText
+		},
+		async execute(args) {
+			const sourceId = String(args?.sourceId ?? "").trim();
+			const tableId = String(args?.tableId ?? "").trim();
+			const cfg = await findSource(store, sourceId);
+			const doc = await ensureProfile(store, tenant, cfg, tableId);
+			const file = await store.readProfileFile(tenant, cfg.id, tableId);
+			await deps.sync?.();
+			return renderProfileText(cfg, tableId, doc, file?.body ?? "");
+		}
+	};
+	const refreshSchema = {
+		name: "datavoice_refresh_schema",
+		description: "手动刷新一张表的 schema 快照：重新探查源侧列结构并更新档案的 schemaSnapshot 与 freshness（最后探查时间）；标签/规则保留不动。真实取数始终以源为准，快照只是上下文缓存——怀疑源表结构变化后再调用。",
+		parameters: {
+			type: "object",
+			properties: {
+				sourceId: {
+					type: "string",
+					description: "数据源 id，取自 datavoice_list_sources"
+				},
+				tableId: {
+					type: "string",
+					description: "表的 tableId（datavoice_list_tables 返回值）"
+				}
+			},
+			required: ["sourceId", "tableId"],
+			additionalProperties: false
+		},
+		output: {
+			schema: {
 				type: "object",
 				properties: {
-					id: {
-						type: "string",
-						description: "源 id，字母数字点连字符，如 bq-sjsj 或 local-sales；登记后用于 @引用前缀"
-					},
-					kind: {
-						type: "string",
-						enum: [
-							"demo",
-							"local",
-							"sqlite",
-							"pg",
-							"mysql",
-							"clickhouse",
-							"bq",
-							"lark-base",
-							"lark-sheet",
-							"gws-sheet"
-						],
-						description: "数据源类型；mysql=MySQL/MariaDB，pg=PostgreSQL，clickhouse=ClickHouse，bq=BigQuery，lark-base=飞书多维表格，lark-sheet=飞书电子表格，gws-sheet=Google Sheets"
-					},
-					name: {
-						type: "string",
-						description: "显示名，如 销售本地文件"
-					},
-					visibility: {
-						type: "string",
-						enum: ["personal", "shared"],
-						description: "personal=仅本人可见；shared=团队共享（登记权约束由配置层表达，工具不判定）"
-					},
-					owner: {
-						type: "string",
-						description: "登记人署名；缺省填 current-user"
-					},
-					params: {
-						type: "object",
-						description: "连接参数键值对：local→{rootPath}；sqlite→{dbPath}；pg/mysql/clickhouse→{host,port,user,database,password(可选)}；bq→{projectId,dataset?}；lark-base/lark-sheet/gws-sheet→{url}；demo→{}",
-						properties: {},
-						additionalProperties: { type: "string" }
-					},
-					tags: {
-						type: "array",
-						items: { type: "string" },
-						description: "业务标签（初始维度键：订单/客户/财务等，可自定义），写入源级默认，建档时带入"
-					}
+					sourceId: { type: "string" },
+					tableId: { type: "string" },
+					probedAt: { type: "string" },
+					columnCount: { type: "number" },
+					freshness: { type: "string" }
+				},
+				additionalProperties: false
+			},
+			render: jsonText
+		},
+		async execute(args) {
+			const sourceId = String(args?.sourceId ?? "").trim();
+			const tableId = String(args?.tableId ?? "").trim();
+			const cfg = await findSource(store, sourceId);
+			const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
+			const now = (/* @__PURE__ */ new Date()).toISOString();
+			const existing = await store.readProfile(tenant, cfg.id, tableId);
+			const doc = {
+				source: cfg.id,
+				table: tableId,
+				...existing?.displayName ? { displayName: existing.displayName } : {},
+				updatedAt: now,
+				schemaSnapshot: schema,
+				tags: existing?.tags ?? [],
+				access: existing?.access ?? accessText(cfg.kind),
+				freshness: now,
+				rules: existing?.rules ?? []
+			};
+			await store.writeProfile(tenant, doc);
+			await deps.sync?.();
+			return {
+				sourceId: cfg.id,
+				tableId,
+				probedAt: schema.probedAt,
+				columnCount: schema.columns.length,
+				freshness: now
+			};
+		}
+	};
+	const addSource = {
+		name: "datavoice_add_source",
+		description: "登记一个数据源到 data-voice：kind 决定适配器（demo=内置示例/local=本地文件或文件夹/sqlite=本地 SQLite 库/pg=PostgreSQL）；登记后用 datavoice_list_tables 浏览表。local 源 params.rootPath 填文件夹或单文件路径（支持 CSV/TSV/Excel(.xlsx/.xls)/JSON/JSONL，Excel 读首个工作表）；sqlite 源 params.dbPath 填 .db/.sqlite 文件路径；pg 源 params 填 host/port/user/database（可选 password）。",
+		parameters: {
+			type: "object",
+			properties: {
+				id: {
+					type: "string",
+					description: "源 id，字母数字点连字符，如 bq-sjsj 或 local-sales；登记后用于 @引用前缀"
+				},
+				kind: {
+					type: "string",
+					enum: [
+						"demo",
+						"local",
+						"sqlite",
+						"pg",
+						"mysql",
+						"clickhouse",
+						"bq",
+						"lark-base",
+						"lark-sheet",
+						"gws-sheet"
+					],
+					description: "数据源类型；mysql=MySQL/MariaDB，pg=PostgreSQL，clickhouse=ClickHouse，bq=BigQuery，lark-base=飞书多维表格，lark-sheet=飞书电子表格，gws-sheet=Google Sheets"
+				},
+				name: {
+					type: "string",
+					description: "显示名，如 销售本地文件"
+				},
+				visibility: {
+					type: "string",
+					enum: ["personal", "shared"],
+					description: "personal=仅本人可见；shared=团队共享（登记权约束由配置层表达，工具不判定）"
+				},
+				owner: {
+					type: "string",
+					description: "登记人署名；缺省填 current-user"
+				},
+				params: {
+					type: "object",
+					description: "连接参数键值对：local→{rootPath}；sqlite→{dbPath}；pg/mysql/clickhouse→{host,port,user,database,password(可选)}；bq→{projectId,dataset?}；lark-base/lark-sheet/gws-sheet→{url}；demo→{}",
+					properties: {},
+					additionalProperties: { type: "string" }
+				},
+				tags: {
+					type: "array",
+					items: { type: "string" },
+					description: "业务标签（初始维度键：订单/客户/财务等，可自定义），写入源级默认，建档时带入"
+				}
+			},
+			required: [
+				"id",
+				"kind",
+				"name",
+				"visibility"
+			],
+			additionalProperties: false
+		},
+		output: {
+			schema: {
+				type: "object",
+				properties: {
+					id: { type: "string" },
+					probeOk: { type: "boolean" },
+					probeDetail: { type: "string" },
+					visibility: { type: "string" }
 				},
 				required: [
 					"id",
-					"kind",
-					"name",
+					"probeOk",
 					"visibility"
 				],
 				additionalProperties: false
 			},
-			output: {
-				schema: {
-					type: "object",
-					properties: {
-						id: { type: "string" },
-						probeOk: { type: "boolean" },
-						probeDetail: { type: "string" },
-						visibility: { type: "string" }
-					},
-					required: [
-						"id",
-						"probeOk",
-						"visibility"
-					],
-					additionalProperties: false
-				},
-				render: jsonText
-			},
-			async execute(args) {
-				const paramsRaw = args?.params ?? {};
-				const params = {};
-				for (const [k, v] of Object.entries(paramsRaw)) params[k] = String(v);
-				const probe = await probeSource({
-					id: String(args?.id ?? ""),
-					kind: String(args?.kind ?? ""),
-					params
-				});
-				const cfg = await store.addSource({
-					id: String(args?.id ?? "").trim(),
-					kind: String(args?.kind ?? ""),
-					name: String(args?.name ?? "").trim() || String(args?.id ?? ""),
-					visibility: args?.visibility === "shared" ? "shared" : "personal",
-					owner: String(args?.owner ?? "current-user").trim(),
-					params
-				});
-				await deps.sync?.();
-				return {
-					id: cfg.id,
-					probeOk: probe.ok,
-					probeDetail: probe.detail,
-					visibility: cfg.visibility
-				};
-			}
+			render: jsonText
 		},
-		{
-			name: "datavoice_remove_source",
-			description: "注销一个 data-voice 数据源（从注册表移除；已生成的表档案保留在磁盘，重登记同 id 可复用）。删除前向用户确认。",
-			parameters: {
+		async execute(args) {
+			const paramsRaw = args?.params ?? {};
+			const params = {};
+			for (const [k, v] of Object.entries(paramsRaw)) params[k] = String(v);
+			const probe = await probeSource({
+				id: String(args?.id ?? ""),
+				kind: String(args?.kind ?? ""),
+				params
+			});
+			const cfg = await store.addSource({
+				id: String(args?.id ?? "").trim(),
+				kind: String(args?.kind ?? ""),
+				name: String(args?.name ?? "").trim() || String(args?.id ?? ""),
+				visibility: args?.visibility === "shared" ? "shared" : "personal",
+				owner: String(args?.owner ?? "current-user").trim(),
+				params
+			});
+			await deps.sync?.();
+			return {
+				id: cfg.id,
+				probeOk: probe.ok,
+				probeDetail: probe.detail,
+				visibility: cfg.visibility
+			};
+		}
+	};
+	const removeSource = {
+		name: "datavoice_remove_source",
+		description: "注销一个 data-voice 数据源（从注册表移除；已生成的表档案保留在磁盘，重登记同 id 可复用）。删除前向用户确认。",
+		parameters: {
+			type: "object",
+			properties: { id: {
+				type: "string",
+				description: "要注销的数据源 id"
+			} },
+			required: ["id"],
+			additionalProperties: false
+		},
+		output: {
+			schema: {
 				type: "object",
-				properties: { id: {
-					type: "string",
-					description: "要注销的数据源 id"
-				} },
-				required: ["id"],
+				properties: {
+					id: { type: "string" },
+					removed: { type: "boolean" }
+				},
+				required: ["id", "removed"],
 				additionalProperties: false
 			},
-			output: {
-				schema: {
-					type: "object",
-					properties: {
-						id: { type: "string" },
-						removed: { type: "boolean" }
-					},
-					required: ["id", "removed"],
-					additionalProperties: false
-				},
-				render: jsonText
-			},
-			async execute(args) {
-				const id = String(args?.id ?? "").trim();
-				await store.removeSource(id);
-				await deps.sync?.();
-				return {
-					id,
-					removed: true
-				};
-			}
+			render: jsonText
+		},
+		async execute(args) {
+			const id = String(args?.id ?? "").trim();
+			await store.removeSource(id);
+			await deps.sync?.();
+			return {
+				id,
+				removed: true
+			};
 		}
+	};
+	return [
+		makeQueryTool(deps),
+		listSources,
+		listTables,
+		readProfile,
+		refreshSchema,
+		addSource,
+		removeSource
 	];
 }
 /** 注册 4 工具到宿主工具注册表（ctx.tools）；返回 disposer（宿主 register 的 disposer 逐个转发）。 */
@@ -5927,11 +6297,32 @@ function apply(ctx, config = {}) {
 		syncChain = next;
 		return next;
 	};
+	const DATA_VOICE_PROMPT_GUIDE = [
+		"<data_source> 标签是用户通过「数说」数据源插件 @ 引用的结构化数据对象（不是文件路径，不要用 read/bash 去读取 ref 属性字符串）。",
+		"- 标签正文中已经直接给出了该数据对象的数据类型（kind）、连接目标、表清单/列名与取数建议，请直接使用这些信息，无需再调 list_sources 反查、无需 find/ls 满盘找文件、无需运行 --help 探索 CLI。",
+		"- 首选查询工具是 datavoice_query（只读安全、自动处理底层连接与密码）：",
+		"  · 看真实数据样本：datavoice_query({ sourceId, limit }) —— 一次调用即返回该源全部相关表的真实行样本；已拿过一次整源样本后不要再按 tableId 逐表重复拉样本；",
+		"  · 统计/筛选/跨表 JOIN（多个维度时首选批量 queries 一次提交，避免拆成十几次查询刷屏）：datavoice_query({ sourceId, queries: [{ name: '维度名', sql: 'SELECT ...' }] }) —— 一次工具调用返回全部统计结果表；单条统计也可用 datavoice_query({ sourceId, sql: 'SELECT ...' })；均在插件隔离内存库执行，不修改源数据，表名含点号或特殊字符时用双引号包裹，表名以返回的 sqlNames 为准。",
+		"- 只有极少数 datavoice_query 报错的情况，才考虑标签中给出的底层命令行建议（如 lark-cli、bq）；且同一问题不要反复写临时脚本到 /tmp。"
+	].join("\n");
 	const toolDisposer = registerDataVoiceTools(ctx, {
 		store,
 		tenant: plain.activeTenant,
 		sync
 	});
+	try {
+		const ctxAny = ctx;
+		if (typeof ctxAny.inject === "function") ctxAny.inject(["systemPrompt"], (scope) => {
+			try {
+				scope.effect(() => scope.systemPrompt.section({
+					name: "context:data-voice",
+					order: (typeof scope.systemPrompt.getSectionOrder === "function" ? scope.systemPrompt.getSectionOrder("FILE_REFERENCE") || 900 : 900) + 5,
+					text: DATA_VOICE_PROMPT_GUIDE,
+					retirement: "数说 <data_source> 引用使用指引已不再适用。"
+				}), "data-voice: prompt section");
+			} catch {}
+		});
+	} catch {}
 	sync().catch(() => {});
 	let syncTimer = null;
 	let disposed = false;
@@ -6250,4 +6641,4 @@ function apply(ctx, config = {}) {
 		} catch {}
 	};
 }
-export { Config, DataVoiceError, DataVoiceStore, apply, buildCandidatePreview, buildIndexSnapshot, candidatePreviewKey, configureCredentials, createCredentialController, createDataVoiceTools, createFeishuSetup, curlJson, demoAdapter, discoverCredentials, discoverLocalDatabases, ensureLocalPgCluster, extractByKeyPath, extractFeishuFromObj, extractGoogleFromObj, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseDotenvText, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveGoogleAuth, resolveLarkLink, resolveLinkInfo, sanitizeParamsForSnapshot, sanitizePreviewRows, setPreview, sqliteAdapter };
+export { Config, DataVoiceError, DataVoiceStore, apply, assertReadOnlySql, buildCandidatePreview, buildIndexSnapshot, candidatePreviewKey, configureCredentials, createCredentialController, createDataVoiceTools, createFeishuSetup, curlJson, demoAdapter, discoverCredentials, discoverLocalDatabases, ensureLocalPgCluster, extractByKeyPath, extractFeishuFromObj, extractGoogleFromObj, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseDotenvText, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, querySourceData, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveGoogleAuth, resolveLarkLink, resolveLinkInfo, sanitizeParamsForSnapshot, sanitizePreviewRows, setPreview, sqliteAdapter };

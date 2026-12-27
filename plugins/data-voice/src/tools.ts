@@ -6,6 +6,7 @@ import { DataVoiceError, type ProfileDoc, type SourceConfig, type TableRef } fro
 import type { DataVoiceStore } from './store.js';
 import { getAdapter } from './adapters/contract.js';
 import { probeSource } from './probes.js';
+import { makeQueryTool } from './query-tool.js';
 
 export interface DataVoiceToolsDeps {
   /** 档案读写（懒建档/刷新都经它落盘，写走全局串行链）。 */
@@ -193,7 +194,7 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
   // ③ 读档案全文（YAML 头键值行 + 正文）；无档案时懒建档
   const readProfile: DataVoiceToolDef = {
     name: 'datavoice_read_profile',
-    description: '读一张表的数据档案全文：schema 快照（列名/类型/可空/示例）+ 标签 + 规则 + 正文小节；档案缺失时先自动建档再返回。分析 @ 源.表 引用前先取上下文用。',
+    description: '读一张表的静态 schema 档案（注意：档案只含字段说明与少量样本，需要真实数据行或统计请直接用 datavoice_query）。读一张表的数据档案全文：schema 快照（列名/类型/可空/示例）+ 标签 + 规则 + 正文小节；档案缺失时先自动建档再返回。分析 @ 源.表 引用前先取上下文用。',
     parameters: {
       type: 'object',
       properties: {
@@ -339,7 +340,8 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
     },
   };
 
-  return [listSources, listTables, readProfile, refreshSchema, addSource, removeSource];
+  const queryTool = makeQueryTool(deps) as unknown as DataVoiceToolDef;
+  return [queryTool, listSources, listTables, readProfile, refreshSchema, addSource, removeSource];
 }
 
 /** 注册 4 工具到宿主工具注册表（ctx.tools）；返回 disposer（宿主 register 的 disposer 逐个转发）。 */
