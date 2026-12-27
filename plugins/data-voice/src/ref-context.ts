@@ -6,7 +6,7 @@
 import type { SourceConfig } from "./types.js";
 import type { DataVoiceStore } from "./store.js";
 import { getAdapter } from "./adapters/contract.js";
-import { toLossless } from "./query-tool.js";
+import { KIND_LABEL, renderMarkdownTable } from "./sql-util.js";
 
 export interface ParsedRef { sourceId: string; tableId?: string; label: string }
 
@@ -48,22 +48,6 @@ export function extractDataSourceRefs(text: string): { cleanText: string; refs: 
   return { cleanText: out, refs };
 }
 
-function mdCell(v: unknown): string {
-  if (v === null || v === undefined) return "";
-  const s = typeof v === "object" ? JSON.stringify(toLossless(v)) : String(v);
-  return s.split("|").join("\\|").split("\n").join(" ").replace(/\s+/g, " ").slice(0, 80);
-}
-
-function formatRowsTable(rows: Array<Record<string, unknown>>): string {
-  if (!rows.length) return "（该表暂无数据行）";
-  const cols = Array.from(new Set(rows.flatMap((r) => Object.keys(r)))).slice(0, 20);
-  return [
-    "| " + cols.map(mdCell).join(" | ") + " |",
-    "| " + cols.map(() => "---").join(" | ") + " |",
-    ...rows.map((r) => "| " + cols.map((c) => mdCell(r[c])).join(" | ") + " |"),
-  ].join("\n");
-}
-
 function targetSummary(cfg: SourceConfig): string {
   const p = (cfg.params || {}) as Record<string, string>;
   if (cfg.kind === "local") return "本地路径: " + String(p.rootPath || "");
@@ -73,12 +57,6 @@ function targetSummary(cfg: SourceConfig): string {
   if (p.url) return "在线链接: " + String(p.url);
   return "";
 }
-
-const KIND_CN: Record<string, string> = {
-  demo: "内置示例数据（CSV）", local: "本地文件/文件夹（CSV/Excel/TSV/JSON）", sqlite: "SQLite 数据库", pg: "PostgreSQL 数据库",
-  mysql: "MySQL/MariaDB 数据库", clickhouse: "ClickHouse 数据库", bq: "BigQuery 云数仓", "lark-sheet": "飞书在线电子表格",
-  "lark-base": "飞书多维表格", "gws-sheet": "Google 在线表格",
-};
 
 /** 由插件后端预读引用源的真实数据样本，生成紧跟用户消息之后的上下文文本（不含任何密码字段）。 */
 export async function buildDataSourceContextText(store: DataVoiceStore, refs: ParsedRef[]): Promise<string> {
@@ -98,14 +76,14 @@ export async function buildDataSourceContextText(store: DataVoiceStore, refs: Pa
     const adapter = getAdapter(cfg.kind);
     const lines: string[] = [];
     lines.push("## 数据源：" + cfg.name + "（sourceId=" + cfg.id + "）");
-    lines.push("类型: " + (KIND_CN[cfg.kind] || cfg.kind) + "（kind=" + cfg.kind + "）" + (targetSummary(cfg) ? "；" + targetSummary(cfg) : ""));
+    lines.push("类型: " + (KIND_LABEL[cfg.kind] || cfg.kind) + "（kind=" + cfg.kind + "）" + (targetSummary(cfg) ? "；" + targetSummary(cfg) : ""));
     try {
       if (r.tableId) {
         const rows = await adapter.sampleRows(cfg, r.tableId, 80);
         const cols = Array.from(new Set(rows.flatMap((x) => Object.keys(x || {}))));
         lines.push("目标表: " + r.tableId + "（列: " + cols.join(", ") + "）");
         lines.push("以下是插件预读取的真实数据（最多 80 行，返回 " + rows.length + " 行）：");
-        lines.push(formatRowsTable(rows.slice(0, 80)));
+        lines.push(renderMarkdownTable(rows.slice(0, 80)));
       } else {
         const refsList = await adapter.listTables(cfg);
         lines.push("共 " + refsList.length + " 张表。");
@@ -116,7 +94,7 @@ export async function buildDataSourceContextText(store: DataVoiceStore, refs: Pa
             const cols = Array.from(new Set(rows.flatMap((x) => Object.keys(x || {}))));
             lines.push("");
             lines.push("### 表 " + t.tableId + "（列: " + cols.join(", ") + "；以下为真实样本 " + rows.length + " 行）");
-            lines.push(formatRowsTable(rows.slice(0, 15)));
+            lines.push(renderMarkdownTable(rows.slice(0, 15)));
           } catch (e) {
             lines.push("表 " + t.tableId + " 读取样本失败: " + String((e as Error).message).slice(0, 120));
           }
@@ -171,7 +149,10 @@ export async function expandDataSourceInMessages(messages: any[], store: DataVoi
     if (!anyRef) { out.push(m); continue; }
     out.push({ ...m, content: newContent });
     try {
-      const ctxText = await buildDataSourceContextText(store, pendingRefs);
+      const ctxText = await Promise.race([
+        buildDataSourceContextText(store, pendingRefs),
+        new Promise<string>((resolve) => setTimeout(() => resolve('（数据源预读超时，已跳过自动附加快照；可改用 datavoice_query 按需查询）'), 8000)),
+      ]);
       if (ctxText) {
         out.push({
           id: (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function" ? globalThis.crypto.randomUUID() : "dv-" + Date.now() + "-" + Math.random().toString(16).slice(2)),

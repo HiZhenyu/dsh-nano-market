@@ -2,7 +2,7 @@
 //   - SQLite：扫描常见目录（~/.datavoice/local-db、Downloads/Desktop/Documents、工作区根目录一层）下的 .db/.sqlite/.sqlite3
 //   - PostgreSQL：检测已监听端口（5432/5433/55432/插件实例端口）上的本地实例并列出数据库；
 //     若本机有 postgres 二进制（插件 bundle 或 Homebrew）且插件托管集群未运行，则自动 initdb / pg_ctl start 启动后直接列出库。
-import { accessSync, constants, existsSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -26,7 +26,6 @@ export interface DbCandidate {
 function localUser(): string { return process.env.USER || process.env.USERNAME || 'postgres'; }
 
 function pgDirs(dataDir: string): string[] {
-  const home = os.homedir();
   const dirs: string[] = [];
   const walkBins = (dir: string, depth: number) => {
     if (depth < 0 || !existsSync(dir)) return;
@@ -81,26 +80,35 @@ export async function ensureLocalPgCluster(dataDir: string): Promise<number> {
   if (!initdb || !pgCtl) return 0;
   const user = localUser();
   const pgdata = path.join(dataDir, 'pgdata');
+  // 从 postmaster.pid 第 4 行读取本集群真实监听端口（绝不硬编码猜测，防止把种子写进用户 5432 真实实例）
+  const readRealPort = (): number => {
+    try {
+      const pidFile = path.join(pgdata, 'postmaster.pid');
+      if (!existsSync(pidFile)) return 0;
+      const lines = readFileSync(pidFile, 'utf8').split('\n');
+      const p = Number(String(lines[3] || '').trim());
+      return Number.isFinite(p) && p > 0 ? p : 0;
+    } catch { return 0; }
+  };
   try {
-    // 本集群已在运行则直接沿用 5432；未运行但 5432 被外部占用则换 55432
-    let port = 5432;
+    let freshlyInitialized = false;
     let running = false;
     try { await execFileP(pgCtl, ['status', '-D', pgdata], { timeout: 5000 }); running = true; } catch { running = false; }
     if (!running) {
-      if (await tcpOpen('127.0.0.1', 5432, 300)) port = 55432;
+      const port = (await tcpOpen('127.0.0.1', 5432, 300)) ? 55432 : 5432;
       if (!existsSync(path.join(pgdata, 'PG_VERSION'))) {
         await mkdir(pgdata, { recursive: true });
         await execFileP(initdb, ['-D', pgdata, '-U', user, '--auth=trust', '--encoding=UTF8', '--locale=C'], { timeout: 90000 });
+        freshlyInitialized = true;
       }
       await mkdir(dataDir, { recursive: true });
       const logFile = path.join(dataDir, 'pg.log');
       await execFileP(pgCtl, ['-D', pgdata, '-l', logFile, '-o', '-p ' + port + ' -c listen_addresses=127.0.0.1 -k /tmp', 'start', '-w', '-t', '25'], { timeout: 35000 });
     }
-    // 首次初始化种子库（标记文件幂等，绝不覆盖已有库）
-    const marker = path.join(pgdata, '.datavoice-seeded');
-    if (!existsSync(marker)) {
-      await seedSampleDatabases('', user, port);
-      writeFileSync(marker, new Date().toISOString() + '\n');
+    const port = readRealPort();
+    if (!port) return 0;
+    if (freshlyInitialized) {
+      await seedSampleDatabases(user, port).catch(() => {});
     }
     return port;
   } catch (error) {
@@ -109,8 +117,8 @@ export async function ensureLocalPgCluster(dataDir: string): Promise<number> {
   }
 }
 
-async function seedSampleDatabases(psql: string, user: string, port: number): Promise<void> {
-  const run = (db: string, sql: string) => psqlRaw(psql, user, port, db, sql, false);
+async function seedSampleDatabases(user: string, port: number): Promise<void> {
+  const run = (db: string, sql: string) => psqlRaw('', user, port, db, sql, false);
   await run('postgres', 'CREATE DATABASE sales_dw');
   await run('sales_dw', `
 CREATE TABLE regions (region_id INT PRIMARY KEY, region_name TEXT, manager TEXT);
@@ -176,6 +184,39 @@ export async function discoverLocalDatabases(dataDir: string, workspaceRoots: st
         out.set(key, { id: key, kind: 'pg', name: db, sub: '127.0.0.1:' + port + ' · PostgreSQL', params: { host: '127.0.0.1', port: String(port), user, database: db } });
       }
     } catch { /* 未运行/认证失败则跳过该端口 */ }
+  }
+
+  // MySQL / MariaDB 自动发现（端口开启才连接，超时 ≤2s，不拖慢扫描）
+  for (const port of [3306, 3307, 13306]) {
+    if (!(await tcpOpen('127.0.0.1', port, 250))) continue;
+    for (const u of Array.from(new Set([localUser(), 'root']))) {
+      try {
+        const ts = await Promise.race([
+          mysqlAdapter.listTables({ id: 'disc', kind: 'mysql', name: 'disc', visibility: 'personal', owner: u, createdAt: '', params: { host: '127.0.0.1', port: String(port), user: u } }),
+          new Promise<never>((_, rej) => setTimeout(() => rej(new Error('timeout')), 2000)),
+        ]);
+        const dbs = Array.from(new Set(ts.map((t) => String((t.tags || [])[0] || t.tableId.split('.')[0])).filter(Boolean))).slice(0, 15);
+        for (const db of dbs) {
+          const key = 'mysql:127.0.0.1:' + port + '/' + db;
+          out.set(key, { id: key, kind: 'mysql', name: db, sub: '本机 MySQL · ' + port, params: { host: '127.0.0.1', port: String(port), user: u, database: db } });
+        }
+        break; // 该端口已找到可用账号则不再尝试下一个用户
+      } catch { /* 认证失败或无权限：尝试下一个候选账号 */ }
+    }
+  }
+  // ClickHouse 自动发现（8123 端口开启才探测）
+  if (await tcpOpen('127.0.0.1', 8123, 250)) {
+    try {
+      const ts = await Promise.race([
+        clickhouseAdapter.listTables({ id: 'chd', kind: 'clickhouse', name: 'chd', visibility: 'personal', owner: 'default', createdAt: '', params: { host: '127.0.0.1', port: '8123', user: 'default' } }),
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error('timeout')), 2000)),
+      ]);
+      const dbs = Array.from(new Set(ts.map((t) => t.tableId.split('.')[0]).filter(Boolean))).slice(0, 10);
+      for (const db of dbs) {
+        const key = 'clickhouse:127.0.0.1:8123/' + db;
+        out.set(key, { id: key, kind: 'clickhouse', name: db, sub: '本机 ClickHouse · 8123', params: { host: '127.0.0.1', port: '8123', user: 'default', database: db } });
+      }
+    } catch { }
   }
   return Array.from(out.values());
 }

@@ -1,6 +1,5 @@
-// DataAdapter 契约（设计 §6，按可拆包设计签名；Plan 1 Task 3 逐字实现）。
+// DataAdapter 契约与适配器注册表（支持全部 10 种 SourceKind）。
 // 一期零依赖类：demo（内置 CSV）/ local（文件·文件夹）；SQLite 在 Task 4 进场；
-// 云源（bq/lark-base/lark-sheet/gws-sheet）属 Plan 2，取契约即抛 not-supported。
 import { DataVoiceError, type ColumnSchema, type SourceConfig, type SourceKind, type TableRef } from '../types.js';
 import { demoAdapter } from './demo.js';
 import { localAdapter } from './local.js';

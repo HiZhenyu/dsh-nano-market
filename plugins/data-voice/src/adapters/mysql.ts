@@ -3,6 +3,7 @@
 import { createRequire } from 'node:module';
 import type { ColumnSchema, SourceConfig, TableRef } from '../types.js';
 import { DataVoiceError } from '../types.js';
+import { mapColumnType } from '../sql-util.js';
 import type { DataAdapter } from './contract.js';
 
 const require = createRequire(import.meta.url);
@@ -11,7 +12,7 @@ const SYSTEM_DBS = ['information_schema', 'mysql', 'performance_schema', 'sys'];
 
 export interface MysqlConnCfg { host: string; port: number; user: string; password: string; database?: string; connectTimeout: number }
 
-export function mysqlConnOf(cfg: SourceConfig): MysqlConnCfg {
+function mysqlConnOf(cfg: SourceConfig): MysqlConnCfg {
   const p = (cfg.params || {}) as Record<string, string>;
   const host = String(p.host || '127.0.0.1').trim();
   const port = Number(String(p.port || '3306').trim());
@@ -33,7 +34,7 @@ function qPart(name: string, label: string): string {
   return '`' + s.split('`').join('``') + '`';
 }
 
-export function mysqlTableIdent(tableId: string, defaultDb?: string): { db: string; tbl: string; sql: string } {
+function mysqlTableIdent(tableId: string, defaultDb?: string): { db: string; tbl: string; sql: string } {
   const raw = String(tableId || '').trim();
   if (!raw) throw new DataVoiceError('bad-table', '空表名');
   let db = defaultDb || '';
@@ -47,16 +48,6 @@ export function mysqlTableIdent(tableId: string, defaultDb?: string): { db: stri
   return { db, tbl, sql: (db ? qPart(db, '库名') + '.' : '') + qPart(tbl, '表名') };
 }
 
-export function mapMysqlType(dataType: string, columnType: string): string {
-  const dt = String(dataType || '').toLowerCase();
-  const ct = String(columnType || '').toLowerCase();
-  if (dt === 'tinyint' && ct.indexOf('tinyint(1)') === 0) return 'bool';
-  if (['tinyint', 'smallint', 'mediumint', 'int', 'integer', 'bigint', 'year'].includes(dt)) return 'int';
-  if (['decimal', 'numeric', 'float', 'double', 'real'].includes(dt)) return 'float';
-  if (['date', 'datetime', 'timestamp', 'time'].includes(dt)) return 'date';
-  if (dt === 'boolean' || dt === 'bool') return 'bool';
-  return 'string';
-}
 
 async function withMysqlConn<T>(cfg: SourceConfig, fn: (conn: any) => Promise<T>, timeoutMs = 18000): Promise<T> {
   const mysql = loadMysql2();
@@ -122,7 +113,7 @@ export const mysqlAdapter: DataAdapter = {
         columns: cols.map((c) => {
           const name = String(c.COLUMN_NAME || c.column_name || '');
           const sample = sampleRows.map((r) => r[name]).find((v) => v !== null && v !== undefined);
-          return { name, type: mapMysqlType(String(c.DATA_TYPE || c.data_type || ''), String(c.COLUMN_TYPE || c.column_type || '')), nullable: String(c.IS_NULLABLE || c.is_nullable || 'YES') === 'YES', ...(sample !== undefined ? { sample: String(sample).slice(0, 80) } : {}) };
+          return { name, type: mapColumnType(String(c.DATA_TYPE || c.data_type || ''), String(c.COLUMN_TYPE || c.column_type || '')), nullable: String(c.IS_NULLABLE || c.is_nullable || 'YES') === 'YES', ...(sample !== undefined ? { sample: String(sample).slice(0, 80) } : {}) };
         }),
         probedAt,
       };

@@ -1,5 +1,5 @@
-// local 适配器：文件夹/文件（CSV/TSV/JSON/JSONL/Excel xlsx,xls）。Excel 经 SheetJS（Apache-2.0）读首个工作表。
-// 行为契约（Plan 1 Task 3）：
+// local 适配器：文件夹/文件（CSV/TSV/JSON/JSONL/Excel xlsx,xls/Parquet）。Excel 经 SheetJS、Parquet 经 hyparquet（均 MIT 许可）零外部命令读取。
+// 行为契约：
 //   listTables：遍历 params.rootPath（单文件或一层目录），扩展名白名单 .csv/.tsv/.json/.jsonl；
 //     TXT/MD 等非结构化不作为数据源（设计 §15）；tableId = 相对路径去扩展名（/ → __）
 //   describeSchema：CSV/TSV 首行表头 + 前 20 行类型推断（int/float/bool/string/date）；
@@ -41,7 +41,7 @@ async function readSheetRecords(file: string): Promise<Array<Record<string, unkn
 import { DataVoiceError, type ColumnSchema, type SourceConfig, type TableRef } from '../types.js';
 import type { DataAdapter } from './contract.js';
 
-const TABLE_EXTS: readonly string[] = ['csv', 'tsv', 'json', 'jsonl', 'xlsx', 'xls'];
+const TABLE_EXTS: readonly string[] = ['csv', 'tsv', 'json', 'jsonl', 'xlsx', 'xls', 'parquet'];
 const MAX_PROBE_ROWS = 20;    // 类型推断只看前 20 行
 const MAX_SAMPLE_ROWS = 2000;  // 设计 §15：查询结果上限 2000 行
 
@@ -113,6 +113,42 @@ async function resolveTableFile(root: string, tableId: string): Promise<string> 
   throw new DataVoiceError('bad-table', '表未找到: ' + tableId);
 }
 
+async function readParquetRecords(file: string, limit = 2000): Promise<Array<Record<string, unknown>>> {
+  try {
+    const { asyncBufferFromFile, parquetRead, toJson } = await import('hyparquet');
+    const buf = await asyncBufferFromFile(file);
+    const records: Array<Record<string, unknown>> = [];
+    await parquetRead({
+      file: buf,
+      rowStart: 0,
+      rowEnd: Math.min(limit, 2000),
+      rowFormat: 'object',
+      onComplete: (rows: Array<Record<string, unknown>>) => { records.push(...rows); },
+    } as never);
+    return records.map((r) => {
+      const o: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(r)) {
+        const val = toJson(v as never);
+        o[k] = val instanceof Date ? val.toISOString() : val;
+      }
+      return o;
+    });
+  } catch (error) {
+    throw new DataVoiceError('bad-data', 'Parquet 文件读取失败: ' + path.basename(file) + '（' + (error as Error).message + '）');
+  }
+}
+
+function describeRecords(recs: Array<Record<string, unknown>>, label: string): ColumnSchema {
+  if (recs.length === 0) throw new DataVoiceError('bad-data', '表为空或无对象记录: ' + label);
+  const keys: string[] = [];
+  for (const r of recs) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
+  const columns = keys.map((name) => {
+    const values = recs.map((r) => (r[name] === undefined || r[name] === null ? '' : String(r[name]))).filter((v) => v !== '');
+    const nullable = recs.some((r) => r[name] === undefined || r[name] === null || r[name] === '');
+    return { name, type: inferColumnType(values), nullable, ...(values.length > 0 ? { sample: values[0] } : {}) };
+  });
+  return { columns, probedAt: new Date().toISOString() };
+}
 function extOf(file: string): string {
   return path.extname(file).toLowerCase().replace(/^\./, '');
 }
@@ -151,7 +187,7 @@ export async function listTablesInRoot(root: string, cfg: SourceConfig): Promise
 }
 
 /** shared：root + tableId → 归一化 ColumnSchema（各库 schema 差异在此归一化，设计 §6）。 */
-export async function describeTableInRoot(root: string, cfg: SourceConfig, tableId: string): Promise<ColumnSchema> {
+export async function describeTableInRoot(root: string, _cfg: SourceConfig, tableId: string): Promise<ColumnSchema> {
   const file = await resolveTableFile(root, tableId);
   const ext = extOf(file);
   const probedAt = new Date().toISOString();
@@ -178,25 +214,11 @@ export async function describeTableInRoot(root: string, cfg: SourceConfig, table
     try { data = JSON.parse(await readFile(file, 'utf8')); }
     catch { throw new DataVoiceError('bad-data', 'JSON 解析失败: ' + tableId); }
     if (!Array.isArray(data)) throw new DataVoiceError('bad-data', 'JSON 源须为对象数组: ' + tableId);
-    const recs = data.slice(0, MAX_PROBE_ROWS).filter((r) => r && typeof r === 'object' && !Array.isArray(r)) as Record<string, unknown>[];
-    if (recs.length === 0) throw new DataVoiceError('bad-data', 'JSON 源为空或无对象记录: ' + tableId);
-    const keys = Object.keys(recs[0]); // 契约：JSON 数组取首对象键
-    const columns = keys.map((name) => {
-      const values = recs.map((r) => (r[name] === undefined ? '' : String(r[name] ?? ''))).filter((v) => v !== '');
-      const nullable = recs.some((r) => r[name] === undefined || r[name] === null);
-      return {
-        name,
-        type: inferColumnType(values),
-        nullable,
-        ...(values.length > 0 ? { sample: values[0] } : {}),
-      };
-    });
-    return { columns, probedAt };
+    return describeRecords(data.slice(0, MAX_PROBE_ROWS).filter((r) => r && typeof r === 'object' && !Array.isArray(r)) as Array<Record<string, unknown>>, tableId);
   }
   if (ext === 'jsonl') {
-    const lines = (await readFile(file, 'utf8')).split(/\r?\n/);
-    const recs: Record<string, unknown>[] = [];
-    for (const line of lines) {
+    const recs: Array<Record<string, unknown>> = [];
+    for (const line of (await readFile(file, 'utf8')).split(/\r?\n/)) {
       const t = line.trim();
       if (!t) continue;
       if (recs.length >= MAX_PROBE_ROWS) break;
@@ -208,38 +230,15 @@ export async function describeTableInRoot(root: string, cfg: SourceConfig, table
         throw new DataVoiceError('bad-data', 'JSONL 行非法: ' + t.slice(0, 60));
       }
     }
-    if (recs.length === 0) throw new DataVoiceError('bad-data', 'JSONL 源为空: ' + tableId);
-    const keys: string[] = []; // 契约：JSONL 逐行取并集键（首现顺序）
-    for (const r of recs) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
-    const columns = keys.map((name) => {
-      const values = recs.map((r) => (r[name] === undefined ? '' : String(r[name] ?? ''))).filter((v) => v !== '');
-      const nullable = recs.some((r) => r[name] === undefined || r[name] === null);
-      return {
-        name,
-        type: inferColumnType(values),
-        nullable,
-        ...(values.length > 0 ? { sample: values[0] } : {}),
-      };
-    });
-    return { columns, probedAt };
+    return describeRecords(recs, tableId);
   }
-  if (ext === 'xlsx' || ext === 'xls') {
-    const recs = (await readSheetRecords(file)).slice(0, MAX_PROBE_ROWS);
-    if (recs.length === 0) throw new DataVoiceError('bad-data', 'Excel 表为空（无数据行）: ' + tableId);
-    const keys: string[] = [];
-    for (const r of recs) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
-    const columns = keys.map((name) => {
-      const values = recs.map((r) => (r[name] === undefined || r[name] === null ? '' : String(r[name]))).filter((v) => v !== '');
-      const nullable = recs.some((r) => r[name] === undefined || r[name] === null || r[name] === '');
-      return { name, type: inferColumnType(values), nullable, ...(values.length > 0 ? { sample: values[0] } : {}) };
-    });
-    return { columns, probedAt };
-  }
+  if (ext === 'xlsx' || ext === 'xls') return describeRecords((await readSheetRecords(file)).slice(0, MAX_PROBE_ROWS), tableId);
+  if (ext === 'parquet') return describeRecords((await readParquetRecords(file, MAX_PROBE_ROWS)), tableId);
   throw new DataVoiceError('bad-table', '不支持的表扩展名: ' + ext);
 }
 
 /** shared：root + tableId → 前 n 行（n 截断；上限 2000；n<=0 空）。CSV/TSV 值保持原样字符串。 */
-export async function sampleTableInRoot(root: string, cfg: SourceConfig, tableId: string, n: number): Promise<Record<string, unknown>[]> {
+export async function sampleTableInRoot(root: string, _cfg: SourceConfig, tableId: string, n: number): Promise<Record<string, unknown>[]> {
   if (!Number.isFinite(n) || n <= 0) return [];
   const limit = Math.min(Math.trunc(n), MAX_SAMPLE_ROWS);
   const file = await resolveTableFile(root, tableId);
@@ -271,6 +270,9 @@ export async function sampleTableInRoot(root: string, cfg: SourceConfig, tableId
   }
   if (ext === 'xlsx' || ext === 'xls') {
     return (await readSheetRecords(file)).slice(0, limit);
+  }
+  if (ext === 'parquet') {
+    return (await readParquetRecords(file, limit)).slice(0, limit);
   }
   throw new DataVoiceError('bad-table', '不支持的表扩展名: ' + ext);
 }

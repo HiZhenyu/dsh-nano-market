@@ -1,5 +1,5 @@
-# bundle layer for @oh-summy/data-voice: 数据源注册 / 表档案（自进化知识库雏形）/ agent 工具。
-# 一期无权限判定：visibility 仅登记；activeTenant 保留字段，一期恒 default（设计文档 §1）。abo 端无第二开关。
+# bundle layer for @oh-summy/data-voice: 数据源注册 / 表档案缓存 / agent 只读取数工具。
+# visibility 记录归属（个人/公共）；activeTenant 为保留字段（默认 default）。
 - insert:
     - id: data-voice
       name: '@oh-summy/data-voice'

@@ -2,6 +2,7 @@
 // 只读安全：URL readonly=1 服务端拒绝一切写操作；反引号标识符转义；密码走 X-ClickHouse-Key 头且不入快照。
 import type { ColumnSchema, SourceConfig, TableRef } from '../types.js';
 import { DataVoiceError } from '../types.js';
+import { mapColumnType } from '../sql-util.js';
 import type { DataAdapter } from './contract.js';
 
 const MAX_ROWS = 2000;
@@ -45,13 +46,19 @@ function qIdent(s: string): string {
   return '`' + v.split('`').join('``') + '`';
 }
 
-export function mapChType(t: string): string {
-  const u = String(t || '').replace(/^Nullable\(|\)$/g, '').replace(/^LowCardinality\(|\)$/g, '');
-  if (u === 'Bool') return 'bool';
-  if (/^(U?Int(8|16|32|64|128|256))$/.test(u)) return 'int';
-  if (/^(Float(32|64)|Decimal)/.test(u)) return 'float';
-  if (/^Date(Time|32)?/.test(u)) return 'date';
-  return 'string';
+
+/** 统一解析并白名单校验 database.table（三处方法共用，杜绝未过 qIdent 就直接拼元数据 SQL）。 */
+function resolveChTable(cfg: SourceConfig, tableId: string): { db: string; tbl: string } {
+  const defDb = cfg.params && cfg.params.database ? String(cfg.params.database).trim() : '';
+  let db = defDb, tbl = String(tableId || '');
+  if (tbl.includes('.')) {
+    const parts = tbl.split('.');
+    if (parts.length !== 2) throw new DataVoiceError('bad-table', 'tableId 格式错误: ' + tbl);
+    db = parts[0]; tbl = parts[1];
+  }
+  qIdent(db);
+  qIdent(tbl);
+  return { db, tbl };
 }
 
 export const clickhouseAdapter: DataAdapter = {
@@ -59,7 +66,7 @@ export const clickhouseAdapter: DataAdapter = {
   auth: 'connection-params',
   prerequisites: [],
   async listTables(cfg: SourceConfig): Promise<TableRef[]> {
-    const db = cfg.params && cfg.params.database ? String(cfg.params.database).trim() : '';
+    const db = cfg.params && cfg.params.database ? qIdent(String(cfg.params.database).trim()) && String(cfg.params.database).trim() : '';
     const sql = db
       ? 'SELECT database, name FROM system.tables WHERE database = ' + sqlStr(db) + ' ORDER BY name LIMIT 1000'
       : "SELECT database, name FROM system.tables WHERE database NOT IN ('system') ORDER BY database, name LIMIT 2000";
@@ -73,17 +80,14 @@ export const clickhouseAdapter: DataAdapter = {
   },
   async describeSchema(cfg: SourceConfig, tableId: string): Promise<ColumnSchema> {
     const probedAt = new Date().toISOString();
-    const defDb = cfg.params && cfg.params.database ? String(cfg.params.database) : '';
-    let db = defDb, tbl = String(tableId || '');
-    if (tbl.includes('.')) { const parts = tbl.split('.'); if (parts.length !== 2) throw new DataVoiceError('bad-table', 'tableId 格式错误: ' + tbl); db = parts[0]; tbl = parts[1]; }
-    if (!db || !tbl) throw new DataVoiceError('bad-table', 'ClickHouse 表查询需指定 database 参数');
+    const { db, tbl } = resolveChTable(cfg, tableId);
     const rows = await chQuery(cfg, 'SELECT name, type FROM system.columns WHERE database = ' + sqlStr(db) + ' AND table = ' + sqlStr(tbl) + ' ORDER BY position');
     const sample = await chQuery(cfg, 'SELECT * FROM ' + qIdent(db) + '.' + qIdent(tbl) + ' LIMIT 5', 10).catch(() => [] as Record<string, unknown>[]);
     return {
       columns: rows.map((x) => {
         const name = String(x.name);
         const vals = sample.map((row) => row[name]).filter((v) => v !== null && v !== undefined);
-        return { name, type: mapChType(String(x.type)), nullable: String(x.type).indexOf('Nullable') === 0, ...(vals.length ? { sample: String(vals[0]).slice(0, 80) } : {}) };
+        return { name, type: mapColumnType(String(x.type)), nullable: String(x.type).indexOf('Nullable') === 0, ...(vals.length ? { sample: String(vals[0]).slice(0, 80) } : {}) };
       }),
       probedAt,
     };
@@ -91,10 +95,7 @@ export const clickhouseAdapter: DataAdapter = {
   async sampleRows(cfg: SourceConfig, tableId: string, n: number): Promise<Record<string, unknown>[]> {
     if (!Number.isFinite(n) || n <= 0) return [];
     const limit = Math.min(Math.trunc(n), MAX_ROWS);
-    const defDb = cfg.params && cfg.params.database ? String(cfg.params.database) : '';
-    let db = defDb, tbl = String(tableId || '');
-    if (tbl.includes('.')) { const parts = tbl.split('.'); if (parts.length !== 2) throw new DataVoiceError('bad-table', 'tableId 格式错误: ' + tbl); db = parts[0]; tbl = parts[1]; }
-    if (!db || !tbl) throw new DataVoiceError('bad-table', 'ClickHouse 表查询需指定 database 参数');
+    const { db, tbl } = resolveChTable(cfg, tableId);
     return chQuery(cfg, 'SELECT * FROM ' + qIdent(db) + '.' + qIdent(tbl) + ' LIMIT ' + limit, limit);
   },
 };

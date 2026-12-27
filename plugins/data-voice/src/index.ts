@@ -1,23 +1,39 @@
-// @oh-summy/data-voice — 数据分析全链路插件（一期：数据源接入 + @引用 + 面板）。
-// house 三件套（参照 connect-lark）：inject / Config / apply。
-// apply 装配（Plan 1 Task 5）：config 归一 → new DataVoiceStore(dataDir) → 挂服务 ctx.dataVoice
-// （{ store, probeSource }，供 client/后续任务消费）→ 注册 4 个 agent 工具 → disposer 清理。
-// 一期红线：不做权限判定（visibility 仅登记）、不做租户切换（activeTenant 恒 default）、
-// 不做装配 runtime、不做审批；schema 漂移本地零动作（快照仅上下文缓存，§15）。
+// @oh-summy/data-voice（数说）— 数据源接入、@ 引用自动上下文与只读取数工具。
+// 标准 DSH 插件三件套：inject / Config / apply。
 import z from "@deepseek-ai/schemastery";
 import { isVolatile } from "@deepseek-ai/cosmokit";
-import { readFile, readdir, rename } from "node:fs/promises";
-import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { AsyncLocalStorage } from "node:async_hooks";
+
+// 模块加载时捕获干净上下文快照（作为无 hmr 服务时的兜底，脱离调用方 AsyncLocalStorage 上下文）
+const rootAlsSnapshot = AsyncLocalStorage.snapshot();
+
+/** 在干净的 AsyncLocalStorage 作用域中执行派生任务。
+ * 背景：面板的 settings.update 在 HMR runExclusive 内执行，配置事件回调与派生 setTimeout 会继承 executing=true 的 ALS 上下文；
+ * 回调里若再调 configEditor.edit（内部也走 hmr.runExclusive）就会被拒绝「HMR transactions cannot be nested」。
+ * 通过 hmr.executing.run(undefined, fn) 显式清空该作用域，使异步子回调也不携带 HMR 执行标记。
+ */
+function runDetached(ctx: unknown, fn: () => void): void {
+  let als: { run(store: unknown, cb: () => void): unknown } | null = null;
+  try {
+    const c = ctx as { get?: (k: string) => unknown; hmr?: unknown } | null;
+    const hmr = (c && typeof c.get === "function" ? c.get("hmr") : c?.hmr) as { executing?: unknown } | undefined;
+    const ex = hmr?.executing as { run?: unknown } | undefined;
+    if (ex && typeof ex.run === "function") als = ex as { run(store: unknown, cb: () => void): unknown };
+  } catch { /* 取不到 hmr 服务时走兜底 */ }
+  if (als) als.run(undefined, fn);
+  else rootAlsSnapshot(fn);
+}
+import { readdir } from "node:fs/promises";
 import path from "node:path";
 import { DataVoiceStore } from "./store.js";
-import { probeSource } from "./probes.js";
+import { probeSource, runSourceProbeCheck } from "./probes.js";
 import { registerDataVoiceTools, probeSourceTables, refreshSourceTables, refreshTableProfile } from "./tools.js";
 import { writeIndexSnapshots } from "./snapshot.js";
 import { discoverLocalDatabases, type DbCandidate } from "./db-discovery.js";
 import { resolveLinkInfo, type LinkResolution } from "./adapters/remote-links.js";
 import { createFeishuSetup, type FeishuSetupState } from "./feishu-setup.js";
-import { buildCandidatePreview, type CandidatePreview } from "./source-preview.js";
+import { buildCandidatePreview, candidatePreviewKey, type CandidatePreview } from "./source-preview.js";
 import { createCredentialController, type CredentialSnapshot } from "./credential-controller.js";
 import { configureCredentials } from "./credentials.js";
 import { expandDataSourceInMessages } from "./ref-context.js";
@@ -34,7 +50,7 @@ export const Config = z.object({
   // 源注册表（v2 单一事实源）：面板 configForms 与 agent 工具都写这里
   sources: z.array(z.object({
     id: z.string(),
-    kind: z.union(["demo", "local", "sqlite", "pg", "mysql", "clickhouse", "bq", "lark-base", "lark-sheet", "gws-sheet"]),
+    kind: z.string(),
     name: z.string(),
     visibility: z.union(["personal", "shared"]),
     owner: z.string(),
@@ -90,33 +106,17 @@ function plainConfig(config: unknown): { enabled: boolean; dataDir: string; acti
 
 // ---- 契约导出（测试与后续任务经 lib/index.mjs 消费；签名逐字见各源文件）----
 export { DataVoiceStore } from "./store.js";
+export type { SourceConfig, SourceKind, TableRef, ColumnSchema, ProfileDoc, Visibility } from "./types.js";
 export { DataVoiceError } from "./types.js";
-export type {
-  Visibility, SourceKind, TableTag, SourceConfig, TableRef, ColumnSchema, ProfileDoc,
-} from "./types.js";
-export { getAdapter } from "./adapters/contract.js";
-export type { DataAdapter, Prereq } from "./adapters/contract.js";
-export { localAdapter } from "./adapters/local.js";
-export { demoAdapter } from "./adapters/demo.js";
-export { sqliteAdapter } from "./adapters/sqlite.js";
-export { pgAdapter, parseCsv as parsePgCsv } from "./adapters/pg.js";
-export { discoverLocalDatabases, ensureLocalPgCluster } from "./db-discovery.js";
-export { curlJson } from "./http-curl.js";
-export { getGoogleAccessToken, resolveGoogleAuth } from "./credentials.js";
-export { sanitizeParamsForSnapshot, buildIndexSnapshot } from "./snapshot.js";
-export { configureCredentials, getHiddenCredDir, discoverCredentials, readShellEnv, parseDotenvText, extractByKeyPath, maskSecret, extractFeishuFromObj, extractGoogleFromObj } from "./credentials.js";
-export { createCredentialController } from "./credential-controller.js";
-export type { CredentialSnapshot } from "./credential-controller.js";
-export { buildCandidatePreview, candidatePreviewKey } from "./source-preview.js";
-export type { CandidatePreview } from "./source-preview.js";
-export { setPreview, getPreview, sanitizePreviewRows } from "./preview-cache.js";
-export { createFeishuSetup } from "./feishu-setup.js";
-export type { FeishuSetupState } from "./feishu-setup.js";
-export { resolveLinkInfo, parseDataLink, resolveLarkLink, normalizeLarkValue, matrixToSchema, matrixToRows, larkBaseAdapter, larkSheetAdapter, gwsSheetAdapter } from "./adapters/remote-links.js";
-export { probeSource } from "./probes.js";
-export type { ProbeResult } from "./probes.js";
-export { createDataVoiceTools, registerDataVoiceTools, probeSourceTables, refreshSourceTables, refreshTableProfile } from "./tools.js";
-export type { DataVoiceToolDef, DataVoiceToolsDeps } from "./tools.js";
+
+function storeDataDir(dataDir: string): string {
+  return dataDir && dataDir.trim() ? dataDir : path.join(homedir(), ".datavoice");
+}
+async function writeRegistryFallback(dir: string, sources: Array<Record<string, unknown>>): Promise<void> {
+  const { mkdir, writeFile } = await import("node:fs/promises");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "sources.json"), JSON.stringify({ sources }, null, 2) + "\n", "utf8");
+}
 
 export function apply(ctx: any, config: any = {}) {
   const plain = plainConfig(config);
@@ -126,36 +126,33 @@ export function apply(ctx: any, config: any = {}) {
   // 迁移策略：宿主侧不做迁移（apply 事务内 configEditor.edit 必嵌套死锁，真机实证）——
   // 由面板首次保存自然迁移：面板把「索引快照中的现有源 + 新源」整体写入 config.sources，
   // config 非空后自动切 config 模式；文件模式期间面板/工具照常读旧注册表。
-  let entryId: unknown = undefined;
+  // 注意：DSH ConfigEditor.edit(entry, change) 要求传入 Loader Entry 对象实例（内部用 entries().includes(entry) 校验），不能传 id 字符串！
+  let entryRef: unknown = undefined;
   try {
     const entries = ctx.configEditor?.entries?.() ?? [];
-    entryId = entries.find((e: { name?: string; id?: string }) => e.id === "include:data-voice" || e.name === "@oh-summy/data-voice");
-  } catch { entryId = undefined; }
-  const configEditorReady = !!entryId && typeof ctx.configEditor?.edit === "function";
-  if (!configEditorReady) {
-    ctx?.logger?.warn?.("[data-voice] configEditor 不可用——源注册表降级文件模式，面板添加不可用");
-  }
-  // 源注册表 seeding：config.sources 优先；为空且旧 sources.json 有数据 → 用旧数据做种子。
-  // 面板首次保存 = 种子+新源整体写入 config → 宿主重跑 → 自动切 config 模式（自然迁移）。
-  let seedSources: Array<Record<string, unknown>> = plain.sources as Array<Record<string, unknown>>;
-  if (seedSources.length === 0) {
-    try {
-      const legacyPath = path.join(plain.dataDir || path.join(homedir(), ".datavoice"), "sources.json");
-      const raw = JSON.parse(readFileSync(legacyPath, "utf8"));
-      const legacy = Array.isArray(raw) ? raw : Array.isArray(raw?.sources) ? raw.sources : [];
-      if (legacy.length > 0) seedSources = legacy;
-    } catch { /* 无旧文件：空注册表 */ }
-  }
-  // 实时源读取：volatile config 每次解包返回最新值；空则回落 legacy 种子（自然迁移）
+    entryRef = entries.find((e: { options?: { id?: string }; id?: string; name?: string }) =>
+      e?.options?.id === "data-voice" || e?.options?.id === "include:data-voice" ||
+      e?.id === "data-voice" || e?.id === "include:data-voice" || e?.name === "@oh-summy/data-voice");
+  } catch { entryRef = undefined; }
+  const configEditorReady = !!entryRef && typeof ctx?.configEditor?.edit === "function";
+  // 源注册表唯一事实源为 config.sources（不论 configEditor 是否可写）：
+  // - configEditor 可用时经 configEditor.edit 原子持久化回 cordis.patch.yml；
+  // - configEditor 不可用（纯运行/受限宿主）时内存持有初始 config.sources，写入变更同步落 dataDir/sources.json。
+  const localList: Array<Record<string, unknown>> = plain.sources.map((s) => ({ ...s }));
   const storeOptions = configEditorReady
-    ? { getSources: () => {
-        const live = (ctx?.fiber?.effectiveConfig as Record<string, unknown> | undefined) || config;
-        const latest = plainConfig(live).sources as Array<Record<string, unknown>>;
-        return latest.length > 0 ? latest as never : seedSources as never;
-      }, onPersist: async (next: Array<Record<string, unknown>>) => {
-        await ctx.configEditor.edit(entryId, (current: Record<string, unknown>) => ({ ...current, sources: next }));
-      } }
-    : undefined;
+    ? { getSources: () => plainConfig((ctx?.fiber?.effectiveConfig as Record<string, unknown> | undefined) || config).sources as never,
+        onPersist: async (next: Array<Record<string, unknown>>) => {
+          await new Promise<void>((resolve, reject) => {
+            runDetached(ctx, () => {
+              Promise.resolve(ctx.configEditor.edit(entryRef, (current: Record<string, unknown>) => ({ ...current, sources: next }))).then(() => resolve(), reject);
+            });
+          });
+        } }
+    : { getSources: () => localList as never,
+        onPersist: async (next: Array<Record<string, unknown>>) => {
+          localList.splice(0, localList.length, ...next.map((s) => ({ ...s })));
+          await writeRegistryFallback(storeDataDir(plain.dataDir), next);
+        } };
   const store = new DataVoiceStore(plain.dataDir, storeOptions as never);
 
   // 服务注册：client 面板（Task 6/7）与后续任务经 ctx.dataVoice 消费；
@@ -179,6 +176,7 @@ export function apply(ctx: any, config: any = {}) {
   let candidatePreviewState: CandidatePreview | null = null;
   let credentialsState: CredentialSnapshot | null = null;
   const probeErrors: Record<string, { message: string; code?: string; at: string }> = {};
+  const probeChecks: Record<string, import('./probes.js').SourceProbeCheck> = {};
   const workspaceRoots = (): string[] => {
     try { return Array.from(new Set((ctx.workspaceRegistry?.list?.() ?? []).map((w: { path: string }) => String(w.path)))); } catch { return []; }
   };
@@ -186,7 +184,7 @@ export function apply(ctx: any, config: any = {}) {
   const sync = (): Promise<void> => {
     const next = syncChain.then(async () => {
       if (disposed) return;
-      await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState, probeErrors, candidatePreviewState, credentialsState);
+      await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState, probeErrors, candidatePreviewState, credentialsState, probeChecks);
     }).catch(() => {});
     syncChain = next;
     return next;
@@ -222,11 +220,13 @@ const DATA_VOICE_PROMPT_GUIDE = [
   // 覆盖两条写路径：settings.update（面板表单）与 configEditor.edit（agent 工具 add/remove）。
   let syncTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
-  const readScanNonce = (): number => {
-    const raw = (config as Record<string, unknown>)?.scanNonce;
-    const v = isVolatile(raw) ? (raw as { get(): unknown }).get() : raw;
-    return typeof v === 'number' ? v : Number(v || 0);
+  const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+  const later = (fn: () => void, ms: number) => {
+    const t = setTimeout(() => { pendingTimers.delete(t); runDetached(ctx, fn); }, ms);
+    pendingTimers.add(t);
+    return t;
   };
+  const readScanNonce = (): number => Number(readField('scanNonce') || 0);
   const readField = (key: string): unknown => {
     const live = (ctx?.fiber?.effectiveConfig as Record<string, unknown> | undefined) || (config as Record<string, unknown>);
     const raw = live?.[key];
@@ -239,13 +239,24 @@ const DATA_VOICE_PROMPT_GUIDE = [
   const manualInflight = new Set<string>();
 
   // 手动刷新（点「刷新表」/「刷新 schema」）：不走全局后台锁、永不丢弃；同一源并发去重即可（档案写入有 store 串行锁）
+  const sidKey = (id: string) => id;
   const runManualProbe = async (targetId: string, tableKey: string) => {
     if (disposed) return;
     const scopeKey = tableKey.includes("||") ? tableKey : targetId;
     if (!scopeKey || manualInflight.has(scopeKey)) return;
     manualInflight.add(scopeKey);
     try {
-      if (tableKey.includes("||")) {
+      if (tableKey === 'probe-test') {
+        const list = await store.listSources();
+        const cfg = list.find((s) => s.id === targetId);
+        if (cfg) {
+          const chk = await runSourceProbeCheck(cfg);
+          probeChecks[sidKey(targetId)] = chk;
+          if (chk.ok) delete probeErrors[targetId];
+          else probeErrors[targetId] = { message: chk.detail, at: new Date().toISOString() };
+          await store.updateSources((cur) => cur.map((s) => (s.id === targetId ? { ...s, lastProbe: chk.checkedAt, probeOk: chk.ok } : s)));
+        }
+      } else if (tableKey.includes("||")) {
         const parts = tableKey.split("||");
         const sid = parts[0]; const tid = parts.slice(1).join("||");
         await refreshTableProfile(store, plain.activeTenant, sid, tid);
@@ -346,7 +357,7 @@ const DATA_VOICE_PROMPT_GUIDE = [
     },
   });
   let lastCredNonce = Number(readField('credNonce') || 0);
-  const initCredTimer = setTimeout(() => { void credController.handle(JSON.stringify({ action: 'refresh' })).catch(() => {}); }, 2200);
+  const initCredTimer = later(() => { void credController.handle(JSON.stringify({ action: 'refresh' })).catch(() => {}); }, 2200);
   let lastFsNonce = Number(readField('fsNonce') || 0);
   const initFsTimer = setTimeout(() => { void fsSetup.check().catch(() => {}); }, 1800);
   let lastPreviewNonce = Number(readField('previewNonce') || 0);
@@ -355,12 +366,13 @@ const DATA_VOICE_PROMPT_GUIDE = [
     try { spec = JSON.parse(String(readField('previewCandidate') || '{}')); } catch { return; }
     if (!spec || !spec.kind || !spec.params) return;
     const nonceAtStart = Number(readField('previewNonce') || 0);
-    const timeoutP = new Promise<never>((_, rej) => setTimeout(() => rej(new Error("预览拉取超时（超过 45 秒），可缩小数据集范围后点「刷新预览」重试")), 45000));
+    let previewTimer: ReturnType<typeof setTimeout> | null = null;
+    const timeoutP = new Promise<never>((_, rej) => { previewTimer = setTimeout(() => rej(new Error("预览拉取超时（超过 45 秒），可缩小数据集范围后点「刷新预览」重试")), 45000); });
     let res: CandidatePreview;
     try { res = await Promise.race([buildCandidatePreview(spec.kind as any, spec.params), timeoutP]); }
     catch (e) {
-      res = { key: (await import("./source-preview.js")).candidatePreviewKey(spec.kind, spec.params), ok: false, kind: spec.kind as any, typeLabel: "数据源", totalTables: 0, tables: [], error: String((e as Error)?.message || e), updatedAt: new Date().toISOString() };
-    }
+      res = { key: candidatePreviewKey(spec.kind || "", spec.params || {}), ok: false, kind: spec.kind as any, typeLabel: "数据源", totalTables: 0, tables: [], error: String((e as Error)?.message || e), updatedAt: new Date().toISOString() };
+    } finally { if (previewTimer) clearTimeout(previewTimer); }
     if (nonceAtStart !== Number(readField('previewNonce') || 0)) return; // 已发起新预览，丢弃旧结果
     candidatePreviewState = res;
     await sync();
@@ -390,10 +402,12 @@ const DATA_VOICE_PROMPT_GUIDE = [
   };
   const scheduleSync = (withDiscovery = false) => {
     if (syncTimer) clearTimeout(syncTimer);
+    for (const t of pendingTimers) clearTimeout(t);
+    pendingTimers.clear();
     syncTimer = setTimeout(() => { syncTimer = null; void sync().then(() => { if (withDiscovery) return runDiscovery(false); }).catch(() => {}); }, 200);
   };
   // 启动后自动探测一次（含按需启动本地 PG 实例，本机有实例/库即直接可见可选）
-  const initTimer = setTimeout(() => { void runDiscovery(true); }, 1000);
+  const initTimer = later(() => { void runDiscovery(true); }, 1000);
   const bootProbeTimer = setTimeout(() => { void runAutoProbe(); }, 2400);
   const unsubs: Array<() => void> = [];
   // 对齐官方 @session 的 agent/pre-step 机制：模型每一步前由插件后端自动展开用户消息中的 <data_source> 引用并预读真实数据上下文
@@ -421,24 +435,24 @@ const DATA_VOICE_PROMPT_GUIDE = [
           if (cN !== lastCredNonce) {
             lastCredNonce = cN;
             const cRaw = String(readField('credAction') || '');
-            if (cRaw) setTimeout(() => { void credController.handle(cRaw).catch(() => {}); }, 80);
+            if (cRaw) later(() => { void credController.handle(cRaw).catch(() => {}); }, 80);
           }
           const pvN = Number(readField('previewNonce') || 0);
           if (pvN !== lastPreviewNonce) {
             lastPreviewNonce = pvN;
-            setTimeout(() => { void runCandidatePreview().catch(() => {}); }, 80);
+            later(() => { void runCandidatePreview().catch(() => {}); }, 80);
           }
           const fsN = Number(readField('fsNonce') || 0);
           if (fsN !== lastFsNonce) {
             lastFsNonce = fsN;
             const act = String(readField('fsAction') || '');
             const prm = String(readField('fsParam') || '');
-            if (act) setTimeout(() => { void fsSetup.handle(act, prm).catch(() => {}); }, 80);
+            if (act) later(() => { void fsSetup.handle(act, prm).catch(() => {}); }, 80);
           }
           const rNonce = Number(readField('resolveNonce') || 0);
           if (rNonce !== lastResolveNonce) {
             lastResolveNonce = rNonce;
-            setTimeout(() => { void runLinkResolve().catch(() => {}); }, 150);
+            later(() => { void runLinkResolve().catch(() => {}); }, 150);
           }
           const nonce = readScanNonce();
           const scanRequested = nonce !== lastScanNonce;
@@ -450,12 +464,12 @@ const DATA_VOICE_PROMPT_GUIDE = [
             const target = String(readField("probeSourceId") || "");
             const tKey = String(readField("probeTableKey") || "");
             scheduleSync(false);
-            setTimeout(() => { void runManualProbe(target, tKey); }, 120);
+            later(() => { void runManualProbe(target, tKey); }, 120);
             return;
           }
-          if (scanRequested) { scheduleSync(false); setTimeout(() => { void runDiscovery(true); }, 300); return; }
+          if (scanRequested) { scheduleSync(false); later(() => { void runDiscovery(true); }, 300); return; }
           scheduleSync(false);
-          setTimeout(() => { void checkNewSourcesBg(); }, 400);        });
+          later(() => { void checkNewSourcesBg(); }, 400);        });
         if (typeof off === 'function') unsubs.push(off as () => void);
       } catch { /* 老宿主无该事件则跳过 */ }
     }
@@ -477,7 +491,3 @@ const DATA_VOICE_PROMPT_GUIDE = [
   };
 }
 
-export { assertReadOnlySql, querySourceData } from "./query-tool.js";
-
-export { expandDataSourceInMessages, buildDataSourceContextText, extractDataSourceRefs } from "./ref-context.js";
-export { toLossless } from "./query-tool.js";

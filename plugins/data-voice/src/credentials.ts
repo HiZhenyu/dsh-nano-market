@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import { homedir } from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { DataVoiceError, type SourceKind } from "./types.js";
+import { DataVoiceError } from "./types.js";
 import { curlJson } from "./http-curl.js";
 
 export const GOOGLE_SCOPE_SHEETS = "https://www.googleapis.com/auth/spreadsheets.readonly";
@@ -141,8 +141,6 @@ export async function upsertGoogleCredentialByEmail(
   const oldScopes = Array.isArray(old.scopes) ? old.scopes.map(String) : String(old.scopes || "").split(" ").filter(Boolean);
   const newScopes = Array.isArray(patch.scopes) ? patch.scopes.map(String) : [];
   const scopes = Array.from(new Set([...oldScopes, ...newScopes]));
-  const hasSh = scopes.some((s) => s.includes("spreadsheets"));
-  const hasBqS = scopes.some((s) => scopeHasBq(s));
   const rec = {
     ...old, ...patch,
     id, kind: "oauth",
@@ -302,9 +300,6 @@ export async function saveExternalRef(dataDir: string | undefined, ref: External
   const list = await readExternalRefs(dir);
   const next = list.filter((x) => x.id !== ref.id).concat([ref]);
   await writeSecretJson(path.join(dir, "external-refs.json"), { refs: next });
-}
-export async function listExternalRefs(dataDir?: string): Promise<ExternalRef[]> {
-  return readExternalRefs(getHiddenCredDir(dataDir));
 }
 
 export interface AuthSettings { feishuOptionId?: string; googleOptionId?: string; bqGoogleOptionId?: string; updatedAt?: string }

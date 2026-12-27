@@ -1,4 +1,4 @@
-// 4 个 agent 工具（Plan 1 Task 5；名称与参数逐字——Plan 2/后续任务依赖，不可改名）。
+// 7 个 agent 工具（名称与参数为对外契约，保持稳定）：datavoice_query + 源/表/档案/刷新/增删工具。
 // 工具描述按 dsh-doc tool-design 规范：bounded outputs、参数规则放参数上、描述行为不描述实现、
 // 删除模型可从结果习得的约束（未注册源会直接从错误结果习得）。
 // 一期红线：不做权限判定、不做租户切换（tenant 来自装配，恒 default）、不做审批。
@@ -7,6 +7,8 @@ import type { DataVoiceStore } from './store.js';
 import { getAdapter } from './adapters/contract.js';
 import { probeSource } from './probes.js';
 import { makeQueryTool } from './query-tool.js';
+import { KIND_LABEL } from './sql-util.js';
+import { setPreview, sanitizePreviewRows } from './source-preview.js';
 
 export interface DataVoiceToolsDeps {
   /** 档案读写（懒建档/刷新都经它落盘，写走全局串行链）。 */
@@ -32,21 +34,8 @@ export interface DataVoiceToolDef {
 const LIST_TABLES_LIMIT = 200; // bounded output：超大目录截断并显式标注
 
 function accessText(kind: string): string {
-  switch (kind) {
-    case 'demo': return 'adapter:demo（内置示例 CSV）';
-    case 'local': return 'adapter:local（本地文件/文件夹）';
-    case 'sqlite': return 'adapter:sqlite（本地文件库，只读）';
-    case 'pg': return 'adapter:pg（PostgreSQL，只读）';
-    case 'mysql': return 'adapter:mysql（MySQL/MariaDB，只读）';
-    case 'clickhouse': return 'adapter:clickhouse（ClickHouse，只读）';
-    case 'bq': return 'adapter:bq（BigQuery，只读）';
-    case 'lark-base': return 'adapter:lark-base（飞书多维表格，lark-cli 只读）';
-    case 'lark-sheet': return 'adapter:lark-sheet（飞书电子表格，lark-cli 只读）';
-    case 'gws-sheet': return 'adapter:gws-sheet（Google Sheets，gws/公开只读）';
-    default: return 'adapter:' + kind;
-  }
+  return 'adapter:' + kind + '（' + (KIND_LABEL[kind] || kind) + '，只读）';
 }
-
 async function findSource(store: DataVoiceStore, sourceId: string): Promise<SourceConfig> {
   const list = await store.listSources();
   const cfg = list.find((s) => s.id === sourceId);
@@ -54,8 +43,7 @@ async function findSource(store: DataVoiceStore, sourceId: string): Promise<Sour
   return cfg;
 }
 
-/** 懒建档（§13 验收 3）：无档案表 → describeSchema + writeProfile（schemaSnapshot + tags=[]）。 */
-import { setPreview, sanitizePreviewRows } from './preview-cache.js';
+/** 懒建档：无档案表 → describeSchema + writeProfile + 样本缓存。 */
 
 async function fillPreviewCache(adapter: ReturnType<typeof getAdapter>, cfg: SourceConfig, tableId: string): Promise<void> {
   try {
@@ -87,7 +75,7 @@ async function ensureProfile(store: DataVoiceStore, tenant: string, cfg: SourceC
 }
 
 /** 档案全文渲染：YAML 头键值行 + 正文（「## 标签」小节）。 */
-function renderProfileText(cfg: SourceConfig, tableId: string, doc: ProfileDoc, body: string): string {
+function renderProfileText(doc: ProfileDoc, body: string): string {
   const lines: string[] = [];
   lines.push('# 表档案 ' + doc.source + '.' + doc.table);
   lines.push('source: ' + doc.source);
@@ -212,7 +200,7 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
       const doc = await ensureProfile(store, tenant, cfg, tableId);
       const file = await store.readProfileFile(tenant, cfg.id, tableId);
       await deps.sync?.(); // 懒建档改变了索引快照
-      return renderProfileText(cfg, tableId, doc, file?.body ?? '');
+      return renderProfileText(doc, file?.body ?? '');
     },
   };
 
@@ -264,7 +252,7 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
     },
   };
 
-  // ⑤ 登记数据源（v1：注册走对话——UI 向导后补；visibility 仅登记不做判定，§16.1）
+  // ⑤ 登记数据源：先执行测试连接探针，通过后才写入注册表（UI 向导与对话均可触发）
   const addSource: DataVoiceToolDef = {
     name: 'datavoice_add_source',
     description: '登记一个数据源到 data-voice：kind 决定适配器（demo=内置示例/local=本地文件或文件夹/sqlite=本地 SQLite 库/pg=PostgreSQL）；登记后用 datavoice_list_tables 浏览表。local 源 params.rootPath 填文件夹或单文件路径（支持 CSV/TSV/Excel(.xlsx/.xls)/JSON/JSONL，Excel 读首个工作表）；sqlite 源 params.dbPath 填 .db/.sqlite 文件路径；pg 源 params 填 host/port/user/database（可选 password）。',
@@ -297,7 +285,8 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
       const paramsRaw = (args?.params ?? {}) as Record<string, unknown>;
       const params: Record<string, string> = {};
       for (const [k, v] of Object.entries(paramsRaw)) params[k] = String(v);
-      const probe = await probeSource({ id: String(args?.id ?? ''), kind: String(args?.kind ?? ''), params } as any);
+      const probe = await probeSource({ id: String(args?.id ?? ''), kind: String(args?.kind ?? '') as SourceConfig['kind'], params } as SourceConfig);
+      if (!probe.ok) throw new DataVoiceError('probe-failed', '测试连接未通过，未保存数据源：' + probe.detail);
       const cfg = await store.addSource({
         id: String(args?.id ?? '').trim(),
         kind: String(args?.kind ?? '') as any,
@@ -306,8 +295,9 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
         owner: String(args?.owner ?? 'current-user').trim(),
         params,
       });
+      await store.updateSources((cur) => cur.map((s) => (s.id === cfg.id ? { ...s, lastProbe: new Date().toISOString(), probeOk: true } : s)));
       await deps.sync?.();
-      return { id: cfg.id, probeOk: probe.ok, probeDetail: probe.detail, visibility: cfg.visibility };
+      return { id: cfg.id, probeOk: true, probeDetail: probe.detail, visibility: cfg.visibility };
     },
   };
 

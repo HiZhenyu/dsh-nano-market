@@ -1,4 +1,4 @@
-// client 可见的索引快照（Plan 1 v1 数据通道）：
+// client 可见的索引快照通道：宿主写 index.json，面板经 workspaceFiles.read 读取。
 //   ctx.remote 固定挂载官方命名空间、无插件自定义通道（dsh-api-remotes/src/client/index.ts 实证），
 //   但 workspaceFiles.read 允许 client 按绝对路径读文本文件——因此把 sources + 表索引
 //   写成 <dataDir>/index.json 与 <cwd>/.datavoice/index.json 两份快照，client 轮询读取。
@@ -10,7 +10,7 @@ import type { SourceConfig } from './types.js';
 import type { DbCandidate } from './db-discovery.js';
 import type { LinkResolution } from './adapters/remote-links.js';
 import type { FeishuSetupState } from './feishu-setup.js';
-import { getPreview } from './preview-cache.js';
+import { getPreview } from './source-preview.js';
 import type { CandidatePreview } from './source-preview.js';
 import type { CredentialSnapshot } from './credential-controller.js';
 
@@ -41,6 +41,8 @@ export interface DataVoiceIndexSnapshot {
   feishuSetup?: FeishuSetupState | null;
   /** 各源最近一次探表失败原因（面板展示真实原因与解决入口，不静默显示 0 张表） */
   probeErrors?: Record<string, { message: string; code?: string; at: string }>;
+  /** 各源最近一次测试连接与依赖检查结果（含 prereqs） */
+  probeChecks?: Record<string, unknown>;
   /** 添加数据源时底部「预览」的结果（未落库的真实表与样本） */
   candidatePreview?: CandidatePreview | null;
   /** 凭据与授权设置快照（只含脱敏元信息与状态，绝不含 secret 原文） */
@@ -82,7 +84,7 @@ export function sanitizeParamsForSnapshot(params: Record<string, unknown> = {}):
   return out;
 }
 
-export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, dbCandidates: DbCandidate[] = [], linkResolution: LinkResolution | null = null, feishuSetup: FeishuSetupState | null = null, probeErrors: Record<string, { message: string; code?: string; at: string }> = {}, candidatePreview: CandidatePreview | null = null, credentials: CredentialSnapshot | null = null): Promise<DataVoiceIndexSnapshot> {
+export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, dbCandidates: DbCandidate[] = [], linkResolution: LinkResolution | null = null, feishuSetup: FeishuSetupState | null = null, probeErrors: Record<string, { message: string; code?: string; at: string }> = {}, candidatePreview: CandidatePreview | null = null, credentials: CredentialSnapshot | null = null, probeChecks: Record<string, unknown> = {}): Promise<DataVoiceIndexSnapshot> {
   const sources = await store.listSources();
   const tables = await readAllProfiles(store, tenant, sources);
   return {
@@ -92,6 +94,7 @@ export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, 
     linkResolution,
     feishuSetup,
     probeErrors,
+    probeChecks,
     candidatePreview,
     credentials,
     sources: sources.map((s) => ({
@@ -111,8 +114,8 @@ export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, 
  * 工作区绝对路径读取；host cwd≠工作区，2026-12-26 真机实测确认）。best effort。
  * 已知局限 v1：新登记工作区在下一次索引变更（工具调用）时才会补写快照。
  */
-export async function writeIndexSnapshots(store: DataVoiceStore, tenant: string, workspaceRoots: string[] = [], dbCandidates: DbCandidate[] = [], linkResolution: LinkResolution | null = null, feishuSetup: FeishuSetupState | null = null, probeErrors: Record<string, { message: string; code?: string; at: string }> = {}, candidatePreview: CandidatePreview | null = null, credentials: CredentialSnapshot | null = null): Promise<void> {
-  const snap = await buildIndexSnapshot(store, tenant, dbCandidates, linkResolution, feishuSetup, probeErrors, candidatePreview, credentials);
+export async function writeIndexSnapshots(store: DataVoiceStore, tenant: string, workspaceRoots: string[] = [], dbCandidates: DbCandidate[] = [], linkResolution: LinkResolution | null = null, feishuSetup: FeishuSetupState | null = null, probeErrors: Record<string, { message: string; code?: string; at: string }> = {}, candidatePreview: CandidatePreview | null = null, credentials: CredentialSnapshot | null = null, probeChecks: Record<string, unknown> = {}): Promise<void> {
+  const snap = await buildIndexSnapshot(store, tenant, dbCandidates, linkResolution, feishuSetup, probeErrors, candidatePreview, credentials, probeChecks);
   const body = JSON.stringify(snap, null, 2) + '\n';
   const targets = [path.join(store.dataDir, 'index.json')]
     .concat(workspaceRoots.map((root) => path.join(root, '.datavoice', 'index.json')));

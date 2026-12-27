@@ -16,107 +16,17 @@ const P = require("@deepseek-ai/dsh-client-ui-primitives");
 const inject = ["slots", "locale", "remote", "remote.directoryPicker", "configForms"];
 
 const NS = "data-voice.panel";
-const PACKAGE = "@oh-summy/data-voice";
 const PANEL_ID = "dataVoice";
 const ENTRY = "data-voice"; // cordis.patch.yml 的 entry id（configForms 写通道定位用）
-const POLL_MS = 10000;
 
 const zh = {
   panel: "数据源",
-  panelSubtitle: "多源接入 · @ 引用 · 表档案",
-  personalGroup: "个人数据源",
-  sharedGroup: "公共数据源",
-  noIndex: "索引快照未就绪",
-  noIndexHint: "先在对话里让 agent 登记一个数据源（datavoice_add_source），再打开此页。",
-  noSources: "还没有数据源",
-  noSourcesHint: "在对话里说「帮我登记一个本地数据源（CSV / SQLite）」，agent 会完成登记与探查。",
-  agentHint: "登记 / 删除数据源、刷新 schema 快照：在对话里告诉 agent（工具：datavoice_add_source / datavoice_remove_source / datavoice_refresh_schema）",
-  refreshHint: "刷新该表 schema：让 agent 执行 datavoice_refresh_schema",
-  schema: "表结构",
-  tags: "标签",
-  noTags: "（无）",
-  probedAt: "最后探查",
-  params: "连接参数",
-  status: "状态",
-  probeOk: "可用",
-  probeFail: "探查失败",
-  tablesCount: "张表",
-  emptyProfile: "该表尚无档案（未探查 schema）——让 agent 执行 datavoice_list_tables 懒建档。",
-  panelTitle: "data-voice 数据源",
-  noMatch: "没有匹配的表——继续输入或让 agent 执行 datavoice_list_tables 浏览全部表。",
-  loadFail: "索引快照读取失败（首次使用请先让 agent 登记数据源）。",
-  insertHint: "点击插入 @源.表 引用",
-  addSourceBtn: "＋ 添加数据源",
-  formTitle: "登记数据源",
-  formId: "源 ID",
-  formIdHint: "字母数字点连字符，如 local-sales；@引用的前缀",
-  formName: "显示名",
-  formKind: "类型",
-  formVisibility: "归属",
-  visPersonal: "个人（仅本人）",
-  visShared: "公共（团队共享）",
-  formOwner: "登记人",
-  formPathLocal: "本地路径（文件夹或 CSV/Excel/TSV/JSON/JSONL 文件）",
-  formPathSqlite: "SQLite 文件路径（.db / .sqlite）",
-  formTags: "业务标签（逗号分隔，初始键：订单/客户/财务…）",
-  submit: "登记并探查",
-  cancel: "取消",
-  saving: "保存中…",
-  saved: "已保存 ✓（正在生效…）",
   saveFail: "保存失败：",
-  deleteSource: "删除",
-  confirmDelete: "再点一次确认删除",
-  dupId: "源 ID 已存在",
-  badId: "ID 只允许字母数字点连字符",
 };
 
 const en = {
-  panel: "Data Sources",
-  panelSubtitle: "multi-source · @ refs · table profiles",
-  personalGroup: "Personal sources",
-  sharedGroup: "Shared sources",
-  noIndex: "Index snapshot not ready",
-  noIndexHint: "Ask the agent to register a source first (datavoice_add_source), then open this panel.",
-  noSources: "No sources yet",
-  noSourcesHint: "Say “register a local data source (CSV / SQLite)” in the chat — the agent will register and probe it.",
-  agentHint: "Register / remove sources or refresh schema snapshots: ask the agent (tools: datavoice_add_source / datavoice_remove_source / datavoice_refresh_schema)",
-  refreshHint: "Refresh this table's schema: ask the agent to run datavoice_refresh_schema",
-  schema: "Schema",
-  tags: "Tags",
-  noTags: "(none)",
-  probedAt: "Last probed",
-  params: "Connection params",
-  status: "Status",
-  probeOk: "ok",
-  probeFail: "probe failed",
-  tablesCount: "tables",
-  emptyProfile: "No profile for this table yet — ask the agent to run datavoice_list_tables to create one.",
-  panelTitle: "data-voice sources",
-  noMatch: "No matching table — keep typing or ask the agent to run datavoice_list_tables.",
-  loadFail: "Index snapshot unavailable (register a source first).",
-  insertHint: "Click to insert a @source.table reference",
-  addSourceBtn: "＋ Add source",
-  formTitle: "Register a data source",
-  formId: "Source ID",
-  formIdHint: "letters/digits/dots/dashes, e.g. local-sales; used as @ prefix",
-  formName: "Display name",
-  formKind: "Type",
-  formVisibility: "Visibility",
-  visPersonal: "Personal",
-  visShared: "Shared",
-  formOwner: "Owner",
-  formPathLocal: "Local path (folder or CSV/TSV/JSON/JSONL file)",
-  formPathSqlite: "SQLite file path (.db / .sqlite)",
-  formTags: "Business tags (comma-separated; seed keys: orders/customers/finance…)",
-  submit: "Register & probe",
-  cancel: "Cancel",
-  saving: "Saving…",
-  saved: "Saved ✓ (taking effect…)",
+  panel: "Data sources",
   saveFail: "Save failed: ",
-  deleteSource: "Delete",
-  confirmDelete: "Click again to confirm",
-  dupId: "Source ID already exists",
-  badId: "ID allows letters/digits/dots/dashes only",
 };
 
 // 模块级快照与位置缓存（含 sessionStorage 持久化）：刷新页面后再进面板第一帧即渲染，绝不闪骨架黑框
@@ -195,34 +105,8 @@ function DataVoiceIcon(props) {
 }
 
 // ---- 数据源面板（main 面板，key = PANEL_ID；浏览 + agent 引导，写操作走工具）----
-const KIND_LABEL = { demo: "示例", local: "本地", sqlite: "SQLite", pg: "PostgreSQL", bq: "BigQuery", "lark-base": "飞书多维", "lark-sheet": "飞书表格", "gws-sheet": "Google 表格" };
-const KIND_ENUM = ["demo", "local", "sqlite", "bq", "lark-base", "lark-sheet", "gws-sheet"];
+const KIND_LABEL = { demo: "示例", local: "本地文件", sqlite: "SQLite", pg: "PostgreSQL", mysql: "MySQL", clickhouse: "ClickHouse", bq: "BigQuery", "lark-base": "飞书多维表格", "lark-sheet": "飞书电子表格", "gws-sheet": "Google 表格" };
 
-// ---- sources 字段定义（configForms JSON 往返：面板程序化写，用户不见原始文本）----
-function sourcesFieldDefinition(field) {
-  const base = P.settingsTextField(field.path);
-  return {
-    ...base,
-    format(value) { return JSON.stringify(Array.isArray(value) ? value : [], null, 2); },
-    parse(text) {
-      let list;
-      try { list = JSON.parse(text); } catch { return undefined; }
-      if (!Array.isArray(list)) return undefined;
-      const ok = list.every((s) => s && typeof s === "object"
-        && typeof s.id === "string" && /^[A-Za-z0-9_.-]+$/.test(s.id)
-        && typeof s.name === "string"
-        && (s.visibility === "personal" || s.visibility === "shared")
-        && typeof s.owner === "string"
-        && s.params && typeof s.params === "object" && !Array.isArray(s.params)
-        && Object.entries(s.params).every(([k, v]) => typeof k === "string" && typeof v === "string"));
-      if (!ok) return undefined;
-      return { kind: "set", value: list.map((s) => ({
-        id: s.id, kind: s.kind, name: s.name, visibility: s.visibility, owner: s.owner,
-        params: { ...s.params }, tags: Array.isArray(s.tags) ? s.tags.map(String) : [], createdAt: String(s.createdAt || ""),
-      })) };
-    },
-  };
-}
 
 // 面板写通道：configForms get(ENTRY) → SettingsFormModel → edit+save（connect-lark 设置页同型）
 function createSourcesWriter(ctx) {
@@ -245,6 +129,9 @@ function createSourcesWriter(ctx) {
     },
     async scan() {
       await settings.update("data-voice", { scanNonce: Date.now() }, undefined);
+    },
+    async probeTest(sourceId) {
+      await settings.update("data-voice", { probeSourceId: sourceId, probeTableKey: "probe-test", probeNonce: Date.now() }, undefined);
     },
     async probeTables(sourceId) {
       const res = await settings.update("data-voice", { probeSourceId: sourceId, probeTableKey: "", probeNonce: Date.now() }, undefined);
@@ -385,6 +272,24 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const updCf = (patch) => setCf((prev) => Object.assign({}, prev, patch));
   const cs = index && index.credentials ? index.credentials : null;
   const settingsTriedRef = React.useRef(false);
+  const pollTimersRef = React.useRef(new Set());
+  React.useEffect(() => {
+    const timers = pollTimersRef.current;
+    return () => { for (const t of timers) clearTimeout(t); timers.clear(); if (linkTimerRef.current) clearTimeout(linkTimerRef.current); };
+  }, []);
+  // 延迟执行器：组件卸载时统一清理，杜绝卸载后 setState
+  const uiLater = (fn, ms) => {
+    const t = setTimeout(() => { pollTimersRef.current.delete(t); fn(); }, ms);
+    pollTimersRef.current.add(t);
+    return t;
+  };
+  // 统一的快照轮询刷新：在指定延迟点读取 index.json 并更新 UI，组件卸载时统一清理（消除 8 处散落的裸 setTimeout 与硬编码数组）
+  const scheduleIndexRefresh = (delays = [900, 2200, 4500, 8000]) => {
+    for (const ms of delays) {
+      uiLater(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }).catch(() => {}); }, ms);
+      pollTimersRef.current.add(t);
+    }
+  };
   const [bqPickedTables, setBqPickedTables] = React.useState(null);
   const [dsCache, setDsCache] = React.useState({});
   React.useEffect(() => {
@@ -461,7 +366,6 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const activeTables = q
     ? activeTablesAll.filter((x) => String(x.displayName || "").toLowerCase().includes(q) || String(x.tableId || "").toLowerCase().includes(q) || (x.tags || []).some((tg) => String(tg).toLowerCase().includes(q)))
     : activeTablesAll;
-  const activeTbl = effSrc && tbl ? activeTables.find((x) => x.tableId === tbl) || tables.find((x) => x.sourceId === effSrc.id && x.tableId === tbl) || null : null;
 
   const basename = (p) => { let s = String(p || ""); while (s.endsWith("/")) s = s.slice(0, -1); return s.split("/").pop() || s; };
   const homePrefix = (() => {
@@ -570,22 +474,28 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (!writer || scanning) return;
     setScanning(true);
     try { if (writer.scan) await writer.scan(); } catch (e) { setScanning(false); return; }
-    [1500, 3500, 6500, 10000].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
-    setTimeout(() => setScanning(false), 10000);
+    scheduleIndexRefresh([1500, 3500, 6500, 10000]);
+    uiLater(() => setScanning(false), 10000);
   };
   const refreshSourceNow = (sourceId) => {
     if (!writer || scanningSrc) return;
     setScanningSrc(true);
     writer.probeTables(sourceId).then(() => {
-      [1400, 3500, 6500, 10000].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
-    }).catch(() => undefined).finally(() => setTimeout(() => setScanningSrc(false), 3500));
+      scheduleIndexRefresh([1400, 3500, 6500, 10000]);
+    }).catch(() => undefined).finally(() => uiLater(() => setScanningSrc(false), 3500));
+  };
+  const [testingSrc, setTestingSrc] = React.useState("");
+  const testConnectionNow = (sourceId) => {
+    if (!writer || testingSrc || !writer.probeTest) return;
+    setTestingSrc(sourceId);
+    writer.probeTest(sourceId).then(() => scheduleIndexRefresh([800, 1800, 3500, 6000])).catch(() => {}).finally(() => uiLater(() => setTestingSrc(""), 4500));
   };
   const refreshOneTable = (sourceId, tableId) => {
     if (!writer || refreshingTbl || !writer.refreshTable) return;
     setRefreshingTbl(true);
     writer.refreshTable(sourceId, tableId).then(() => {
-      [1500, 3500, 6000].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
-    }).catch(() => undefined).finally(() => setTimeout(() => setRefreshingTbl(false), 2500));
+      scheduleIndexRefresh([1500, 3500, 6000]);
+    }).catch(() => undefined).finally(() => uiLater(() => setRefreshingTbl(false), 2500));
   };
 
   const triggerLinkResolve = async (u) => {
@@ -595,14 +505,14 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     try {
       const nonce = await writer.resolveLink(url);
       setLinkExpectNonce(nonce);
-      [1800, 4000, 7000].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
+      scheduleIndexRefresh([1800, 4000, 7000]);
     } catch (e) { setLinkResolving(false); }
   };
   const onLinkUrlChange = (v) => {
     setDraft((prev) => ({ ...prev, mode: v.trim() ? "link" : prev.mode, url: v }));
     setLinkMeta(null);
     if (linkTimerRef.current) clearTimeout(linkTimerRef.current);
-    if (v.trim().indexOf("http") === 0) linkTimerRef.current = setTimeout(() => { triggerLinkResolve(v); }, 450);
+    if (v.trim().indexOf("http") === 0) linkTimerRef.current = uiLater(() => { triggerLinkResolve(v); }, 450);
     else setLinkResolving(false);
   };
 
@@ -612,8 +522,8 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       await writer.fsAction(action, param || "");
       if (action === "auth" && param) { setLinkExpectNonce(0); setLinkMeta(null); }
       setFsBusy(true);
-      [1200, 3000, 6000].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
-      setTimeout(() => setFsBusy(false), 8000);
+      scheduleIndexRefresh([1200, 3000, 6000]);
+      uiLater(() => setFsBusy(false), 8000);
     } catch (e) { setFsBusy(false); }
   };
 
@@ -628,52 +538,6 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     id: s.id, kind: s.kind, name: s.name, visibility: s.visibility,
     owner: s.owner || "current-user", params: s.params || {}, tags: s.tags || [], createdAt: s.createdAt || "",
   });
-  // 当前用户判定：本机用户（/Users/<name>/ 中的 name、rocky）与 current-user 均视为本人
-  const currentUserNames = () => {
-    const names = new Set(["current-user"]);
-    for (const s of sources) {
-      const v = String((s.params && (s.params.rootPath || s.params.dbPath)) || "");
-      if (v.indexOf("/Users/") === 0) { const parts = v.split("/"); if (parts[2]) names.add(parts[2]); }
-    }
-    return names;
-  };
-  const isSelfOwner = (s) => {
-    if (!s) return false;
-    const o = String(s.owner || "current-user");
-    return currentUserNames().has(o);
-  };
-  // 权限规则：个人→公共所有人可改；公共→个人仅添加者本人可改（UI 与逻辑双拦截）
-  const canChangeVisibility = (s, nextVis) => {
-    if (!s) return false;
-    const cur = s.visibility === "shared" ? "shared" : "personal";
-    if (cur === nextVis) return false;
-    if (nextVis === "shared") return true;
-    return isSelfOwner(s); // shared -> personal 必须本人是添加者
-  };
-  const changeSourceVisibility = async (s, nextVis) => {
-    if (!writer || !s) return;
-    if (!canChangeVisibility(s, nextVis)) {
-      setFormErr("无权修改：只有该数据源的添加者才能把公共改为个人");
-      setTimeout(() => setFormErr(""), 3000);
-      return;
-    }
-    setFormErr("");
-    const next = sources.map((x) => x.id === s.id ? Object.assign(cleanSourceRow(x), { visibility: nextVis }) : cleanSourceRow(x));
-    // 乐观更新快照，让界面立即切换
-    setIndex((prev) => {
-      if (!prev) return prev;
-      const ns = (prev.sources || []).map((x) => x.id === s.id ? Object.assign({}, x, { visibility: nextVis }) : x);
-      return Object.assign({}, prev, { sources: ns });
-    });
-    try {
-      await writer.save(next);
-      [600, 1600, 3200].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
-    } catch (e) {
-      setFormErr("修改可见范围失败：" + String((e && e.message) || e));
-      setTimeout(() => loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }), 600);
-    }
-  };
-
   const submitSource = async () => {
     if (!writer) return;
     const cand = buildDraftCandidate();
@@ -705,8 +569,8 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       setSrc(entry.id); setTbl(null); setFacet("all");
       setDraft(blankDraft());
       setLinkMeta(null);
-      [800, 2000, 4000, 7000, 11000].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
-      setTimeout(() => setSaveState("idle"), 3500);
+      scheduleIndexRefresh([800, 2000, 4000, 7000, 11000]);
+      uiLater(() => setSaveState("idle"), 3500);
     } catch (error) {
       setSaveState("idle");
       setFormErr(t("saveFail") + ((error && error.message) ? error.message : String(error)));
@@ -714,7 +578,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   };
   const deleteSource = async (id) => {
     if (!writer) return;
-    if (confirmId !== id) { setConfirmId(id); setTimeout(() => setConfirmId((c) => (c === id ? null : c)), 3500); return; }
+    if (confirmId !== id) { setConfirmId(id); uiLater(() => setConfirmId((c) => (c === id ? null : c)), 3500); return; }
     setConfirmId(null);
     try {
       const next = (Array.isArray(sources) ? sources : []).filter((s) => s.id !== id).map((s) => ({
@@ -723,48 +587,11 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       }));
       await writer.save(next);
       if (src === id) { setSrc(null); setTbl(null); }
-      [800, 2000, 4000].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
+      scheduleIndexRefresh([800, 2000, 4000]);
     } catch (error) { setFormErr(t("saveFail") + ((error && error.message) ? error.message : String(error))); }
   };
 
   const small = { fontSize: "12px", color: "var(--dsw-alias-label-tertiary, #94a3b8)" };
-  const sourceGroup = (label, list) => {
-    if (!list.length) return null;
-    return React.createElement("div", { key: label, style: { marginBottom: "14px" } },
-      React.createElement("div", { style: { fontSize: "12px", fontWeight: 500, color: "var(--dsw-alias-label-tertiary, #94a3b8)", marginBottom: "7px", paddingLeft: "2px" } }, label + " · " + list.length),
-      React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "7px" } }, list.map(SourceCard)),
-    );
-  };
-
-  const SourceCard = (s) => {
-    const count = tables.filter((x) => x.sourceId === s.id).length;
-    const active = effSrc && effSrc.id === s.id;
-    return React.createElement("div", {
-      key: s.id,
-      className: "dv-src-card" + (active ? " dv-src-active" : ""),
-      onClick: () => { setSrc(s.id); setTbl(null); setConfirmId(null); },
-    },
-      React.createElement("div", { className: "dv-icon-tile", style: dvKindTint(s.kind) }, dvKindIcon(s.kind, 17)),
-      React.createElement("div", { style: { flex: 1, minWidth: 0 } },
-        React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "6px" } },
-          React.createElement("span", { className: "dv-ellipsis", style: { fontSize: "13.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)" } }, s.name || s.id),
-          React.createElement(TagC, { tone: "quiet" }, kindShort(s.kind)),
-        ),
-        React.createElement("div", { className: "dv-ellipsis", style: { ...small, marginTop: "3px" } }, metaSub(s)),
-        React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "6px", marginTop: "6px", flexWrap: "wrap" } },
-          React.createElement("span", { style: { width: "6px", height: "6px", borderRadius: "50%", background: count > 0 ? "#22c55e" : "#94a3b8" } }),
-          React.createElement("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary, #64748b)" } }, count + " 张表"),
-          (s.tags || []).slice(0, 3).map((tg) => React.createElement(TagC, { key: tg, tone: "quiet" }, tg)),
-        ),
-      ),
-      React.createElement("div", { className: "dv-del-wrap", onClick: (e) => e.stopPropagation() },
-        confirmId === s.id
-          ? React.createElement("button", { className: "dv-mini-danger", onClick: () => deleteSource(s.id) }, "确认删除")
-          : React.createElement("button", { className: "dv-icon-btn", title: "移除数据源", onClick: () => deleteSource(s.id) }, "×"),
-      ),
-    );
-  };
-
   // 过滤与多维度分组（归属 / 类型 / 标签）
   const [facet, setFacet] = React.useState("all");
   const [pvKey, setPvKey] = React.useState("");
@@ -780,6 +607,8 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
         mk("local", "本地文件 / 目录", (s) => s.kind === "local"),
         mk("sqlite", "SQLite", (s) => s.kind === "sqlite"),
         mk("pg", "PostgreSQL", (s) => s.kind === "pg"),
+        mk("mysql", "MySQL", (s) => s.kind === "mysql"),
+        mk("clickhouse", "ClickHouse", (s) => s.kind === "clickhouse"),
         mk("lark", "飞书表格", (s) => s.kind === "lark-sheet" || s.kind === "lark-base"),
         mk("gws-sheet", "Google 表格", (s) => s.kind === "gws-sheet"),
         mk("demo", "示例数据", (s) => s.kind === "demo"),
@@ -822,7 +651,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (previewAskedRef.current.has(key)) return;
     previewAskedRef.current.add(key);
     writer.refreshTable(wsTable.sourceId, wsTable.tableId).then(() => {
-      [1500, 3200].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
+      scheduleIndexRefresh([1500, 3200]);
     }).catch(() => undefined);
   }, [wsTable && wsTable.sourceId, wsTable && wsTable.tableId, wsTable && Array.isArray(wsTable.previewRows) && wsTable.previewRows.length > 0]);
 
@@ -909,8 +738,8 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     setPvKey(k); setPvSelTable(0); setPvBusy(true);
     try {
       await writer.previewCandidate(c.kind, c.params);
-      [1200, 2500, 4200, 6500, 9500].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
-      setTimeout(() => setPvBusy(false), 16000);
+      scheduleIndexRefresh([1200, 2500, 4200, 6500, 9500]);
+      uiLater(() => setPvBusy(false), 16000);
     } catch (e) { setPvBusy(false); if (!candArg) setFormErr(String((e && e.message) || e)); }
   };
 
@@ -928,7 +757,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     const pj = (draft.bqProject || "").trim();
     if (!pj || !/^[A-Za-z0-9:-]+$/.test(pj)) return undefined;
     if (dsCache[pj]) return undefined;
-    const timer = setTimeout(() => { void runCred({ action: "bq-list-datasets", projectId: pj }); }, 450);
+    const timer = uiLater(() => { void runCred({ action: "bq-list-datasets", projectId: pj }); }, 450);
     return () => clearTimeout(timer);
   }, [showForm, draft.mode, draft.bqProject, Object.keys(dsCache).length]);
   React.useEffect(() => {
@@ -945,6 +774,12 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       title: (s.name || s.id) + ((s.tags && s.tags.length) ? " · " + s.tags.join(" / ") : ""),
       onClick: () => { setSrc(s.id); setTbl(null); setConfirmId(null); },
     },
+      (() => {
+        const pErr = (index && index.probeErrors && index.probeErrors[s.id]) || null;
+        const hasProbeInfo = !pErr && s.probeOk !== undefined;
+        const color = pErr ? "#ef4444" : (hasProbeInfo || count > 0 ? "#22c55e" : "#94a3b8");
+        return React.createElement("span", { title: pErr ? ("连接异常：" + String(pErr.message || "").slice(0, 80)) : (hasProbeInfo ? "连接正常" : "可用"), style: { width: "6px", height: "6px", borderRadius: "50%", background: color, flexShrink: 0 } });
+      })(),
       React.createElement("div", { className: "dv-icon-tile", style: { width: "30px", height: "30px", borderRadius: "8px", ...dvKindTint(s.kind) } }, dvKindIcon(s.kind, 15)),
       React.createElement("div", { style: { flex: 1, minWidth: 0 } },
         React.createElement("div", { className: "dv-ellipsis", style: { fontSize: "13px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)" } }, s.name || s.id),
@@ -1257,12 +1092,12 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     setCredBusy(true);
     try {
       await writer.credAction(payload);
-      [700, 1600, 3000, 5200, 8500].forEach((ms) => setTimeout(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }); }, ms));
-      setTimeout(() => setCredBusy(false), 6000);
+      scheduleIndexRefresh([700, 1600, 3000, 5200, 8500]);
+      uiLater(() => setCredBusy(false), 6000);
     } catch (e) {
       setCredBusy(false);
       setFormErr("操作失败：" + String((e && e.message) || e));
-      setTimeout(() => setFormErr(""), 5000);
+      uiLater(() => setFormErr(""), 5000);
     }
   };
 
@@ -1722,7 +1557,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
             ),
             // 第 2 栏：源列表——「＋ 添加数据源」入口放在这里（源列表正上方，不用再跑到右上角）
             React.createElement("div", { style: { minWidth: 0 } },
-              React.createElement("button", { type: "button", className: "dv-add-entry-btn", disabled: !writer, onClick: () => { setShowForm(true); setFormErr(""); if (dbCandidates.length === 0) setTimeout(runDbScan, 150); } }, "＋ 添加数据源"),
+              React.createElement("button", { type: "button", className: "dv-add-entry-btn", disabled: !writer, onClick: () => { setShowForm(true); setFormErr(""); if (dbCandidates.length === 0) uiLater(runDbScan, 150); } }, "＋ 添加数据源"),
               React.createElement("div", { style: { position: "relative", marginTop: "8px", marginBottom: "8px" } },
                 React.createElement("input", {
                   className: "dv-in dv-search-in", value: query, placeholder: "搜索源 / 标签 / 表名…",
@@ -1767,8 +1602,15 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                       React.createElement(TagC, { tone: "neutral" }, kindShort(viewSrc.kind)),
                       (viewSrc.tags || []).map((tg) => React.createElement(TagC, { key: tg, tone: "quiet" }, tg)),
                       React.createElement("div", { style: { marginLeft: "auto" } },
+                        React.createElement(Btn, { variant: "ghost", size: "sm", disabled: testingSrc === viewSrc.id, onClick: () => testConnectionNow(viewSrc.id) }, testingSrc === viewSrc.id ? "测试中…" : "测试连接"),
                         React.createElement(Btn, { variant: "ghost", size: "sm", disabled: scanningSrc, onClick: () => refreshSourceNow(viewSrc.id) }, scanningSrc ? "刷新中…" : "↻ 刷新表")),
                     ),
+                    (index && index.probeChecks && index.probeChecks[viewSrc.id] && (testingSrc === viewSrc.id || Date.now() - new Date(index.probeChecks[viewSrc.id].checkedAt || 0).getTime() < 20000))
+                      ? React.createElement("div", { style: { marginBottom: "8px", padding: "8px 12px", borderRadius: "8px", fontSize: "12px", background: index.probeChecks[viewSrc.id].ok ? "rgba(34,197,94,0.08)" : "rgba(239,68,68,0.08)", color: "var(--dsw-alias-label-primary)" } },
+                          (index.probeChecks[viewSrc.id].ok ? "✓ 测试连接通过：" : "✗ 测试连接未通过：") + index.probeChecks[viewSrc.id].detail,
+                          (index.probeChecks[viewSrc.id].prereqs || []).filter((p) => !p.installed).map((p) => React.createElement("div", { key: p.name, style: { fontSize: "11px", marginTop: "3px", color: "var(--dsw-alias-label-secondary)" } }, "CLI 依赖 " + p.name + (p.optional ? "（可选，未安装不影响直连使用）" : "（未安装）") + "：" + p.guide)),
+                        )
+                      : null,
                     probeErrCard
                       ? probeErrCard
                       : wsTables.length > 0
@@ -1950,23 +1792,16 @@ function apply(ctx) {
     style.textContent = [
       '.dv-panel-root{font-family:var(--dsw-font-family-text, inherit)}',
       '.dv-clean-card{background:var(--dsw-alias-bg-layer-1,#ffffff);border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.07));border-radius:14px;box-shadow:0 1px 2px rgba(15,23,42,0.02)}',
-      '.dv-src-card{display:flex;gap:11px;align-items:flex-start;padding:13px 14px;border-radius:12px;border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.07));background:var(--dsw-alias-bg-layer-1,#ffffff);cursor:pointer;transition:background .15s ease,border-color .15s ease,box-shadow .15s ease;position:relative}',
-      '.dv-src-card:hover{background:var(--dsw-alias-bg-layer-2,#f8fafc);border-color:var(--dsw-alias-border-l2,rgba(15,23,42,0.12))}',
-      '.dv-src-active,.dv-src-active:hover{border-color:#4f8cff;box-shadow:0 0 0 3px rgba(79,140,255,0.12);background:rgba(79,140,255,0.04)}',
       '.dv-icon-tile{width:34px;height:34px;border-radius:9px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}',
       '.dv-ellipsis{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-      '.dv-del-wrap{flex-shrink:0;margin-left:2px;margin-top:-2px}',
       '.dv-icon-btn{width:22px;height:22px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-tertiary,#94a3b8);font-size:16px;line-height:20px;cursor:pointer;opacity:0;transition:opacity .15s,background .15s,color .15s}',
       '.dv-src-card:hover .dv-icon-btn{opacity:0.75}',
       '.dv-icon-btn:hover{opacity:1!important;background:var(--dsw-alias-interactive-bg-hover,rgba(15,23,42,0.06));color:var(--dsw-alias-label-error,#ef4444)}',
-      '.dv-mini-danger{font-size:11px;padding:2px 8px;border-radius:6px;border:1px solid rgba(239,68,68,0.35);color:#ef4444;background:rgba(239,68,68,0.06);cursor:pointer;white-space:nowrap}',
       '.dv-tbl-item{display:flex;align-items:center;gap:9px;padding:9px 13px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.06));background:var(--dsw-alias-bg-layer-1,#ffffff);cursor:pointer;transition:background .14s,border-color .14s}',
       '.dv-tbl-item:hover{background:var(--dsw-alias-bg-layer-2,#f8fafc)}',
-      '.dv-tbl-active,.dv-tbl-active:hover{border-color:#4f8cff;background:rgba(79,140,255,0.06)}',
       '.dv-schema-table{width:100%;border-collapse:collapse;font-size:12.5px}',
       '.dv-schema-table th{text-align:left;font-weight:500;font-size:12px;color:var(--dsw-alias-label-tertiary,#94a3b8);padding:7px 10px;border-bottom:1px solid var(--dsw-alias-border-l2,rgba(15,23,42,0.08));background:var(--dsw-alias-bg-layer-2,rgba(15,23,42,0.025))}',
       '.dv-schema-table td{padding:7px 10px;border-bottom:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.05));color:var(--dsw-alias-label-primary,#1e293b)}',
-      '.dv-sample-cell{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-secondary,#64748b)!important;font-size:12px}',
       '.dv-in{width:100%;box-sizing:border-box;padding:8px 11px;border-radius:9px;border:1px solid var(--dsw-alias-border-l2,rgba(15,23,42,0.12));background:var(--dsw-alias-bg-base,#ffffff);color:var(--dsw-alias-label-primary,#0f172a);font:inherit;font-size:13px;transition:border-color .15s,box-shadow .15s}',
       '.dv-in::placeholder{color:var(--dsw-alias-label-tertiary,#94a3b8)}',
       '.dv-in:focus{outline:none;border-color:#4f8cff;box-shadow:0 0 0 3px rgba(59,130,246,0.12)}',
@@ -1979,9 +1814,6 @@ function apply(ctx) {
       '.dv-db-opt-on,.dv-db-opt-on:hover{border-color:#4f8cff;background:rgba(79,140,255,0.06)}',
       '.dv-link-btn{padding:3px 8px;border:0;border-radius:6px;background:transparent;color:#3b82f6;font:inherit;font-size:12px;cursor:pointer}',
       '.dv-link-btn:hover{background:rgba(59,130,246,0.08)}',
-      '.dv-tag-in{width:228px!important;flex:0 0 228px;height:30px;min-height:30px;padding:4px 10px!important;font-size:12px!important;line-height:20px;border-radius:8px}',
-      '.dv-tag-add-btn{flex:0 0 54px;width:54px;height:30px;padding:0;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,rgba(15,23,42,0.12));background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-secondary,#64748b);font:inherit;font-size:12px;line-height:28px;text-align:center;white-space:nowrap;cursor:pointer;box-sizing:border-box}',
-      '.dv-tag-add-btn:hover{border-color:#93c5fd;color:#2563eb;background:#eff6ff}',
       '.dv-db-opt-added,.dv-db-opt-added:hover{cursor:default;background:var(--dsw-alias-bg-layer-2,#f8fafc);border-color:var(--dsw-alias-border-l1,rgba(15,23,42,0.05));opacity:0.68}',
       '.dv-back-btn{padding:5px 10px;border:0;border-radius:8px;background:transparent;color:#3b82f6;font:inherit;font-size:13px;cursor:pointer;white-space:nowrap}',
       '.dv-back-btn:hover{background:rgba(59,130,246,0.08)}',
@@ -2024,20 +1856,12 @@ function apply(ctx) {
       '.dv-form-band{display:grid;grid-template-columns:minmax(180px,1.05fr) minmax(180px,0.85fr) minmax(280px,1.7fr);gap:16px;align-items:start}',
       '@media (max-width:1600px){.dv-add-cols{grid-template-columns:repeat(2,minmax(0,1fr))}}',
       '@media (max-width:960px){.dv-add-cols{grid-template-columns:1fr}.dv-form-band{grid-template-columns:1fr}}',
-      '.dv-vis-pill{height:24px;padding:0 10px;border-radius:999px;border:1px solid transparent;background:transparent;color:var(--dsw-alias-label-secondary,#64748b);font:inherit;font-size:11.5px;line-height:22px;cursor:pointer;transition:all .14s}',
-      '.dv-vis-pill:hover:not(:disabled){border-color:rgba(59,130,246,0.35);color:#2563eb}',
-      '.dv-vis-pill:disabled{cursor:default}',
-      '.dv-vis-pill-on{background:rgba(59,130,246,0.11)!important;color:#2563eb!important;font-weight:600}',
-      '.dv-vis-pill-lock{background:rgba(148,163,184,0.08)!important;color:#cbd5e1!important;cursor:not-allowed!important}',
       '.dv-preview-scroll thead th{position:sticky;top:0;z-index:1;box-shadow:0 1px 0 rgba(15,23,42,0.06)}',
       '.dv-cred-row{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.08));background:var(--dsw-alias-bg-base,#fff);cursor:pointer;transition:border-color .14s,background .14s}',
       '.dv-cred-row:hover{background:var(--dsw-alias-bg-layer-2,#f8fafc)}',
       '.dv-cred-row-on,.dv-cred-row-on:hover{border-color:#4f8cff;background:rgba(79,140,255,0.05)}',
       '.dv-bq-opt:hover{background:rgba(59,130,246,0.09)!important}',
       '.dv-bq-opt-on{background:rgba(59,130,246,0.07)}',
-      '.dv-vis-badge{padding:3px 10px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.1));background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-secondary,#64748b);font:inherit;font-size:11.5px;line-height:18px;cursor:pointer;white-space:nowrap}',
-      '.dv-vis-badge:hover{border-color:rgba(59,130,246,0.4);color:#2563eb}',
-      '.dv-vis-pop{position:absolute;top:30px;left:0;width:256px;padding:12px 14px;border-radius:12px;border:1px solid var(--dsw-alias-border-l2,rgba(15,23,42,0.1));background:var(--dsw-alias-bg-base,#fff);box-shadow:0 8px 28px rgba(15,23,42,0.14);z-index:60}',
       '.dv-primary-btn{padding:7px 16px;border-radius:9px;border:0;background:#3b82f6;color:#ffffff;font:inherit;font-size:13px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(59,130,246,0.25);transition:background .15s,opacity .15s;white-space:nowrap}',
       '.dv-primary-btn:hover{background:#2563eb}',
       '.dv-primary-btn:disabled{opacity:0.55;cursor:default}',
@@ -2048,11 +1872,7 @@ function apply(ctx) {
       '.dv-cap{padding:4px 12px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,rgba(15,23,42,0.10));background:var(--dsw-alias-bg-base,#ffffff);color:var(--dsw-alias-label-secondary,#64748b);font:inherit;font-size:12px;line-height:18px;cursor:pointer;transition:all .14s;white-space:nowrap}',
       '.dv-cap:hover{border-color:#93c5fd;color:#2563eb;background:rgba(59,130,246,0.04)}',
       '.dv-cap-on,.dv-cap-on:hover{border-color:#93c5fd;background:#eff6ff;color:#2563eb;font-weight:500}',
-      '.dv-btn{padding:5px 12px;border-radius:8px;border:1px solid rgba(127,127,127,0.3);background:transparent;color:inherit;font:inherit;font-size:13px;cursor:pointer}',
-      '.dv-btn-primary{border-color:#3b82f6;color:#3b82f6}',
       '.dv-pill{font-size:11px;padding:1px 7px;border-radius:999px;background:rgba(100,116,139,0.1);color:var(--dsw-alias-label-secondary,#64748b)}',
-      '.dv-tag{padding:4px 12px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,rgba(15,23,42,0.12));background:transparent;color:inherit;font:inherit;font-size:12px;cursor:pointer}',
-      '.dv-tag-on{border-color:#3b82f6;color:#3b82f6;background:rgba(59,130,246,0.08)}',
     ].join("\n");
 
     document.head.appendChild(style);

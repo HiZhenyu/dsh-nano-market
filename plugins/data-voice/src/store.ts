@@ -7,10 +7,10 @@
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { DataVoiceError, type ColumnSchema, type ProfileDoc, type SourceConfig, type SourceKind, type Visibility } from './types.js';
+import { DataVoiceError, type ColumnSchema, type ProfileDoc, type SourceConfig } from './types.js';
+import { SOURCE_KINDS } from './sql-util.js';
 
 const BS = String.fromCharCode(92); // 运行时反斜杠字符（用于转义解算，避免转写层歧义）
-const SOURCE_KINDS: readonly string[] = ['demo', 'local', 'sqlite', 'pg', 'mysql', 'clickhouse', 'bq', 'lark-base', 'lark-sheet', 'gws-sheet'];
 const VISIBILITIES: readonly string[] = ['personal', 'shared'];
 
 // 白名单（等价 [\w.-]+，显式字符类避免正则转义歧义）+ 禁 '..' 段
@@ -271,7 +271,7 @@ export class DataVoiceStore {
     this.dataDir = path.resolve(dataDir && dataDir.trim() !== '' ? dataDir : path.join(homedir(), '.datavoice'));
     this.getSources = typeof options?.getSources === 'function' ? options.getSources : null;
     this.onPersist = typeof options?.onPersist === 'function' ? options.onPersist : null;
-    // 改名迁移（data-voice → data-voice，2026-12-26）：旧目录存在且新目录缺席时整体改名一次。
+    // 兼容早期 ~/.data-voice 目录残留：仅当新目录尚不存在时一次性改名迁移。
     // 幂等：迁移后旧路径不存在，二次装载直接跳过；显式 dataDir 不触发（用户明确指定了落点）。
     const target = this.dataDir;
     if (!dataDir || dataDir.trim() === '') {
@@ -304,77 +304,59 @@ export class DataVoiceStore {
     return path.join(this.dataDir, 'workspaces', tenant, 'sources', sourceId, 'tables', tableId, 'profile.md');
   }
 
+  private async readSourceList(): Promise<SourceConfig[]> {
+    return this.getSources ? this.getSources().map((s) => ({ ...s })) : readRegistry(this.dataDir);
+  }
+
+  private async writeSourceList(next: SourceConfig[]): Promise<void> {
+    if (this.getSources && this.onPersist) await this.onPersist(next);
+    else await writeRegistry(this.dataDir, next);
+  }
+
   listSources(): Promise<SourceConfig[]> {
+    return this.chain(() => this.readSourceList());
+  }
+
+  /** 原子「读-改-写」统一入口：无论 config 模式还是文件模式都只过一条串行链，杜绝并发覆盖。 */
+  updateSources(mutator: (current: SourceConfig[]) => SourceConfig[] | null): Promise<SourceConfig[]> {
     return this.chain(async () => {
-      if (this.getSources) return this.getSources().map((s) => ({ ...s }));
-      return readRegistry(this.dataDir);
+      const current = await this.readSourceList();
+      const next = mutator(current.map((s) => ({ ...s, params: { ...(s.params || {}) } })));
+      if (!next) return current;
+      await this.writeSourceList(next);
+      return next;
     });
   }
 
   async addSource(cfg: Omit<SourceConfig, 'createdAt'>): Promise<SourceConfig> {
     const id = checkId(cfg?.id ?? '', 'sourceId');
-    const kind: unknown = cfg?.kind;
-    if (typeof kind !== 'string' || !SOURCE_KINDS.includes(kind)) {
-      throw new DataVoiceError('bad-kind', 'kind 非法: ' + JSON.stringify(kind));
-    }
-    const visibility: unknown = cfg?.visibility;
-    if (typeof visibility !== 'string' || !VISIBILITIES.includes(visibility)) {
-      throw new DataVoiceError('bad-visibility', 'visibility 非法: ' + JSON.stringify(visibility));
-    }
-    const name = cfg?.name;
-    if (typeof name !== 'string') throw new DataVoiceError('bad-source', 'name 必须是字符串');
-    const owner = cfg?.owner;
-    if (typeof owner !== 'string') throw new DataVoiceError('bad-source', 'owner 必须是字符串');
+    if (!SOURCE_KINDS.includes(cfg?.kind)) throw new DataVoiceError('bad-kind', 'kind 非法: ' + JSON.stringify(cfg?.kind));
+    if (!VISIBILITIES.includes(cfg?.visibility)) throw new DataVoiceError('bad-visibility', 'visibility 非法: ' + JSON.stringify(cfg?.visibility));
+    if (typeof cfg?.name !== 'string' || typeof cfg?.owner !== 'string') throw new DataVoiceError('bad-source', 'name/owner 必须是字符串');
     const paramsIn = cfg?.params ?? {};
-    if (paramsIn === null || typeof paramsIn !== 'object' || Array.isArray(paramsIn)) {
-      throw new DataVoiceError('bad-source', 'params 必须是对象');
-    }
+    if (paramsIn === null || typeof paramsIn !== 'object' || Array.isArray(paramsIn)) throw new DataVoiceError('bad-source', 'params 必须是对象');
     const params: Record<string, string> = {};
     for (const [k, v] of Object.entries(paramsIn)) params[k] = String(v);
     const entry: SourceConfig = {
-      id,
-      kind: kind as SourceKind,
-      name,
-      visibility: visibility as Visibility,
-      owner,
-      params,
+      id, kind: cfg.kind, name: cfg.name, visibility: cfg.visibility, owner: cfg.owner, params,
       createdAt: new Date().toISOString(),
       ...(cfg.lastProbe !== undefined ? { lastProbe: String(cfg.lastProbe) } : {}),
       ...(cfg.probeOk !== undefined ? { probeOk: Boolean(cfg.probeOk) } : {}),
     };
-    return this.chain(async () => {
-      if (this.getSources) {
-        const sources = this.getSources();
-        if (sources.some((s) => s.id === id)) throw new DataVoiceError('dup-id', '源 id 已注册: ' + id);
-        sources.push(entry);
-        await this.onPersist?.(sources);
-        return entry;
-      }
-      const sources = await readRegistry(this.dataDir);
-      if (sources.some((s) => s.id === id)) throw new DataVoiceError('dup-id', '源 id 已注册: ' + id);
-      sources.push(entry);
-      await writeRegistry(this.dataDir, sources);
-      return entry;
+    await this.updateSources((cur) => {
+      if (cur.some((s) => s.id === id)) throw new DataVoiceError('dup-id', '源 id 已注册: ' + id);
+      return [...cur, entry];
     });
+    return entry;
   }
 
-  async removeSource(id: string): Promise<void> {
+  removeSource(id: string): Promise<void> {
     const safe = checkId(id, 'sourceId');
-    return this.chain(async () => {
-      if (this.getSources) {
-        const sources = this.getSources();
-        const next = sources.filter((s) => s.id !== safe);
-        if (next.length === sources.length) return; // 幂等
-        await this.onPersist?.(next);
-        return;
-      }
-      const sources = await readRegistry(this.dataDir);
-      const next = sources.filter((s) => s.id !== safe);
-      if (next.length === sources.length) return; // 幂等：不存在则不动盘
-      await writeRegistry(this.dataDir, next);
-    });
+    return this.updateSources((cur) => {
+      const next = cur.filter((s) => s.id !== safe);
+      return next.length === cur.length ? null : next;
+    }).then(() => undefined);
   }
-
   /** 读档案；档案缺失或 YAML 头损坏 → null（单条坏档案不阻塞整库加载，§10；刷新时重建）。 */
   async readProfile(tenant: string, sourceId: string, tableId: string): Promise<ProfileDoc | null> {
     const file = await this.readProfileFile(tenant, sourceId, tableId);
@@ -424,9 +406,11 @@ export class DataVoiceStore {
     const s = checkId(typeof doc.source === 'string' ? doc.source : '', 'sourceId');
     const tb = checkId(typeof doc.table === 'string' ? doc.table : '', 'tableId');
     if (typeof doc.updatedAt !== 'string') throw new DataVoiceError('bad-profile', 'updatedAt 必须是字符串');
-    const content = '---\n' + emitYaml(doc) + '\n---\n' + '## 标签\n';
+    const file = this.profilePath(t, s, tb);
+    const existing = await this.readProfileFile(t, s, tb).catch(() => null);
+    const body = existing && existing.body.trim() ? existing.body.trimEnd() + '\n' : '## 标签\n';
+    const content = '---\n' + emitYaml(doc) + '\n---\n' + body;
     return this.chain(async () => {
-      const file = this.profilePath(t, s, tb);
       await mkdir(path.dirname(file), { recursive: true });
       await writeFile(file, content, 'utf8');
     });

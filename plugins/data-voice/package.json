@@ -1,9 +1,9 @@
 {
   "name": "@oh-summy/data-voice",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "icon": "./icon.svg",
   "private": false,
-  "description": "数说 · 把数据背后的内容说出来。你的数据分析工作台：接入多种数据源，@源.表 直接引用分析，表档案自进化，生成报表、报告。",
+  "description": "数说 · 数据分析工作台：接入本地文件（CSV/Excel/Parquet）、SQLite/PG/MySQL/ClickHouse、飞书/Google 表格与 BigQuery，@数据源自动附数据快照与只读 SQL 分析。",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.mjs",
@@ -21,14 +21,18 @@
     "dsh",
     "dsh-plugin",
     "data-voice",
+    "数说",
     "data-source",
-    "analysis",
     "bigquery",
     "sqlite",
-    "cordis"
+    "postgresql",
+    "mysql",
+    "clickhouse",
+    "feishu",
+    "google-sheets"
   ],
   "scripts": {
-    "build": "tsc --noEmit && tsdown src/index.ts -d lib --format esm && node scripts/build-client.mjs",
+    "build": "node scripts/clean-lib.mjs && tsc --noEmit && tsdown src/index.ts -d lib --format esm --no-splitting --no-clean && tsdown src/internal.ts -d lib --format esm --no-splitting --no-clean && node scripts/build-client.mjs",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test test/*.test.mjs"
   },
@@ -43,8 +47,9 @@
   "dependencies": {
     "@deepseek-ai/cosmokit": "1.8.6",
     "@deepseek-ai/schemastery": "3.18.5",
-    "mysql2": "^3.27.0",
-    "xlsx": "^0.18.5"
+    "hyparquet": "1.35.3",
+    "mysql2": "3.27.0",
+    "xlsx": "0.18.5"
   },
   "devDependencies": {
     "@types/node": "^26.6.5",
@@ -57,9 +62,11 @@
     "docs",
     "cordis.patch.yml",
     "icon.svg",
-    "lib",
+    "lib/index.mjs",
+    "lib/client.js",
     "locale/*.json",
-    "assets/demo/*.csv"
+    "assets/demo/*.csv",
+    "scripts/pg-cli.py"
   ],
   "publishConfig": {
     "access": "public"

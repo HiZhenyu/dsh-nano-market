@@ -4,7 +4,7 @@ name: release-plugin
 # 任何一步红 = 整个 job 失败 = 不发布。发布物 = npm registry（@oh-summy scope）。
 on:
   push:
-    tags: ["dsh-remote@v*", "nano-market@v*", "connect-lark@v*"]
+    tags: ["dsh-remote@v*", "nano-market@v*", "connect-lark@v*", "data-voice@v*"]
   workflow_dispatch:
     inputs:
       plugin:

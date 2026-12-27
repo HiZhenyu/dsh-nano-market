@@ -1,28 +1,18 @@
 import { createRequire } from "node:module";
 import z from "@deepseek-ai/schemastery";
 import { isVolatile } from "@deepseek-ai/cosmokit";
-import { chmod, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
-import { accessSync, constants, existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import os, { homedir } from "node:os";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { chmod, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { execFile, spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import { accessSync, constants, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import crypto from "node:crypto";
 import net from "node:net";
 import http from "node:http";
-// \0rolldown/runtime.js
-var __defProp = Object.defineProperty;
-var __exportAll = (all, no_symbols) => {
-	let target = {};
-	for (var name in all) __defProp(target, name, {
-		get: all[name],
-		enumerable: true
-	});
-	if (!no_symbols) __defProp(target, Symbol.toStringTag, { value: "Module" });
-	return target;
-};
 // src/types.ts
 /** 领域错误：code 区分失败类型（dup-id / bad-id / bad-table / corrupt…），detail 是人类可读上下文。 */
 var DataVoiceError = class extends Error {
@@ -33,8 +23,7 @@ var DataVoiceError = class extends Error {
 		this.code = code;
 	}
 };
-// src/store.ts
-const BS = String.fromCharCode(92);
+// src/sql-util.ts
 const SOURCE_KINDS = [
 	"demo",
 	"local",
@@ -47,6 +36,157 @@ const SOURCE_KINDS = [
 	"lark-sheet",
 	"gws-sheet"
 ];
+const KIND_LABEL = {
+	demo: "示例数据",
+	local: "本地文件 / 文件夹",
+	sqlite: "SQLite 数据库",
+	pg: "PostgreSQL 数据库",
+	mysql: "MySQL / MariaDB 数据库",
+	clickhouse: "ClickHouse 数据库",
+	bq: "BigQuery 数据仓库",
+	"lark-sheet": "飞书电子表格",
+	"lark-base": "飞书多维表格",
+	"gws-sheet": "Google 表格"
+};
+function clampLimit(n, fallback = 50, max = 2e3) {
+	if (n === void 0 || n === null || n === "") return fallback;
+	const v = Math.trunc(Number(n));
+	if (!Number.isFinite(v) || v <= 0) return 0;
+	return Math.min(max, v);
+}
+/** 数据库标识符安全校验（库名/表名单段）：拒绝空值、控制字符、分号及 '..' 逃逸段。 */
+function assertIdentPart(name, label = "标识符") {
+	const s = String(name ?? "");
+	const hasCtrl = Array.from(s).some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127);
+	if (!s || s.length > 128 || s === "." || s === ".." || s.includes("..") || s.includes(";") || hasCtrl) throw new DataVoiceError("bad-table", label + " 不合法: " + JSON.stringify(s).slice(0, 80));
+	return s;
+}
+function quoteIdent(name) {
+	return "\"" + assertIdentPart(name, "标识符").split("\"").join("\"\"") + "\"";
+}
+const BT = String.fromCharCode(96);
+/** 将数据库列类型归一化为通用逻辑类型（int/float/bool/date/string）。 */
+function mapColumnType(rawType, columnType = "") {
+	const t = String(rawType || "").replace(/^Nullable\(/i, "").replace(/\)$/, "").toUpperCase().trim();
+	const full = String(columnType || "").toLowerCase();
+	if (t === "TINYINT" && full.startsWith("tinyint(1)")) return "bool";
+	if (["BOOL", "BOOLEAN"].includes(t)) return "bool";
+	if (/^(INT|INTEGER|BIGINT|SMALLINT|TINYINT|MEDIUMINT|INT64|INTEGER64|UINT\d+|INT8|INT16|INT32|YEAR)\b/.test(t)) return "int";
+	if (/^(FLOAT|DOUBLE|REAL|FLOAT64|NUMERIC|DECIMAL|BIGNUMERIC)\b/.test(t)) return "float";
+	if (/^(DATE|DATETIME|TIMESTAMP|TIME)\b/.test(t)) return "date";
+	return "string";
+}
+/** 深度清洗为 lossless JSON：undefined/NaN/Infinity→null、bigint→number、Date→ISO 串、循环引用→"[Circular]"。 */
+function toLossless(v, depth = 0, seen = /* @__PURE__ */ new WeakSet()) {
+	if (v === void 0 || v === null) return null;
+	if (typeof v === "number") return Number.isFinite(v) ? v : null;
+	if (typeof v === "boolean" || typeof v === "string") return v;
+	if (typeof v === "bigint") return Number(v);
+	if (v instanceof Date) return v.toISOString();
+	if (typeof v !== "object") return String(v);
+	if (seen.has(v)) return "[Circular]";
+	seen.add(v);
+	if (Array.isArray(v)) {
+		const arr = depth < 10 ? v.map((x) => toLossless(x, depth + 1, seen)) : [];
+		seen.delete(v);
+		return arr;
+	}
+	const o = {};
+	if (depth < 10) for (const [k, val] of Object.entries(v)) o[k] = toLossless(val, depth + 1, seen);
+	seen.delete(v);
+	return o;
+}
+/** 预览行清洗：限制行数、转为纯 JSON 安全值、单元格字符串截断 80 字符。 */
+function sanitizePreviewRows(rows, maxRows = 5) {
+	if (!Array.isArray(rows)) return [];
+	const out = [];
+	for (const r of rows.slice(0, maxRows)) {
+		if (!r || typeof r !== "object") continue;
+		const o = {};
+		for (const [k, val] of Object.entries(r)) {
+			const v = toLossless(val);
+			o[k] = typeof v === "string" ? v.slice(0, 80) : v;
+		}
+		out.push(o);
+	}
+	return out;
+}
+function colNamesOf(rows, maxCols = 24) {
+	return Array.from(new Set(rows.flatMap((r) => r && typeof r === "object" ? Object.keys(r) : []))).slice(0, maxCols);
+}
+function mdCell(v) {
+	if (v === null || v === void 0) return "";
+	return (typeof v === "object" ? JSON.stringify(toLossless(v)) : String(v)).split("|").join("\\|").split("\n").join(" ").replace(/\s+/g, " ").slice(0, 100);
+}
+function renderMarkdownTable(rows, colsHint) {
+	const cols = colsHint && colsHint.length ? colsHint : colNamesOf(rows, 12);
+	if (!cols.length || !rows.length) return "（无数据行）";
+	return [
+		"| " + cols.map(mdCell).join(" | ") + " |",
+		"| " + cols.map(() => "---").join(" | ") + " |",
+		...rows.map((r) => "| " + cols.map((c) => mdCell(r[c])).join(" | ") + " |")
+	].join("\n");
+}
+/** 屏蔽 SQL 中的字符串字面量、双引号/反引号标识符、行注释 -- 与块注释（供只读关键字检测，避免字符串内容误报与注释隐藏绕过）。 */
+function maskSqlNonCode(sql) {
+	let out = "";
+	let i = 0;
+	const n = sql.length;
+	while (i < n) {
+		const ch = sql[i];
+		const next = sql[i + 1];
+		if (ch === "-" && next === "-") {
+			i += 2;
+			while (i < n && sql[i] !== "\n") i++;
+			out += " ";
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			i += 2;
+			while (i < n && !(sql[i] === "*" && sql[i + 1] === "/")) i++;
+			i = Math.min(n, i + 2);
+			out += " ";
+			continue;
+		}
+		if (ch === "'" || ch === "\"" || ch === BT) {
+			const quote = ch;
+			i++;
+			while (i < n) {
+				if (sql[i] === "\\") {
+					i += 2;
+					continue;
+				}
+				if (sql[i] === quote) {
+					if (sql[i + 1] === quote) {
+						i += 2;
+						continue;
+					}
+					i++;
+					break;
+				}
+				i++;
+			}
+			out += ch === "'" ? " \"\" " : " " + quote + quote + " ";
+			continue;
+		}
+		out += ch;
+		i++;
+	}
+	return out;
+}
+const FORBIDDEN_SQL = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|MERGE|GRANT|REVOKE|COPY|INTO|OUTFILE|DUMPFILE|EXEC|EXECUTE|CALL|LOAD_EXTENSION|LOAD_FILE)\b/i;
+/** 严格只读 SQL 校验：仅允许单条 SELECT/WITH，屏蔽注释与字符串后检测多语句分号与写/文件/执行类关键字。 */
+function assertReadOnlySql(input) {
+	const s = String(input || "").trim().replace(/;+\s*$/, "").trim();
+	if (!s) throw new DataVoiceError("bad-sql", "SQL 不能为空");
+	const code = maskSqlNonCode(s);
+	if (!/^\s*(SELECT\b|WITH\b)/i.test(code)) throw new DataVoiceError("bad-sql", "仅支持只读 SELECT 或 WITH 查询，禁止写操作");
+	if (code.includes(";")) throw new DataVoiceError("bad-sql", "禁止包含多条 SQL 语句（分号逃逸）");
+	if (FORBIDDEN_SQL.test(code)) throw new DataVoiceError("bad-sql", "SQL 含非只读关键字（仅允许 SELECT/WITH 只读查询，禁止 INTO/写表/文件函数）");
+	return s;
+}
+// src/store.ts
+const BS = String.fromCharCode(92);
 const VISIBILITIES = ["personal", "shared"];
 const ID_WHITELIST = /^[A-Za-z0-9_.-]+$/;
 const TABLE_ID_WHITELIST = /^[\p{L}\p{N}_]([\p{L}\p{N}_. -]*[\p{L}\p{N}_-])?$/u;
@@ -302,67 +442,61 @@ var DataVoiceStore = class {
 	profilePath(tenant, sourceId, tableId) {
 		return path.join(this.dataDir, "workspaces", tenant, "sources", sourceId, "tables", tableId, "profile.md");
 	}
+	async readSourceList() {
+		return this.getSources ? this.getSources().map((s) => ({ ...s })) : readRegistry(this.dataDir);
+	}
+	async writeSourceList(next) {
+		if (this.getSources && this.onPersist) await this.onPersist(next);
+		else await writeRegistry(this.dataDir, next);
+	}
 	listSources() {
+		return this.chain(() => this.readSourceList());
+	}
+	/** 原子「读-改-写」统一入口：无论 config 模式还是文件模式都只过一条串行链，杜绝并发覆盖。 */
+	updateSources(mutator) {
 		return this.chain(async () => {
-			if (this.getSources) return this.getSources().map((s) => ({ ...s }));
-			return readRegistry(this.dataDir);
+			const current = await this.readSourceList();
+			const next = mutator(current.map((s) => ({
+				...s,
+				params: { ...s.params || {} }
+			})));
+			if (!next) return current;
+			await this.writeSourceList(next);
+			return next;
 		});
 	}
 	async addSource(cfg) {
 		const id = checkId(cfg?.id ?? "", "sourceId");
-		const kind = cfg?.kind;
-		if (typeof kind !== "string" || !SOURCE_KINDS.includes(kind)) throw new DataVoiceError("bad-kind", "kind 非法: " + JSON.stringify(kind));
-		const visibility = cfg?.visibility;
-		if (typeof visibility !== "string" || !VISIBILITIES.includes(visibility)) throw new DataVoiceError("bad-visibility", "visibility 非法: " + JSON.stringify(visibility));
-		const name = cfg?.name;
-		if (typeof name !== "string") throw new DataVoiceError("bad-source", "name 必须是字符串");
-		const owner = cfg?.owner;
-		if (typeof owner !== "string") throw new DataVoiceError("bad-source", "owner 必须是字符串");
+		if (!SOURCE_KINDS.includes(cfg?.kind)) throw new DataVoiceError("bad-kind", "kind 非法: " + JSON.stringify(cfg?.kind));
+		if (!VISIBILITIES.includes(cfg?.visibility)) throw new DataVoiceError("bad-visibility", "visibility 非法: " + JSON.stringify(cfg?.visibility));
+		if (typeof cfg?.name !== "string" || typeof cfg?.owner !== "string") throw new DataVoiceError("bad-source", "name/owner 必须是字符串");
 		const paramsIn = cfg?.params ?? {};
 		if (paramsIn === null || typeof paramsIn !== "object" || Array.isArray(paramsIn)) throw new DataVoiceError("bad-source", "params 必须是对象");
 		const params = {};
 		for (const [k, v] of Object.entries(paramsIn)) params[k] = String(v);
 		const entry = {
 			id,
-			kind,
-			name,
-			visibility,
-			owner,
+			kind: cfg.kind,
+			name: cfg.name,
+			visibility: cfg.visibility,
+			owner: cfg.owner,
 			params,
 			createdAt: (/* @__PURE__ */ new Date()).toISOString(),
 			...cfg.lastProbe !== void 0 ? { lastProbe: String(cfg.lastProbe) } : {},
 			...cfg.probeOk !== void 0 ? { probeOk: Boolean(cfg.probeOk) } : {}
 		};
-		return this.chain(async () => {
-			if (this.getSources) {
-				const sources = this.getSources();
-				if (sources.some((s) => s.id === id)) throw new DataVoiceError("dup-id", "源 id 已注册: " + id);
-				sources.push(entry);
-				await this.onPersist?.(sources);
-				return entry;
-			}
-			const sources = await readRegistry(this.dataDir);
-			if (sources.some((s) => s.id === id)) throw new DataVoiceError("dup-id", "源 id 已注册: " + id);
-			sources.push(entry);
-			await writeRegistry(this.dataDir, sources);
-			return entry;
+		await this.updateSources((cur) => {
+			if (cur.some((s) => s.id === id)) throw new DataVoiceError("dup-id", "源 id 已注册: " + id);
+			return [...cur, entry];
 		});
+		return entry;
 	}
-	async removeSource(id) {
+	removeSource(id) {
 		const safe = checkId(id, "sourceId");
-		return this.chain(async () => {
-			if (this.getSources) {
-				const sources = this.getSources();
-				const next = sources.filter((s) => s.id !== safe);
-				if (next.length === sources.length) return;
-				await this.onPersist?.(next);
-				return;
-			}
-			const sources = await readRegistry(this.dataDir);
-			const next = sources.filter((s) => s.id !== safe);
-			if (next.length === sources.length) return;
-			await writeRegistry(this.dataDir, next);
-		});
+		return this.updateSources((cur) => {
+			const next = cur.filter((s) => s.id !== safe);
+			return next.length === cur.length ? null : next;
+		}).then(() => void 0);
 	}
 	/** 读档案；档案缺失或 YAML 头损坏 → null（单条坏档案不阻塞整库加载，§10；刷新时重建）。 */
 	async readProfile(tenant, sourceId, tableId) {
@@ -413,18 +547,402 @@ var DataVoiceStore = class {
 		const s = checkId(typeof doc.source === "string" ? doc.source : "", "sourceId");
 		const tb = checkId(typeof doc.table === "string" ? doc.table : "", "tableId");
 		if (typeof doc.updatedAt !== "string") throw new DataVoiceError("bad-profile", "updatedAt 必须是字符串");
-		const content = "---\n" + emitYaml(doc) + "\n---\n## 标签\n";
+		const file = this.profilePath(t, s, tb);
+		const existing = await this.readProfileFile(t, s, tb).catch(() => null);
+		const body = existing && existing.body.trim() ? existing.body.trimEnd() + "\n" : "## 标签\n";
+		const content = "---\n" + emitYaml(doc) + "\n---\n" + body;
 		return this.chain(async () => {
-			const file = this.profilePath(t, s, tb);
 			await mkdir(path.dirname(file), { recursive: true });
 			await writeFile(file, content, "utf8");
 		});
 	}
 };
-// src/adapters/pg.ts
-const execFileP$6 = promisify(execFile);
-const MAX_ROWS$2 = 2e3;
+// src/adapters/local.ts
+const nodeRequire = createRequire(import.meta.url);
+function xlsxMod() {
+	return nodeRequire("xlsx");
+}
+function sheetVal(v) {
+	if (v instanceof Date) return v.toISOString().slice(0, 10);
+	return v;
+}
+async function readSheetRecords(file) {
+	try {
+		const XLSX = xlsxMod();
+		const wb = XLSX.read(await readFile(file), {
+			type: "buffer",
+			cellDates: true
+		});
+		if (!wb.SheetNames.length) throw new Error("工作簿无工作表");
+		const ws = wb.Sheets[wb.SheetNames[0]];
+		return XLSX.utils.sheet_to_json(ws, {
+			defval: null,
+			raw: true
+		}).map((r) => {
+			const out = {};
+			for (const [k, v] of Object.entries(r)) out[k] = sheetVal(v);
+			return out;
+		});
+	} catch (error) {
+		throw new DataVoiceError("bad-data", "Excel 文件读取失败（非有效 xlsx/xls 或无数据）: " + path.basename(file) + "（" + error.message + "）");
+	}
+}
+const TABLE_EXTS = [
+	"csv",
+	"tsv",
+	"json",
+	"jsonl",
+	"xlsx",
+	"xls",
+	"parquet"
+];
+const MAX_PROBE_ROWS = 20;
+const MAX_SAMPLE_ROWS$1 = 2e3;
+const RE_INT = /^-?[0-9]+$/;
+const RE_FLOAT = /^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/;
+const RE_DATE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}([ T][0-9]{2}:[0-9]{2}(:[0-9]{2})?)?$/;
+function rootOf(cfg) {
+	const root = cfg?.params?.rootPath;
+	if (typeof root !== "string" || root.trim() === "") throw new DataVoiceError("missing-param", "local 源缺 params.rootPath（文件夹或文件路径）");
+	return root;
+}
+function tableIdOf(relNoExt) {
+	return relNoExt.split(path.sep).join("__");
+}
+function parseDelimited(text, delim) {
+	if (text.charCodeAt(0) === 65279) text = text.slice(1);
+	const rows = [];
+	let cur = [];
+	let field = "";
+	let inQ = false;
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i];
+		if (inQ) {
+			if (ch === "\"") {
+				if (text[i + 1] === "\"") {
+					field += "\"";
+					i++;
+				} else inQ = false;
+			} else field += ch;
+		} else if (ch === "\"") inQ = true;
+		else if (ch === delim) {
+			cur.push(field);
+			field = "";
+		} else if (ch === "\n") {
+			cur.push(field);
+			rows.push(cur);
+			cur = [];
+			field = "";
+		} else if (ch !== "\r") field += ch;
+	}
+	if (field !== "" || cur.length > 0) {
+		cur.push(field);
+		rows.push(cur);
+	}
+	return rows.filter((r) => !(r.length === 1 && r[0].trim() === ""));
+}
+/** 列类型推断：前 20 行非空值全 int → int；int/float 混合 → float；全 true/false → bool；
+*  全日期字面量 → date；其余 → string（脏值把列降级为 string）。空值集合 → string。 */
+function inferColumnType(values) {
+	const present = values.map((v) => v.trim()).filter((v) => v !== "");
+	if (present.length === 0) return "string";
+	if (present.every((v) => RE_INT.test(v))) return "int";
+	if (present.every((v) => RE_FLOAT.test(v))) return "float";
+	if (present.every((v) => v === "true" || v === "false")) return "bool";
+	if (present.every((v) => RE_DATE.test(v))) return "date";
+	return "string";
+}
+async function resolveTableFile(root, tableId) {
+	const st = await stat(root).catch(() => null);
+	const candidates = [];
+	if (st?.isFile()) candidates.push(root);
+	else if (st?.isDirectory()) {
+		const rel = tableId.split("__").join(path.sep);
+		for (const ext of TABLE_EXTS) candidates.push(path.join(root, rel + "." + ext));
+	}
+	for (const c of candidates) if ((await stat(c).catch(() => null))?.isFile()) return c;
+	throw new DataVoiceError("bad-table", "表未找到: " + tableId);
+}
+async function readParquetRecords(file, limit = 2e3) {
+	try {
+		const { asyncBufferFromFile, parquetRead, toJson } = await import("hyparquet");
+		const buf = await asyncBufferFromFile(file);
+		const records = [];
+		await parquetRead({
+			file: buf,
+			rowStart: 0,
+			rowEnd: Math.min(limit, 2e3),
+			rowFormat: "object",
+			onComplete: (rows) => {
+				records.push(...rows);
+			}
+		});
+		return records.map((r) => {
+			const o = {};
+			for (const [k, v] of Object.entries(r)) {
+				const val = toJson(v);
+				o[k] = val instanceof Date ? val.toISOString() : val;
+			}
+			return o;
+		});
+	} catch (error) {
+		throw new DataVoiceError("bad-data", "Parquet 文件读取失败: " + path.basename(file) + "（" + error.message + "）");
+	}
+}
+function describeRecords(recs, label) {
+	if (recs.length === 0) throw new DataVoiceError("bad-data", "表为空或无对象记录: " + label);
+	const keys = [];
+	for (const r of recs) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
+	return {
+		columns: keys.map((name) => {
+			const values = recs.map((r) => r[name] === void 0 || r[name] === null ? "" : String(r[name])).filter((v) => v !== "");
+			const nullable = recs.some((r) => r[name] === void 0 || r[name] === null || r[name] === "");
+			return {
+				name,
+				type: inferColumnType(values),
+				nullable,
+				...values.length > 0 ? { sample: values[0] } : {}
+			};
+		}),
+		probedAt: (/* @__PURE__ */ new Date()).toISOString()
+	};
+}
+function extOf(file) {
+	return path.extname(file).toLowerCase().replace(/^\./, "");
+}
+/** shared：root（目录或文件）→ 表清单。demo 适配器复用（设计：demo = rootPath 指向包内 assets/demo 的 local 特例）。 */
+async function listTablesInRoot(root, cfg) {
+	let st;
+	try {
+		st = await stat(root);
+	} catch {
+		throw new DataVoiceError("bad-path", "rootPath 不存在或不可读: " + root);
+	}
+	const files = [];
+	if (st.isFile()) files.push(root);
+	else if (st.isDirectory()) for (const name of (await readdir(root)).sort()) {
+		const p = path.join(root, name);
+		if ((await stat(p).catch(() => null))?.isFile()) files.push(p);
+	}
+	const refs = [];
+	for (const f of files) {
+		const ext = extOf(f);
+		if (!TABLE_EXTS.includes(ext)) continue;
+		const relNoExt = st.isFile() ? path.basename(f, path.extname(f)) : path.relative(root, f).slice(0, path.relative(root, f).length - path.extname(f).length);
+		refs.push({
+			sourceId: cfg.id,
+			tableId: tableIdOf(relNoExt),
+			displayName: path.basename(f, path.extname(f)),
+			tags: []
+		});
+	}
+	return refs;
+}
+/** shared：root + tableId → 归一化 ColumnSchema（各库 schema 差异在此归一化，设计 §6）。 */
+async function describeTableInRoot(root, _cfg, tableId) {
+	const file = await resolveTableFile(root, tableId);
+	const ext = extOf(file);
+	const probedAt = (/* @__PURE__ */ new Date()).toISOString();
+	if (ext === "csv" || ext === "tsv") {
+		const rows = parseDelimited(await readFile(file, "utf8"), ext === "tsv" ? "	" : ",");
+		if (rows.length === 0) throw new DataVoiceError("bad-data", "表为空（无表头）: " + tableId);
+		const header = rows[0].map((h) => h.trim());
+		const probe = rows.slice(1, 21);
+		return {
+			columns: header.map((name, i) => {
+				const values = probe.map((r) => (r[i] ?? "").trim());
+				const nonEmpty = values.filter((v) => v !== "");
+				return {
+					name,
+					type: inferColumnType(values),
+					nullable: values.some((v) => v === ""),
+					...nonEmpty.length > 0 ? { sample: nonEmpty[0] } : {}
+				};
+			}),
+			probedAt
+		};
+	}
+	if (ext === "json") {
+		let data;
+		try {
+			data = JSON.parse(await readFile(file, "utf8"));
+		} catch {
+			throw new DataVoiceError("bad-data", "JSON 解析失败: " + tableId);
+		}
+		if (!Array.isArray(data)) throw new DataVoiceError("bad-data", "JSON 源须为对象数组: " + tableId);
+		return describeRecords(data.slice(0, MAX_PROBE_ROWS).filter((r) => r && typeof r === "object" && !Array.isArray(r)), tableId);
+	}
+	if (ext === "jsonl") {
+		const recs = [];
+		for (const line of (await readFile(file, "utf8")).split(/\r?\n/)) {
+			const t = line.trim();
+			if (!t) continue;
+			if (recs.length >= MAX_PROBE_ROWS) break;
+			try {
+				const parsed = JSON.parse(t);
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+				recs.push(parsed);
+			} catch {
+				throw new DataVoiceError("bad-data", "JSONL 行非法: " + t.slice(0, 60));
+			}
+		}
+		return describeRecords(recs, tableId);
+	}
+	if (ext === "xlsx" || ext === "xls") return describeRecords((await readSheetRecords(file)).slice(0, MAX_PROBE_ROWS), tableId);
+	if (ext === "parquet") return describeRecords(await readParquetRecords(file, MAX_PROBE_ROWS), tableId);
+	throw new DataVoiceError("bad-table", "不支持的表扩展名: " + ext);
+}
+/** shared：root + tableId → 前 n 行（n 截断；上限 2000；n<=0 空）。CSV/TSV 值保持原样字符串。 */
+async function sampleTableInRoot(root, _cfg, tableId, n) {
+	if (!Number.isFinite(n) || n <= 0) return [];
+	const limit = Math.min(Math.trunc(n), MAX_SAMPLE_ROWS$1);
+	const file = await resolveTableFile(root, tableId);
+	const ext = extOf(file);
+	if (ext === "csv" || ext === "tsv") {
+		const rows = parseDelimited(await readFile(file, "utf8"), ext === "tsv" ? "	" : ",");
+		if (rows.length === 0) return [];
+		const header = rows[0].map((h) => h.trim());
+		return rows.slice(1, 1 + limit).map((r) => {
+			const out = {};
+			header.forEach((h, i) => {
+				out[h] = r[i] ?? "";
+			});
+			return out;
+		});
+	}
+	if (ext === "json") {
+		const data = JSON.parse(await readFile(file, "utf8"));
+		if (!Array.isArray(data)) throw new DataVoiceError("bad-data", "JSON 源须为对象数组: " + tableId);
+		return data.filter((r) => r && typeof r === "object").slice(0, limit);
+	}
+	if (ext === "jsonl") {
+		const out = [];
+		for (const line of (await readFile(file, "utf8")).split(/\r?\n/)) {
+			const t = line.trim();
+			if (!t) continue;
+			if (out.length >= limit) break;
+			out.push(JSON.parse(t));
+		}
+		return out;
+	}
+	if (ext === "xlsx" || ext === "xls") return (await readSheetRecords(file)).slice(0, limit);
+	if (ext === "parquet") return (await readParquetRecords(file, limit)).slice(0, limit);
+	throw new DataVoiceError("bad-table", "不支持的表扩展名: " + ext);
+}
+const localAdapter = {
+	kind: "local",
+	auth: "file-picker",
+	prerequisites: [],
+	listTables: (cfg) => listTablesInRoot(rootOf(cfg), cfg),
+	describeSchema: (cfg, tableId) => describeTableInRoot(rootOf(cfg), cfg, tableId),
+	sampleRows: (cfg, tableId, n) => sampleTableInRoot(rootOf(cfg), cfg, tableId, n)
+};
+// src/adapters/demo.ts
+function demoRoot(cfg) {
+	const custom = cfg?.params?.demoRoot;
+	if (typeof custom === "string" && custom.trim() !== "") return custom;
+	return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "assets", "demo");
+}
+const demoAdapter = {
+	kind: "demo",
+	auth: "none",
+	prerequisites: [],
+	listTables: (cfg) => listTablesInRoot(demoRoot(cfg), cfg),
+	describeSchema: (cfg, tableId) => describeTableInRoot(demoRoot(cfg), cfg, tableId),
+	sampleRows: (cfg, tableId, n) => sampleTableInRoot(demoRoot(cfg), cfg, tableId, n)
+};
+// src/adapters/sqlite.ts
+const MAX_SAMPLE_ROWS = 2e3;
 const TABLE_ID$1 = /^[A-Za-z0-9_.-]+$/;
+function dbPathOf(cfg) {
+	const p = cfg?.params?.dbPath;
+	if (typeof p !== "string" || p.trim() === "") throw new DataVoiceError("missing-param", "sqlite 源缺 params.dbPath（本地 SQLite 文件路径）");
+	return p;
+}
+/** 表名门禁：白名单 + 禁 ..；不过关一律 bad-table（含双引号注入）。 */
+function checkTableId(tableId) {
+	if (typeof tableId !== "string" || !TABLE_ID$1.test(tableId) || tableId.includes("..")) throw new DataVoiceError("bad-table", "tableId 不在白名单或含逃逸/注入字符: " + JSON.stringify(tableId));
+	return tableId;
+}
+/** SQLite 标识符：双引号包裹，内部双引号翻倍（白名单下不可达，纵深防御）。 */
+function ident(name) {
+	return "\"" + name.split("\"").join("\"\"") + "\"";
+}
+/** 原生下推只读 SQL 查询（readOnly: true 原库连接，不采样截断，结果全部转为 lossless JSON 值）。 */
+function runSqliteReadOnlyQuery(cfg, sql, maxRows = 500) {
+	const clean = String(sql || "").trim().replace(/;+$/, "");
+	return withDb(cfg, (db) => {
+		return db.prepare(clean).all().slice(0, maxRows).map((r) => {
+			const o = {};
+			for (const [k, v] of Object.entries(r)) o[k] = typeof v === "bigint" ? Number(v) : v === void 0 ? null : v;
+			return o;
+		});
+	});
+}
+/** 每次调用开→关一个只读连接（无共享状态；只读打开绝不建库/写库）。 */
+function withDb(cfg, fn) {
+	let db;
+	try {
+		db = new DatabaseSync(dbPathOf(cfg), { readOnly: true });
+	} catch (error) {
+		throw new DataVoiceError("bad-path", "SQLite 库打不开（路径不存在或不可读）: " + dbPathOf(cfg) + "（" + error.message + "）");
+	}
+	try {
+		return fn(db);
+	} finally {
+		db.close();
+	}
+}
+const sqliteAdapter = {
+	kind: "sqlite",
+	auth: "connection-params",
+	prerequisites: [],
+	async listTables(cfg) {
+		return withDb(cfg, (db) => {
+			return db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((r) => ({
+				sourceId: cfg.id,
+				tableId: String(r.name),
+				displayName: String(r.name),
+				tags: []
+			}));
+		});
+	},
+	async describeSchema(cfg, tableId) {
+		const safe = checkTableId(tableId);
+		return withDb(cfg, (db) => {
+			const info = db.prepare("PRAGMA table_info(" + ident(safe) + ")").all();
+			const probe = db.prepare("SELECT * FROM " + ident(safe) + " LIMIT 5").all();
+			return {
+				columns: info.map((c) => {
+					const sample = probe.map((r) => r[c.name]).find((v) => v !== null && v !== void 0);
+					return {
+						name: c.name,
+						type: c.type !== void 0 && c.type !== "" ? String(c.type) : "string",
+						nullable: c.notnull === 0,
+						...sample !== void 0 && sample !== null ? { sample: String(sample) } : {}
+					};
+				}),
+				probedAt: (/* @__PURE__ */ new Date()).toISOString()
+			};
+		});
+	},
+	async sampleRows(cfg, tableId, n) {
+		if (!Number.isFinite(n) || n <= 0) return [];
+		const safe = checkTableId(tableId);
+		const limit = Math.min(Math.trunc(n), MAX_SAMPLE_ROWS);
+		return withDb(cfg, (db) => {
+			return db.prepare("SELECT * FROM " + ident(safe) + " LIMIT ?").all(limit).map((r) => {
+				const out = {};
+				for (const [k, v] of Object.entries(r)) out[k] = v instanceof Uint8Array ? null : v;
+				return out;
+			});
+		});
+	}
+};
+// src/adapters/pg.ts
+const execFileP$7 = promisify(execFile);
+const MAX_ROWS$2 = 2e3;
+const TABLE_ID = /^[A-Za-z0-9_.-]+$/;
 function findPsql() {
 	const candidates = [];
 	if (process.env.DATAVOICE_PSQL) candidates.push(process.env.DATAVOICE_PSQL);
@@ -534,7 +1052,7 @@ async function queryPg(conn, sql, mode, readOnly, timeoutMs = 3e4) {
 				"-c",
 				sql
 			];
-			const { stdout } = await execFileP$6(psql, args, {
+			const { stdout } = await execFileP$7(psql, args, {
 				env: {
 					...env,
 					PGCONNECT_TIMEOUT: "5"
@@ -632,7 +1150,7 @@ function identPart(name) {
 	return "\"" + name.split("\"").join("\"\"") + "\"";
 }
 function fullIdent(tableId) {
-	if (!TABLE_ID$1.test(tableId) || tableId.includes("..")) throw new DataVoiceError("bad-table", "tableId 不合法: " + JSON.stringify(tableId));
+	if (!TABLE_ID.test(tableId) || tableId.includes("..")) throw new DataVoiceError("bad-table", "tableId 不合法: " + JSON.stringify(tableId));
 	return tableId.split(".").map(identPart).join(".");
 }
 function lit(s) {
@@ -766,7 +1284,7 @@ function scopeHasSheets(sc) {
 function scopeHasBq(sc) {
 	return sc.includes("bigquery") || sc.includes("cloud-platform");
 }
-const execFileP$5 = promisify(execFile);
+const execFileP$6 = promisify(execFile);
 let configuredDataDir = "";
 function configureCredentials(dataDir) {
 	configuredDataDir = dataDir;
@@ -899,8 +1417,6 @@ async function upsertGoogleCredentialByEmail(dataDir, email, patch) {
 	const oldScopes = Array.isArray(old.scopes) ? old.scopes.map(String) : String(old.scopes || "").split(" ").filter(Boolean);
 	const newScopes = Array.isArray(patch.scopes) ? patch.scopes.map(String) : [];
 	const scopes = Array.from(/* @__PURE__ */ new Set([...oldScopes, ...newScopes]));
-	scopes.some((s) => s.includes("spreadsheets"));
-	scopes.some((s) => scopeHasBq(s));
 	await writeSecretJson(file, {
 		...old,
 		...patch,
@@ -1096,7 +1612,7 @@ let cachedProfiles = null;
 async function listLarkProfiles(force = false) {
 	if (!force && cachedProfiles && Date.now() - cachedProfiles.at < 2e4) return cachedProfiles.list;
 	try {
-		const { stdout } = await execFileP$5("lark-cli", ["profile", "list"], {
+		const { stdout } = await execFileP$6("lark-cli", ["profile", "list"], {
 			timeout: 1e4,
 			maxBuffer: 4194304
 		});
@@ -1656,7 +2172,7 @@ async function feishuDirectApi(appId, appSecret, brand, method, apiPath, params,
 	return j.data !== void 0 ? j.data : j;
 }
 // src/adapters/remote-links.ts
-const execFileP$4 = promisify(execFile);
+const execFileP$5 = promisify(execFile);
 function findCli(name, envVar) {
 	const cands = [];
 	if (envVar && process.env[envVar]) cands.push(process.env[envVar]);
@@ -1670,7 +2186,7 @@ function findCli(name, envVar) {
 }
 async function runCliJson(cli, args, timeoutMs = 3e4) {
 	try {
-		const { stdout } = await execFileP$4(cli, args, {
+		const { stdout } = await execFileP$5(cli, args, {
 			timeout: timeoutMs,
 			maxBuffer: 33554432
 		});
@@ -2463,216 +2979,8 @@ async function resolveLinkInfo(rawUrl) {
 		};
 	}
 }
-// src/adapters/mysql.ts
-const require = createRequire(import.meta.url);
-const MAX_ROWS$1 = 2e3;
-const SYSTEM_DBS = [
-	"information_schema",
-	"mysql",
-	"performance_schema",
-	"sys"
-];
-function mysqlConnOf(cfg) {
-	const p = cfg.params || {};
-	const host = String(p.host || "127.0.0.1").trim();
-	const port = Number(String(p.port || "3306").trim());
-	if (!Number.isFinite(port) || port <= 0 || port > 65535) throw new DataVoiceError("bad-params", "MySQL 端口不合法: " + String(p.port));
-	return {
-		host,
-		port,
-		user: String(p.user || "root").trim() || "root",
-		password: String(p.password || ""),
-		database: String(p.database || "").trim() || void 0,
-		connectTimeout: 8e3
-	};
-}
-function loadMysql2() {
-	try {
-		return require("mysql2/promise");
-	} catch {
-		try {
-			return createRequire(process.cwd() + "/package.json")("mysql2/promise");
-		} catch {
-			throw new DataVoiceError("mysql-driver-missing", "MySQL 适配器需要 mysql2 驱动（插件目录执行 npm install mysql2）");
-		}
-	}
-}
-function qPart(name, label) {
-	const s = String(name || "");
-	if (!s || s.length > 120 || s === "." || s === ".." || /[\u0000-\u001f;]/.test(s)) throw new DataVoiceError("bad-table", label + " 不合法: " + JSON.stringify(s));
-	return "`" + s.split("`").join("``") + "`";
-}
-function mysqlTableIdent(tableId, defaultDb) {
-	const raw = String(tableId || "").trim();
-	if (!raw) throw new DataVoiceError("bad-table", "空表名");
-	let db = defaultDb || "";
-	let tbl = raw;
-	if (raw.includes(".")) {
-		const parts = raw.split(".");
-		if (parts.length !== 2 || !parts[0] || !parts[1]) throw new DataVoiceError("bad-table", "tableId 应为 table 或 db.table 格式: " + raw);
-		db = parts[0];
-		tbl = parts[1];
-	}
-	if (!db) db = "";
-	return {
-		db,
-		tbl,
-		sql: (db ? qPart(db, "库名") + "." : "") + qPart(tbl, "表名")
-	};
-}
-function mapMysqlType(dataType, columnType) {
-	const dt = String(dataType || "").toLowerCase();
-	const ct = String(columnType || "").toLowerCase();
-	if (dt === "tinyint" && ct.indexOf("tinyint(1)") === 0) return "bool";
-	if ([
-		"tinyint",
-		"smallint",
-		"mediumint",
-		"int",
-		"integer",
-		"bigint",
-		"year"
-	].includes(dt)) return "int";
-	if ([
-		"decimal",
-		"numeric",
-		"float",
-		"double",
-		"real"
-	].includes(dt)) return "float";
-	if ([
-		"date",
-		"datetime",
-		"timestamp",
-		"time"
-	].includes(dt)) return "date";
-	if (dt === "boolean" || dt === "bool") return "bool";
-	return "string";
-}
-async function withMysqlConn(cfg, fn, timeoutMs = 18e3) {
-	const mysql = loadMysql2();
-	const cc = mysqlConnOf(cfg);
-	const conn = await mysql.createConnection({
-		host: cc.host,
-		port: cc.port,
-		user: cc.user,
-		password: cc.password,
-		database: cc.database,
-		connectTimeout: cc.connectTimeout,
-		charset: "utf8mb4",
-		dateStrings: true,
-		supportBigNumbers: true,
-		bigNumberStrings: true,
-		decimalNumbers: false,
-		multipleStatements: false
-	});
-	const timer = setTimeout(() => {
-		try {
-			conn.destroy();
-		} catch {}
-	}, timeoutMs);
-	try {
-		try {
-			await conn.query("SET SESSION TRANSACTION READ ONLY");
-		} catch {}
-		return await fn(conn);
-	} catch (e) {
-		const ex = e;
-		const msg = ex?.sqlMessage || ex?.message || String(e);
-		if (ex?.code === "ECONNREFUSED" || ex?.code === "ETIMEDOUT" || ex?.code === "ENOTFOUND" || String(ex?.code || "").startsWith("PROTOCOL")) throw new DataVoiceError("bad-path", "MySQL 服务器连接失败（" + cc.host + ":" + cc.port + "）：" + msg.slice(0, 120));
-		if (ex?.code === "ER_ACCESS_DENIED_ERROR" || ex?.code === "ER_ACCESS_DENIED_NO_PASSWORD_ERROR" || ex?.code === "ER_DBACCESS_DENIED_ERROR") throw new DataVoiceError("bad-params", "MySQL 用户名/密码认证失败（用户 " + cc.user + "@" + cc.host + "）：" + msg.slice(0, 100));
-		throw new DataVoiceError("bad-params", "MySQL 查询失败：" + msg.slice(0, 160));
-	} finally {
-		clearTimeout(timer);
-		try {
-			await conn.end();
-		} catch {
-			try {
-				conn.destroy();
-			} catch {}
-		}
-	}
-}
-const mysqlAdapter = {
-	kind: "mysql",
-	auth: "connection-params",
-	prerequisites: [],
-	async listTables(cfg) {
-		const db = cfg.params && cfg.params.database ? String(cfg.params.database).trim() : "";
-		return withMysqlConn(cfg, async (conn) => {
-			const sql = db ? "SELECT table_schema, table_name FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND table_schema = ? ORDER BY table_name LIMIT 500" : "SELECT table_schema, table_name FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY table_schema, table_name LIMIT 500";
-			const [rows] = await conn.query(sql, db ? [db] : []);
-			return (Array.isArray(rows) ? rows : []).filter((r) => !SYSTEM_DBS.includes(String(r.TABLE_SCHEMA || r.table_schema || ""))).map((r) => {
-				const sch = String(r.TABLE_SCHEMA || r.table_schema || "");
-				const tn = String(r.TABLE_NAME || r.table_name || "");
-				const tid = db ? tn : sch + "." + tn;
-				return {
-					sourceId: cfg.id,
-					tableId: tid,
-					displayName: tid,
-					tags: db ? [] : [sch]
-				};
-			});
-		});
-	},
-	async describeSchema(cfg, tableId) {
-		const probedAt = (/* @__PURE__ */ new Date()).toISOString();
-		const ident = mysqlTableIdent(tableId, cfg.params && cfg.params.database ? String(cfg.params.database) : "");
-		if (!ident.db) throw new DataVoiceError("bad-table", "查询表需指定 database 参数");
-		return withMysqlConn(cfg, async (conn) => {
-			const [colsRaw] = await conn.query("SELECT column_name, data_type, column_type, is_nullable FROM information_schema.columns WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position", [ident.db, ident.tbl]);
-			const cols = Array.isArray(colsRaw) ? colsRaw : [];
-			let sampleRows = [];
-			try {
-				const [sr] = await conn.query("SELECT * FROM " + ident.sql + " LIMIT 5");
-				sampleRows = Array.isArray(sr) ? sr : [];
-			} catch {
-				sampleRows = [];
-			}
-			return {
-				columns: cols.map((c) => {
-					const name = String(c.COLUMN_NAME || c.column_name || "");
-					const sample = sampleRows.map((r) => r[name]).find((v) => v !== null && v !== void 0);
-					return {
-						name,
-						type: mapMysqlType(String(c.DATA_TYPE || c.data_type || ""), String(c.COLUMN_TYPE || c.column_type || "")),
-						nullable: String(c.IS_NULLABLE || c.is_nullable || "YES") === "YES",
-						...sample !== void 0 ? { sample: String(sample).slice(0, 80) } : {}
-					};
-				}),
-				probedAt
-			};
-		});
-	},
-	async sampleRows(cfg, tableId, n) {
-		if (!Number.isFinite(n) || n <= 0) return [];
-		const limit = Math.min(Math.trunc(n), MAX_ROWS$1);
-		const ident = mysqlTableIdent(tableId, cfg.params && cfg.params.database ? String(cfg.params.database) : "");
-		if (!ident.db) throw new DataVoiceError("bad-table", "查询表需指定 database 参数");
-		return withMysqlConn(cfg, async (conn) => {
-			const [rows] = await conn.query("SELECT * FROM " + ident.sql + " LIMIT " + limit);
-			return Array.isArray(rows) ? rows.map((r) => {
-				const o = {};
-				for (const [k, v] of Object.entries(r)) o[k] = v instanceof Date ? v.toISOString().slice(0, 19).replace("T", " ") : v;
-				return o;
-			}) : [];
-		});
-	}
-};
-/** 原生下推只读 SQL（会话强制 READ ONLY，结果转 lossless JSON）。 */
-async function runMysqlReadOnlyQuery(cfg, sql, maxRows = 500) {
-	const clean = String(sql || "").trim().replace(/;+$/, "");
-	return withMysqlConn(cfg, async (conn) => {
-		const [rows] = await conn.query(clean);
-		return (Array.isArray(rows) ? rows.slice(0, maxRows) : []).map((r) => {
-			const o = {};
-			for (const [k, v] of Object.entries(r)) o[k] = v instanceof Date ? v.toISOString().slice(0, 19).replace("T", " ") : v === void 0 || typeof v === "bigint" ? v === void 0 ? null : Number(v) : v;
-			return o;
-		});
-	});
-}
 // src/adapters/bq.ts
-const execFileP$3 = promisify(execFile);
+const execFileP$4 = promisify(execFile);
 function safeIdent(s, label) {
 	const v = String(s || "").trim();
 	if (!/^[A-Za-z0-9_]+$/.test(v)) throw new DataVoiceError("bad-table", label + " 标识符不合法: " + v.slice(0, 60));
@@ -2712,7 +3020,7 @@ let gcloudProjectCache = null;
 async function gcloudDefaultProject() {
 	if (gcloudProjectCache && Date.now() - gcloudProjectCache.at < 6e4) return gcloudProjectCache.val;
 	try {
-		const { stdout } = await execFileP$3("gcloud", [
+		const { stdout } = await execFileP$4("gcloud", [
 			"config",
 			"get-value",
 			"project"
@@ -2835,7 +3143,7 @@ async function inspectBqAccess() {
 	const activeOptionId = String(settings.bqGoogleOptionId || settings.bqActiveOptionId || "gcloud-adc:default");
 	let accountEmail = "";
 	try {
-		const { stdout } = await execFileP$3("gcloud", [
+		const { stdout } = await execFileP$4("gcloud", [
 			"config",
 			"get-value",
 			"account"
@@ -2852,7 +3160,7 @@ async function inspectBqAccess() {
 		bqReady: true
 	});
 	try {
-		const gdir = path.join(homedir(), ".datavoice", "credentials", "google");
+		const gdir = path.join(getHiddenCredDir(), "google");
 		for (const f of (await (await import("node:fs/promises")).readdir(gdir)).filter((x) => x.endsWith(".json"))) try {
 			const rec = JSON.parse(await (await import("node:fs/promises")).readFile(path.join(gdir, f), "utf8"));
 			if (!rec.refresh_token) continue;
@@ -2915,14 +3223,6 @@ function clearBqCache() {
 		at: 0,
 		list: []
 	};
-}
-function mapBqType(t) {
-	const u = String(t || "").toUpperCase();
-	if (u === "INT64" || u === "INTEGER") return "int";
-	if (u === "FLOAT64" || u === "FLOAT" || u === "NUMERIC" || u === "BIGNUMERIC") return "float";
-	if (u === "BOOL" || u === "BOOLEAN") return "bool";
-	if (u === "DATE" || u === "DATETIME" || u === "TIMESTAMP" || u === "TIME") return "date";
-	return "string";
 }
 function unwrapCell(v) {
 	if (v === null || v === void 0) return null;
@@ -2994,7 +3294,7 @@ async function cliSample(cfg, ds, tbl, limit) {
 	const p = await resolveProjectId(cfg);
 	const n = Math.max(1, Math.min(500, limit));
 	const sql = "SELECT * FROM `" + p + "." + ds + "." + tbl + "` LIMIT " + n;
-	const r = await execFileP$3(cli, [
+	const r = await execFileP$4(cli, [
 		"query",
 		"--project_id=" + p,
 		"--nouse_legacy_sql",
@@ -3099,7 +3399,7 @@ const bqAdapter = {
 		}
 		const cli = findBqCli();
 		if (!cli) throw new DataVoiceError("bq-auth", "BigQuery 暂无可用读取权限。请在上方切换/新增 BQ 账号，或点「一键授权 BigQuery」。");
-		const dsOut = await execFileP$3(cli, [
+		const dsOut = await execFileP$4(cli, [
 			"ls",
 			"--project_id=" + p,
 			"--format=json",
@@ -3113,7 +3413,7 @@ const bqAdapter = {
 		for (const d of Array.isArray(dsList) ? dsList.slice(0, 20) : []) {
 			const ds = safeIdent(d.datasetReference && d.datasetReference.datasetId, "dataset");
 			try {
-				const tOut = await execFileP$3(cli, [
+				const tOut = await execFileP$4(cli, [
 					"ls",
 					"--project_id=" + p,
 					"--format=json",
@@ -3149,7 +3449,7 @@ const bqAdapter = {
 					const vals = rows.map((r) => r[f.name]).filter((v) => v !== null && v !== void 0 && v !== "");
 					return {
 						name: f.name,
-						type: mapBqType(f.type),
+						type: mapColumnType(f.type),
 						nullable: f.mode !== "REQUIRED" || vals.length < rows.length,
 						...vals.length ? { sample: String(vals[0]).slice(0, 80) } : {}
 					};
@@ -3163,7 +3463,7 @@ const bqAdapter = {
 			probedAt
 		};
 		const p = await resolveProjectId(cfg);
-		const { stdout } = await execFileP$3(cli, [
+		const { stdout } = await execFileP$4(cli, [
 			"show",
 			"--format=json",
 			p + ":" + ds + "." + tbl
@@ -3178,7 +3478,7 @@ const bqAdapter = {
 				const vals = rows.map((r) => r[f.name]).filter((v) => v !== null && v !== void 0 && v !== "");
 				return {
 					name: f.name,
-					type: mapBqType(f.type),
+					type: mapColumnType(f.type),
 					nullable: f.mode !== "REQUIRED" || vals.length < rows.length,
 					...vals.length ? { sample: String(vals[0]).slice(0, 80) } : {}
 				};
@@ -3197,6 +3497,185 @@ const bqAdapter = {
 		return cliSample(cfg, ds, tbl, limit);
 	}
 };
+// src/adapters/mysql.ts
+const require = createRequire(import.meta.url);
+const MAX_ROWS$1 = 2e3;
+const SYSTEM_DBS = [
+	"information_schema",
+	"mysql",
+	"performance_schema",
+	"sys"
+];
+function mysqlConnOf(cfg) {
+	const p = cfg.params || {};
+	const host = String(p.host || "127.0.0.1").trim();
+	const port = Number(String(p.port || "3306").trim());
+	if (!Number.isFinite(port) || port <= 0 || port > 65535) throw new DataVoiceError("bad-params", "MySQL 端口不合法: " + String(p.port));
+	return {
+		host,
+		port,
+		user: String(p.user || "root").trim() || "root",
+		password: String(p.password || ""),
+		database: String(p.database || "").trim() || void 0,
+		connectTimeout: 8e3
+	};
+}
+function loadMysql2() {
+	try {
+		return require("mysql2/promise");
+	} catch {
+		try {
+			return createRequire(process.cwd() + "/package.json")("mysql2/promise");
+		} catch {
+			throw new DataVoiceError("mysql-driver-missing", "MySQL 适配器需要 mysql2 驱动（插件目录执行 npm install mysql2）");
+		}
+	}
+}
+function qPart(name, label) {
+	const s = String(name || "");
+	if (!s || s.length > 120 || s === "." || s === ".." || /[\u0000-\u001f;]/.test(s)) throw new DataVoiceError("bad-table", label + " 不合法: " + JSON.stringify(s));
+	return "`" + s.split("`").join("``") + "`";
+}
+function mysqlTableIdent(tableId, defaultDb) {
+	const raw = String(tableId || "").trim();
+	if (!raw) throw new DataVoiceError("bad-table", "空表名");
+	let db = defaultDb || "";
+	let tbl = raw;
+	if (raw.includes(".")) {
+		const parts = raw.split(".");
+		if (parts.length !== 2 || !parts[0] || !parts[1]) throw new DataVoiceError("bad-table", "tableId 应为 table 或 db.table 格式: " + raw);
+		db = parts[0];
+		tbl = parts[1];
+	}
+	if (!db) db = "";
+	return {
+		db,
+		tbl,
+		sql: (db ? qPart(db, "库名") + "." : "") + qPart(tbl, "表名")
+	};
+}
+async function withMysqlConn(cfg, fn, timeoutMs = 18e3) {
+	const mysql = loadMysql2();
+	const cc = mysqlConnOf(cfg);
+	const conn = await mysql.createConnection({
+		host: cc.host,
+		port: cc.port,
+		user: cc.user,
+		password: cc.password,
+		database: cc.database,
+		connectTimeout: cc.connectTimeout,
+		charset: "utf8mb4",
+		dateStrings: true,
+		supportBigNumbers: true,
+		bigNumberStrings: true,
+		decimalNumbers: false,
+		multipleStatements: false
+	});
+	const timer = setTimeout(() => {
+		try {
+			conn.destroy();
+		} catch {}
+	}, timeoutMs);
+	try {
+		try {
+			await conn.query("SET SESSION TRANSACTION READ ONLY");
+		} catch {}
+		return await fn(conn);
+	} catch (e) {
+		const ex = e;
+		const msg = ex?.sqlMessage || ex?.message || String(e);
+		if (ex?.code === "ECONNREFUSED" || ex?.code === "ETIMEDOUT" || ex?.code === "ENOTFOUND" || String(ex?.code || "").startsWith("PROTOCOL")) throw new DataVoiceError("bad-path", "MySQL 服务器连接失败（" + cc.host + ":" + cc.port + "）：" + msg.slice(0, 120));
+		if (ex?.code === "ER_ACCESS_DENIED_ERROR" || ex?.code === "ER_ACCESS_DENIED_NO_PASSWORD_ERROR" || ex?.code === "ER_DBACCESS_DENIED_ERROR") throw new DataVoiceError("bad-params", "MySQL 用户名/密码认证失败（用户 " + cc.user + "@" + cc.host + "）：" + msg.slice(0, 100));
+		throw new DataVoiceError("bad-params", "MySQL 查询失败：" + msg.slice(0, 160));
+	} finally {
+		clearTimeout(timer);
+		try {
+			await conn.end();
+		} catch {
+			try {
+				conn.destroy();
+			} catch {}
+		}
+	}
+}
+const mysqlAdapter = {
+	kind: "mysql",
+	auth: "connection-params",
+	prerequisites: [],
+	async listTables(cfg) {
+		const db = cfg.params && cfg.params.database ? String(cfg.params.database).trim() : "";
+		return withMysqlConn(cfg, async (conn) => {
+			const sql = db ? "SELECT table_schema, table_name FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND table_schema = ? ORDER BY table_name LIMIT 500" : "SELECT table_schema, table_name FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY table_schema, table_name LIMIT 500";
+			const [rows] = await conn.query(sql, db ? [db] : []);
+			return (Array.isArray(rows) ? rows : []).filter((r) => !SYSTEM_DBS.includes(String(r.TABLE_SCHEMA || r.table_schema || ""))).map((r) => {
+				const sch = String(r.TABLE_SCHEMA || r.table_schema || "");
+				const tn = String(r.TABLE_NAME || r.table_name || "");
+				const tid = db ? tn : sch + "." + tn;
+				return {
+					sourceId: cfg.id,
+					tableId: tid,
+					displayName: tid,
+					tags: db ? [] : [sch]
+				};
+			});
+		});
+	},
+	async describeSchema(cfg, tableId) {
+		const probedAt = (/* @__PURE__ */ new Date()).toISOString();
+		const ident = mysqlTableIdent(tableId, cfg.params && cfg.params.database ? String(cfg.params.database) : "");
+		if (!ident.db) throw new DataVoiceError("bad-table", "查询表需指定 database 参数");
+		return withMysqlConn(cfg, async (conn) => {
+			const [colsRaw] = await conn.query("SELECT column_name, data_type, column_type, is_nullable FROM information_schema.columns WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position", [ident.db, ident.tbl]);
+			const cols = Array.isArray(colsRaw) ? colsRaw : [];
+			let sampleRows = [];
+			try {
+				const [sr] = await conn.query("SELECT * FROM " + ident.sql + " LIMIT 5");
+				sampleRows = Array.isArray(sr) ? sr : [];
+			} catch {
+				sampleRows = [];
+			}
+			return {
+				columns: cols.map((c) => {
+					const name = String(c.COLUMN_NAME || c.column_name || "");
+					const sample = sampleRows.map((r) => r[name]).find((v) => v !== null && v !== void 0);
+					return {
+						name,
+						type: mapColumnType(String(c.DATA_TYPE || c.data_type || ""), String(c.COLUMN_TYPE || c.column_type || "")),
+						nullable: String(c.IS_NULLABLE || c.is_nullable || "YES") === "YES",
+						...sample !== void 0 ? { sample: String(sample).slice(0, 80) } : {}
+					};
+				}),
+				probedAt
+			};
+		});
+	},
+	async sampleRows(cfg, tableId, n) {
+		if (!Number.isFinite(n) || n <= 0) return [];
+		const limit = Math.min(Math.trunc(n), MAX_ROWS$1);
+		const ident = mysqlTableIdent(tableId, cfg.params && cfg.params.database ? String(cfg.params.database) : "");
+		if (!ident.db) throw new DataVoiceError("bad-table", "查询表需指定 database 参数");
+		return withMysqlConn(cfg, async (conn) => {
+			const [rows] = await conn.query("SELECT * FROM " + ident.sql + " LIMIT " + limit);
+			return Array.isArray(rows) ? rows.map((r) => {
+				const o = {};
+				for (const [k, v] of Object.entries(r)) o[k] = v instanceof Date ? v.toISOString().slice(0, 19).replace("T", " ") : v;
+				return o;
+			}) : [];
+		});
+	}
+};
+/** 原生下推只读 SQL（会话强制 READ ONLY，结果转 lossless JSON）。 */
+async function runMysqlReadOnlyQuery(cfg, sql, maxRows = 500) {
+	const clean = String(sql || "").trim().replace(/;+$/, "");
+	return withMysqlConn(cfg, async (conn) => {
+		const [rows] = await conn.query(clean);
+		return (Array.isArray(rows) ? rows.slice(0, maxRows) : []).map((r) => {
+			const o = {};
+			for (const [k, v] of Object.entries(r)) o[k] = v instanceof Date ? v.toISOString().slice(0, 19).replace("T", " ") : v === void 0 || typeof v === "bigint" ? v === void 0 ? null : Number(v) : v;
+			return o;
+		});
+	});
+}
 // src/adapters/clickhouse.ts
 const MAX_ROWS = 2e3;
 function chEndpoint(cfg) {
@@ -3240,25 +3719,33 @@ async function chQuery(cfg, sql, maxRows = 1e4) {
 	const j = JSON.parse(text);
 	return Array.isArray(j.data) ? j.data : [];
 }
-function qIdent$1(s) {
+function qIdent(s) {
 	const v = String(s || "");
 	if (!/^[A-Za-z0-9_-]{1,128}$/.test(v)) throw new DataVoiceError("bad-table", "ClickHouse 标识符不合法: " + JSON.stringify(v));
 	return "`" + v.split("`").join("``") + "`";
 }
-function mapChType(t) {
-	const u = String(t || "").replace(/^Nullable\(|\)$/g, "").replace(/^LowCardinality\(|\)$/g, "");
-	if (u === "Bool") return "bool";
-	if (/^(U?Int(8|16|32|64|128|256))$/.test(u)) return "int";
-	if (/^(Float(32|64)|Decimal)/.test(u)) return "float";
-	if (/^Date(Time|32)?/.test(u)) return "date";
-	return "string";
+/** 统一解析并白名单校验 database.table（三处方法共用，杜绝未过 qIdent 就直接拼元数据 SQL）。 */
+function resolveChTable(cfg, tableId) {
+	let db = cfg.params && cfg.params.database ? String(cfg.params.database).trim() : "", tbl = String(tableId || "");
+	if (tbl.includes(".")) {
+		const parts = tbl.split(".");
+		if (parts.length !== 2) throw new DataVoiceError("bad-table", "tableId 格式错误: " + tbl);
+		db = parts[0];
+		tbl = parts[1];
+	}
+	qIdent(db);
+	qIdent(tbl);
+	return {
+		db,
+		tbl
+	};
 }
 const clickhouseAdapter = {
 	kind: "clickhouse",
 	auth: "connection-params",
 	prerequisites: [],
 	async listTables(cfg) {
-		const db = cfg.params && cfg.params.database ? String(cfg.params.database).trim() : "";
+		const db = cfg.params && cfg.params.database ? qIdent(String(cfg.params.database).trim()) && String(cfg.params.database).trim() : "";
 		return (await chQuery(cfg, db ? "SELECT database, name FROM system.tables WHERE database = " + sqlStr(db) + " ORDER BY name LIMIT 1000" : "SELECT database, name FROM system.tables WHERE database NOT IN ('system') ORDER BY database, name LIMIT 2000")).map((r) => {
 			const sch = String(r.database || "");
 			const tn = String(r.name || "");
@@ -3273,23 +3760,16 @@ const clickhouseAdapter = {
 	},
 	async describeSchema(cfg, tableId) {
 		const probedAt = (/* @__PURE__ */ new Date()).toISOString();
-		let db = cfg.params && cfg.params.database ? String(cfg.params.database) : "", tbl = String(tableId || "");
-		if (tbl.includes(".")) {
-			const parts = tbl.split(".");
-			if (parts.length !== 2) throw new DataVoiceError("bad-table", "tableId 格式错误: " + tbl);
-			db = parts[0];
-			tbl = parts[1];
-		}
-		if (!db || !tbl) throw new DataVoiceError("bad-table", "ClickHouse 表查询需指定 database 参数");
+		const { db, tbl } = resolveChTable(cfg, tableId);
 		const rows = await chQuery(cfg, "SELECT name, type FROM system.columns WHERE database = " + sqlStr(db) + " AND table = " + sqlStr(tbl) + " ORDER BY position");
-		const sample = await chQuery(cfg, "SELECT * FROM " + qIdent$1(db) + "." + qIdent$1(tbl) + " LIMIT 5", 10).catch(() => []);
+		const sample = await chQuery(cfg, "SELECT * FROM " + qIdent(db) + "." + qIdent(tbl) + " LIMIT 5", 10).catch(() => []);
 		return {
 			columns: rows.map((x) => {
 				const name = String(x.name);
 				const vals = sample.map((row) => row[name]).filter((v) => v !== null && v !== void 0);
 				return {
 					name,
-					type: mapChType(String(x.type)),
+					type: mapColumnType(String(x.type)),
 					nullable: String(x.type).indexOf("Nullable") === 0,
 					...vals.length ? { sample: String(vals[0]).slice(0, 80) } : {}
 				};
@@ -3300,505 +3780,8 @@ const clickhouseAdapter = {
 	async sampleRows(cfg, tableId, n) {
 		if (!Number.isFinite(n) || n <= 0) return [];
 		const limit = Math.min(Math.trunc(n), MAX_ROWS);
-		let db = cfg.params && cfg.params.database ? String(cfg.params.database) : "", tbl = String(tableId || "");
-		if (tbl.includes(".")) {
-			const parts = tbl.split(".");
-			if (parts.length !== 2) throw new DataVoiceError("bad-table", "tableId 格式错误: " + tbl);
-			db = parts[0];
-			tbl = parts[1];
-		}
-		if (!db || !tbl) throw new DataVoiceError("bad-table", "ClickHouse 表查询需指定 database 参数");
-		return chQuery(cfg, "SELECT * FROM " + qIdent$1(db) + "." + qIdent$1(tbl) + " LIMIT " + limit, limit);
-	}
-};
-// src/probes.ts
-async function probeSource(cfg) {
-	switch (cfg?.kind) {
-		case "demo": {
-			const root = cfg.params?.demoRoot;
-			if (!root) return {
-				ok: true,
-				detail: "内置示例数据（包内 CSV），开箱可用"
-			};
-			return await stat(root).catch(() => null) ? {
-				ok: true,
-				detail: "示例目录存在且可读: " + root
-			} : {
-				ok: false,
-				detail: "demoRoot 不存在或不可读: " + root
-			};
-		}
-		case "local": {
-			const root = cfg.params?.rootPath;
-			if (!root) return {
-				ok: false,
-				detail: "缺 params.rootPath（本地文件夹或文件路径）"
-			};
-			const s = await stat(root).catch(() => null);
-			if (!s) return {
-				ok: false,
-				detail: "rootPath 不存在或不可读: " + root
-			};
-			return {
-				ok: true,
-				detail: (s.isDirectory() ? "目录" : "文件") + "存在且可读: " + root
-			};
-		}
-		case "sqlite": {
-			const dbPath = cfg.params?.dbPath;
-			if (!dbPath) return {
-				ok: false,
-				detail: "缺 params.dbPath（本地 SQLite 文件路径）"
-			};
-			try {
-				new DatabaseSync(dbPath, { readOnly: true }).close();
-				return {
-					ok: true,
-					detail: "只读连接成功: " + dbPath
-				};
-			} catch (error) {
-				return {
-					ok: false,
-					detail: "只读连接失败（文件缺失或不是 SQLite 库）: " + error.message
-				};
-			}
-		}
-		case "pg": try {
-			return {
-				ok: true,
-				detail: "PostgreSQL 连接成功，共 " + (await pgAdapter.listTables(cfg)).length + " 张表"
-			};
-		} catch (error) {
-			return {
-				ok: false,
-				detail: error.message
-			};
-		}
-		case "mysql":
-		case "clickhouse": try {
-			const ts = await (cfg.kind === "mysql" ? mysqlAdapter : clickhouseAdapter).listTables(cfg);
-			return {
-				ok: true,
-				detail: (cfg.kind === "mysql" ? "MySQL/MariaDB" : "ClickHouse") + " 连接成功，共 " + ts.length + " 张表"
-			};
-		} catch (error) {
-			return {
-				ok: false,
-				detail: error.message
-			};
-		}
-		case "bq": try {
-			return {
-				ok: true,
-				detail: "BigQuery 连接成功，共 " + (await bqAdapter.listTables(cfg)).length + " 张表"
-			};
-		} catch (error) {
-			return {
-				ok: false,
-				detail: error.message
-			};
-		}
-		case "lark-base":
-		case "lark-sheet":
-		case "gws-sheet": try {
-			const ts = await (cfg.kind === "lark-base" ? larkBaseAdapter : cfg.kind === "lark-sheet" ? larkSheetAdapter : gwsSheetAdapter).listTables(cfg);
-			return {
-				ok: true,
-				detail: cfg.kind + " 连接成功，共 " + ts.length + " 张表"
-			};
-		} catch (error) {
-			return {
-				ok: false,
-				detail: error.message
-			};
-		}
-		default: return {
-			ok: false,
-			detail: "云源 " + cfg?.kind + " 一期未实现（Plan 2），暂不可用"
-		};
-	}
-}
-// src/adapters/local.ts
-const nodeRequire = createRequire(import.meta.url);
-function xlsxMod() {
-	return nodeRequire("xlsx");
-}
-function sheetVal(v) {
-	if (v instanceof Date) return v.toISOString().slice(0, 10);
-	return v;
-}
-async function readSheetRecords(file) {
-	try {
-		const XLSX = xlsxMod();
-		const wb = XLSX.read(await readFile(file), {
-			type: "buffer",
-			cellDates: true
-		});
-		if (!wb.SheetNames.length) throw new Error("工作簿无工作表");
-		const ws = wb.Sheets[wb.SheetNames[0]];
-		return XLSX.utils.sheet_to_json(ws, {
-			defval: null,
-			raw: true
-		}).map((r) => {
-			const out = {};
-			for (const [k, v] of Object.entries(r)) out[k] = sheetVal(v);
-			return out;
-		});
-	} catch (error) {
-		throw new DataVoiceError("bad-data", "Excel 文件读取失败（非有效 xlsx/xls 或无数据）: " + path.basename(file) + "（" + error.message + "）");
-	}
-}
-const TABLE_EXTS = [
-	"csv",
-	"tsv",
-	"json",
-	"jsonl",
-	"xlsx",
-	"xls"
-];
-const MAX_PROBE_ROWS = 20;
-const MAX_SAMPLE_ROWS$1 = 2e3;
-const RE_INT = /^-?[0-9]+$/;
-const RE_FLOAT = /^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/;
-const RE_DATE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}([ T][0-9]{2}:[0-9]{2}(:[0-9]{2})?)?$/;
-function rootOf(cfg) {
-	const root = cfg?.params?.rootPath;
-	if (typeof root !== "string" || root.trim() === "") throw new DataVoiceError("missing-param", "local 源缺 params.rootPath（文件夹或文件路径）");
-	return root;
-}
-function tableIdOf(relNoExt) {
-	return relNoExt.split(path.sep).join("__");
-}
-function parseDelimited(text, delim) {
-	if (text.charCodeAt(0) === 65279) text = text.slice(1);
-	const rows = [];
-	let cur = [];
-	let field = "";
-	let inQ = false;
-	for (let i = 0; i < text.length; i++) {
-		const ch = text[i];
-		if (inQ) {
-			if (ch === "\"") {
-				if (text[i + 1] === "\"") {
-					field += "\"";
-					i++;
-				} else inQ = false;
-			} else field += ch;
-		} else if (ch === "\"") inQ = true;
-		else if (ch === delim) {
-			cur.push(field);
-			field = "";
-		} else if (ch === "\n") {
-			cur.push(field);
-			rows.push(cur);
-			cur = [];
-			field = "";
-		} else if (ch !== "\r") field += ch;
-	}
-	if (field !== "" || cur.length > 0) {
-		cur.push(field);
-		rows.push(cur);
-	}
-	return rows.filter((r) => !(r.length === 1 && r[0].trim() === ""));
-}
-/** 列类型推断：前 20 行非空值全 int → int；int/float 混合 → float；全 true/false → bool；
-*  全日期字面量 → date；其余 → string（脏值把列降级为 string）。空值集合 → string。 */
-function inferColumnType(values) {
-	const present = values.map((v) => v.trim()).filter((v) => v !== "");
-	if (present.length === 0) return "string";
-	if (present.every((v) => RE_INT.test(v))) return "int";
-	if (present.every((v) => RE_FLOAT.test(v))) return "float";
-	if (present.every((v) => v === "true" || v === "false")) return "bool";
-	if (present.every((v) => RE_DATE.test(v))) return "date";
-	return "string";
-}
-async function resolveTableFile(root, tableId) {
-	const st = await stat(root).catch(() => null);
-	const candidates = [];
-	if (st?.isFile()) candidates.push(root);
-	else if (st?.isDirectory()) {
-		const rel = tableId.split("__").join(path.sep);
-		for (const ext of TABLE_EXTS) candidates.push(path.join(root, rel + "." + ext));
-	}
-	for (const c of candidates) if ((await stat(c).catch(() => null))?.isFile()) return c;
-	throw new DataVoiceError("bad-table", "表未找到: " + tableId);
-}
-function extOf(file) {
-	return path.extname(file).toLowerCase().replace(/^\./, "");
-}
-/** shared：root（目录或文件）→ 表清单。demo 适配器复用（设计：demo = rootPath 指向包内 assets/demo 的 local 特例）。 */
-async function listTablesInRoot(root, cfg) {
-	let st;
-	try {
-		st = await stat(root);
-	} catch {
-		throw new DataVoiceError("bad-path", "rootPath 不存在或不可读: " + root);
-	}
-	const files = [];
-	if (st.isFile()) files.push(root);
-	else if (st.isDirectory()) for (const name of (await readdir(root)).sort()) {
-		const p = path.join(root, name);
-		if ((await stat(p).catch(() => null))?.isFile()) files.push(p);
-	}
-	const refs = [];
-	for (const f of files) {
-		const ext = extOf(f);
-		if (!TABLE_EXTS.includes(ext)) continue;
-		const relNoExt = st.isFile() ? path.basename(f, path.extname(f)) : path.relative(root, f).slice(0, path.relative(root, f).length - path.extname(f).length);
-		refs.push({
-			sourceId: cfg.id,
-			tableId: tableIdOf(relNoExt),
-			displayName: path.basename(f, path.extname(f)),
-			tags: []
-		});
-	}
-	return refs;
-}
-/** shared：root + tableId → 归一化 ColumnSchema（各库 schema 差异在此归一化，设计 §6）。 */
-async function describeTableInRoot(root, cfg, tableId) {
-	const file = await resolveTableFile(root, tableId);
-	const ext = extOf(file);
-	const probedAt = (/* @__PURE__ */ new Date()).toISOString();
-	if (ext === "csv" || ext === "tsv") {
-		const rows = parseDelimited(await readFile(file, "utf8"), ext === "tsv" ? "	" : ",");
-		if (rows.length === 0) throw new DataVoiceError("bad-data", "表为空（无表头）: " + tableId);
-		const header = rows[0].map((h) => h.trim());
-		const probe = rows.slice(1, 21);
-		return {
-			columns: header.map((name, i) => {
-				const values = probe.map((r) => (r[i] ?? "").trim());
-				const nonEmpty = values.filter((v) => v !== "");
-				return {
-					name,
-					type: inferColumnType(values),
-					nullable: values.some((v) => v === ""),
-					...nonEmpty.length > 0 ? { sample: nonEmpty[0] } : {}
-				};
-			}),
-			probedAt
-		};
-	}
-	if (ext === "json") {
-		let data;
-		try {
-			data = JSON.parse(await readFile(file, "utf8"));
-		} catch {
-			throw new DataVoiceError("bad-data", "JSON 解析失败: " + tableId);
-		}
-		if (!Array.isArray(data)) throw new DataVoiceError("bad-data", "JSON 源须为对象数组: " + tableId);
-		const recs = data.slice(0, MAX_PROBE_ROWS).filter((r) => r && typeof r === "object" && !Array.isArray(r));
-		if (recs.length === 0) throw new DataVoiceError("bad-data", "JSON 源为空或无对象记录: " + tableId);
-		return {
-			columns: Object.keys(recs[0]).map((name) => {
-				const values = recs.map((r) => r[name] === void 0 ? "" : String(r[name] ?? "")).filter((v) => v !== "");
-				const nullable = recs.some((r) => r[name] === void 0 || r[name] === null);
-				return {
-					name,
-					type: inferColumnType(values),
-					nullable,
-					...values.length > 0 ? { sample: values[0] } : {}
-				};
-			}),
-			probedAt
-		};
-	}
-	if (ext === "jsonl") {
-		const lines = (await readFile(file, "utf8")).split(/\r?\n/);
-		const recs = [];
-		for (const line of lines) {
-			const t = line.trim();
-			if (!t) continue;
-			if (recs.length >= MAX_PROBE_ROWS) break;
-			try {
-				const parsed = JSON.parse(t);
-				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
-				recs.push(parsed);
-			} catch {
-				throw new DataVoiceError("bad-data", "JSONL 行非法: " + t.slice(0, 60));
-			}
-		}
-		if (recs.length === 0) throw new DataVoiceError("bad-data", "JSONL 源为空: " + tableId);
-		const keys = [];
-		for (const r of recs) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
-		return {
-			columns: keys.map((name) => {
-				const values = recs.map((r) => r[name] === void 0 ? "" : String(r[name] ?? "")).filter((v) => v !== "");
-				const nullable = recs.some((r) => r[name] === void 0 || r[name] === null);
-				return {
-					name,
-					type: inferColumnType(values),
-					nullable,
-					...values.length > 0 ? { sample: values[0] } : {}
-				};
-			}),
-			probedAt
-		};
-	}
-	if (ext === "xlsx" || ext === "xls") {
-		const recs = (await readSheetRecords(file)).slice(0, MAX_PROBE_ROWS);
-		if (recs.length === 0) throw new DataVoiceError("bad-data", "Excel 表为空（无数据行）: " + tableId);
-		const keys = [];
-		for (const r of recs) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
-		return {
-			columns: keys.map((name) => {
-				const values = recs.map((r) => r[name] === void 0 || r[name] === null ? "" : String(r[name])).filter((v) => v !== "");
-				const nullable = recs.some((r) => r[name] === void 0 || r[name] === null || r[name] === "");
-				return {
-					name,
-					type: inferColumnType(values),
-					nullable,
-					...values.length > 0 ? { sample: values[0] } : {}
-				};
-			}),
-			probedAt
-		};
-	}
-	throw new DataVoiceError("bad-table", "不支持的表扩展名: " + ext);
-}
-/** shared：root + tableId → 前 n 行（n 截断；上限 2000；n<=0 空）。CSV/TSV 值保持原样字符串。 */
-async function sampleTableInRoot(root, cfg, tableId, n) {
-	if (!Number.isFinite(n) || n <= 0) return [];
-	const limit = Math.min(Math.trunc(n), MAX_SAMPLE_ROWS$1);
-	const file = await resolveTableFile(root, tableId);
-	const ext = extOf(file);
-	if (ext === "csv" || ext === "tsv") {
-		const rows = parseDelimited(await readFile(file, "utf8"), ext === "tsv" ? "	" : ",");
-		if (rows.length === 0) return [];
-		const header = rows[0].map((h) => h.trim());
-		return rows.slice(1, 1 + limit).map((r) => {
-			const out = {};
-			header.forEach((h, i) => {
-				out[h] = r[i] ?? "";
-			});
-			return out;
-		});
-	}
-	if (ext === "json") {
-		const data = JSON.parse(await readFile(file, "utf8"));
-		if (!Array.isArray(data)) throw new DataVoiceError("bad-data", "JSON 源须为对象数组: " + tableId);
-		return data.filter((r) => r && typeof r === "object").slice(0, limit);
-	}
-	if (ext === "jsonl") {
-		const out = [];
-		for (const line of (await readFile(file, "utf8")).split(/\r?\n/)) {
-			const t = line.trim();
-			if (!t) continue;
-			if (out.length >= limit) break;
-			out.push(JSON.parse(t));
-		}
-		return out;
-	}
-	if (ext === "xlsx" || ext === "xls") return (await readSheetRecords(file)).slice(0, limit);
-	throw new DataVoiceError("bad-table", "不支持的表扩展名: " + ext);
-}
-const localAdapter = {
-	kind: "local",
-	auth: "file-picker",
-	prerequisites: [],
-	listTables: (cfg) => listTablesInRoot(rootOf(cfg), cfg),
-	describeSchema: (cfg, tableId) => describeTableInRoot(rootOf(cfg), cfg, tableId),
-	sampleRows: (cfg, tableId, n) => sampleTableInRoot(rootOf(cfg), cfg, tableId, n)
-};
-// src/adapters/demo.ts
-function demoRoot(cfg) {
-	const custom = cfg?.params?.demoRoot;
-	if (typeof custom === "string" && custom.trim() !== "") return custom;
-	return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "assets", "demo");
-}
-const demoAdapter = {
-	kind: "demo",
-	auth: "none",
-	prerequisites: [],
-	listTables: (cfg) => listTablesInRoot(demoRoot(cfg), cfg),
-	describeSchema: (cfg, tableId) => describeTableInRoot(demoRoot(cfg), cfg, tableId),
-	sampleRows: (cfg, tableId, n) => sampleTableInRoot(demoRoot(cfg), cfg, tableId, n)
-};
-// src/adapters/sqlite.ts
-const MAX_SAMPLE_ROWS = 2e3;
-const TABLE_ID = /^[A-Za-z0-9_.-]+$/;
-function dbPathOf(cfg) {
-	const p = cfg?.params?.dbPath;
-	if (typeof p !== "string" || p.trim() === "") throw new DataVoiceError("missing-param", "sqlite 源缺 params.dbPath（本地 SQLite 文件路径）");
-	return p;
-}
-/** 表名门禁：白名单 + 禁 ..；不过关一律 bad-table（含双引号注入）。 */
-function checkTableId(tableId) {
-	if (typeof tableId !== "string" || !TABLE_ID.test(tableId) || tableId.includes("..")) throw new DataVoiceError("bad-table", "tableId 不在白名单或含逃逸/注入字符: " + JSON.stringify(tableId));
-	return tableId;
-}
-/** SQLite 标识符：双引号包裹，内部双引号翻倍（白名单下不可达，纵深防御）。 */
-function ident(name) {
-	return "\"" + name.split("\"").join("\"\"") + "\"";
-}
-/** 原生下推只读 SQL 查询（readOnly: true 原库连接，不采样截断，结果全部转为 lossless JSON 值）。 */
-function runSqliteReadOnlyQuery(cfg, sql, maxRows = 500) {
-	const clean = String(sql || "").trim().replace(/;+$/, "");
-	return withDb(cfg, (db) => {
-		return db.prepare(clean).all().slice(0, maxRows).map((r) => {
-			const o = {};
-			for (const [k, v] of Object.entries(r)) o[k] = typeof v === "bigint" ? Number(v) : v === void 0 ? null : v;
-			return o;
-		});
-	});
-}
-/** 每次调用开→关一个只读连接（无共享状态；只读打开绝不建库/写库）。 */
-function withDb(cfg, fn) {
-	let db;
-	try {
-		db = new DatabaseSync(dbPathOf(cfg), { readOnly: true });
-	} catch (error) {
-		throw new DataVoiceError("bad-path", "SQLite 库打不开（路径不存在或不可读）: " + dbPathOf(cfg) + "（" + error.message + "）");
-	}
-	try {
-		return fn(db);
-	} finally {
-		db.close();
-	}
-}
-const sqliteAdapter = {
-	kind: "sqlite",
-	auth: "connection-params",
-	prerequisites: [],
-	async listTables(cfg) {
-		return withDb(cfg, (db) => {
-			return db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map((r) => ({
-				sourceId: cfg.id,
-				tableId: String(r.name),
-				displayName: String(r.name),
-				tags: []
-			}));
-		});
-	},
-	async describeSchema(cfg, tableId) {
-		const safe = checkTableId(tableId);
-		return withDb(cfg, (db) => {
-			const info = db.prepare("PRAGMA table_info(" + ident(safe) + ")").all();
-			const probe = db.prepare("SELECT * FROM " + ident(safe) + " LIMIT 5").all();
-			return {
-				columns: info.map((c) => {
-					const sample = probe.map((r) => r[c.name]).find((v) => v !== null && v !== void 0);
-					return {
-						name: c.name,
-						type: c.type !== void 0 && c.type !== "" ? String(c.type) : "string",
-						nullable: c.notnull === 0,
-						...sample !== void 0 && sample !== null ? { sample: String(sample) } : {}
-					};
-				}),
-				probedAt: (/* @__PURE__ */ new Date()).toISOString()
-			};
-		});
-	},
-	async sampleRows(cfg, tableId, n) {
-		if (!Number.isFinite(n) || n <= 0) return [];
-		const safe = checkTableId(tableId);
-		const limit = Math.min(Math.trunc(n), MAX_SAMPLE_ROWS);
-		return withDb(cfg, (db) => {
-			return db.prepare("SELECT * FROM " + ident(safe) + " LIMIT ?").all(limit).map((r) => {
-				const out = {};
-				for (const [k, v] of Object.entries(r)) out[k] = v instanceof Uint8Array ? null : v;
-				return out;
-			});
-		});
+		const { db, tbl } = resolveChTable(cfg, tableId);
+		return chQuery(cfg, "SELECT * FROM " + qIdent(db) + "." + qIdent(tbl) + " LIMIT " + limit, limit);
 	}
 };
 // src/adapters/contract.ts
@@ -3819,56 +3802,105 @@ function getAdapter(kind) {
 	if (!a) throw new DataVoiceError("not-supported", "源类型 " + kind + " 暂未实现（支持 demo/local/sqlite/pg/mysql/clickhouse/bq/lark-base/lark-sheet/gws-sheet）");
 	return a;
 }
-// src/query-tool.ts
-const FORBIDDEN_SQL = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|MERGE|GRANT|REVOKE|COPY)\b/i;
-function assertReadOnlySql(input) {
-	let s = String(input || "").trim();
-	while (s.endsWith(";")) s = s.slice(0, -1).trim();
-	if (!s) throw new DataVoiceError("bad-sql", "SQL 不能为空");
-	if (!/^(SELECT\b|WITH\b)/i.test(s)) throw new DataVoiceError("bad-sql", "仅支持只读 SELECT 或 WITH 查询，禁止写操作");
-	let stripped = "";
-	let inStr = false;
-	for (let i = 0; i < s.length; i++) {
-		const ch = s[i];
-		if (ch === "'") {
-			if (inStr && s[i + 1] === "'") {
-				stripped += "  ";
-				i++;
-				continue;
-			}
-			inStr = !inStr;
-			stripped += " ";
-			continue;
+// src/probes.ts
+const execFileP$3 = promisify(execFile);
+const PREREQ_DOC_URLS = {
+	"lark-cli": "https://github.com/larksuite/cli",
+	"gws": "https://github.com/googleworkspace/cli",
+	"bq": "https://cloud.google.com/bigquery/docs/bq-cli"
+};
+async function checkPrerequisites(kind) {
+	const adapter = getAdapter(kind);
+	const out = [];
+	for (const p of adapter.prerequisites || []) {
+		const bin = p.check ? p.check.split(/\s+/)[0] : p.name;
+		let installed = false;
+		try {
+			await execFileP$3("sh", ["-c", "command -v " + bin.replace(/[^A-Za-z0-9_-]/g, "")], { timeout: 3e3 });
+			installed = true;
+		} catch {
+			installed = false;
 		}
-		stripped += inStr ? " " : ch;
+		const optional = [
+			"pg",
+			"bq",
+			"lark-base",
+			"lark-sheet",
+			"gws-sheet"
+		].includes(kind);
+		out.push({
+			name: p.name,
+			installed,
+			optional,
+			guide: p.guide,
+			...PREREQ_DOC_URLS[p.name] ? { docUrl: PREREQ_DOC_URLS[p.name] } : {}
+		});
 	}
-	if (stripped.includes(";")) throw new DataVoiceError("bad-sql", "禁止包含多条 SQL 语句（分号逃逸）");
-	if (FORBIDDEN_SQL.test(stripped)) throw new DataVoiceError("bad-sql", "检测到非只读 SQL 关键字（仅允许 SELECT/WITH 查询）");
-	return s;
+	return out;
 }
-/** 深度清洗为无损 JSON 值：undefined/NaN/Infinity→null，bigint→number，Date→字符串，循环引用→字符串，确保宿主桥接绝不报 not lossless JSON。 */
-function toLossless(v, depth = 0, seen = /* @__PURE__ */ new WeakSet()) {
-	if (v === void 0 || v === null) return null;
-	if (typeof v === "number") return Number.isFinite(v) ? v : null;
-	if (typeof v === "boolean" || typeof v === "string") return v;
-	if (typeof v === "bigint") return Number(v);
-	if (v instanceof Date) return v.toISOString();
-	if (typeof v !== "object") return String(v);
-	if (seen.has(v)) return "[Circular]";
-	seen.add(v);
-	if (Array.isArray(v)) {
-		const arr = depth < 10 ? v.map((x) => toLossless(x, depth + 1, seen)) : [];
-		seen.delete(v);
-		return arr;
+async function runSourceProbeCheck(cfg) {
+	const res = await probeSource(cfg);
+	const prereqs = await checkPrerequisites(cfg.kind);
+	return {
+		ok: res.ok,
+		detail: res.detail,
+		checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+		prereqs
+	};
+}
+async function probeSource(cfg) {
+	if (!cfg || !cfg.kind) return {
+		ok: false,
+		detail: "缺少数据源类型 kind"
+	};
+	try {
+		if (cfg.kind === "demo" && !cfg.params?.demoRoot) {
+			const tables = await getAdapter("demo").listTables(cfg);
+			return {
+				ok: tables.length > 0,
+				detail: "内置示例数据（包内 CSV）可用，共 " + tables.length + " 张表"
+			};
+		}
+		if (cfg.kind === "local" || cfg.kind === "demo" && cfg.params?.demoRoot) {
+			const root = cfg.kind === "local" ? cfg.params?.rootPath : cfg.params?.demoRoot;
+			if (!root) return {
+				ok: false,
+				detail: "缺路径参数（本地文件夹或文件路径 rootPath）"
+			};
+			const s = await stat(root).catch(() => null);
+			return s ? {
+				ok: true,
+				detail: (s.isDirectory() ? "目录" : "文件") + "存在且可读: " + root
+			} : {
+				ok: false,
+				detail: "路径不存在或不可读: " + root
+			};
+		}
+		if (cfg.kind === "sqlite") {
+			const dbPath = cfg.params?.dbPath;
+			if (!dbPath) return {
+				ok: false,
+				detail: "缺 params.dbPath（本地 SQLite 文件路径）"
+			};
+			new DatabaseSync(dbPath, { readOnly: true }).close();
+			return {
+				ok: true,
+				detail: "SQLite 只读连接成功: " + dbPath
+			};
+		}
+		const tables = await getAdapter(cfg.kind).listTables(cfg);
+		return {
+			ok: true,
+			detail: cfg.kind + " 连接成功，共 " + tables.length + " 张表"
+		};
+	} catch (error) {
+		return {
+			ok: false,
+			detail: error?.message || String(error)
+		};
 	}
-	const o = {};
-	if (depth < 10) for (const [k, val] of Object.entries(v)) o[k] = toLossless(val, depth + 1, seen);
-	seen.delete(v);
-	return o;
 }
-function qIdent(name) {
-	return "\"" + String(name).split("\"").join("\"\"") + "\"";
-}
+// src/query-tool.ts
 function toSqlValue(v) {
 	if (v === null || v === void 0) return null;
 	if (typeof v === "number") return Number.isFinite(v) ? v : null;
@@ -3911,7 +3943,7 @@ async function querySourceData(deps, args) {
 	if (!sourceId) throw new DataVoiceError("bad-params", "sourceId 必填（取自 @ 引用标签的 sourceId 属性）");
 	const cfg = await resolveSource(deps.store, sourceId);
 	const adapter = getAdapter(cfg.kind);
-	const limit = Math.max(1, Math.min(500, Math.trunc(Number(args?.limit) || 50)));
+	const limit = Math.min(500, clampLimit(args?.limit, 50, 500) || 50);
 	const sqlTasks = [];
 	if (Array.isArray(args?.queries) && args.queries.length) args.queries.slice(0, 20).forEach((q, i) => {
 		sqlTasks.push({
@@ -4001,14 +4033,14 @@ async function querySourceData(deps, args) {
 			const cols = Array.from(new Set(rs.flatMap((r) => Object.keys(r || {})))).slice(0, 40);
 			const shortName = tid.includes(".") ? tid.split(".").pop() : tid;
 			const pName = !used.has(shortName) ? shortName : !used.has(tid) ? tid : "t_" + used.size;
-			db.exec("CREATE TABLE " + qIdent(pName) + " (" + (cols.length ? cols.map((c) => qIdent(c)).join(", ") : "__empty TEXT") + ")");
+			db.exec("CREATE TABLE " + quoteIdent(pName) + " (" + (cols.length ? cols.map((c) => quoteIdent(c)).join(", ") : "__empty TEXT") + ")");
 			used.add(pName);
 			if (cols.length) {
-				const stmt = db.prepare("INSERT INTO " + qIdent(pName) + " VALUES (" + cols.map(() => "?").join(",") + ")");
+				const stmt = db.prepare("INSERT INTO " + quoteIdent(pName) + " VALUES (" + cols.map(() => "?").join(",") + ")");
 				for (const r of rs) stmt.run(...cols.map((c) => toSqlValue(r[c])));
 			}
 			if (tid !== pName && !used.has(tid)) try {
-				db.exec("CREATE VIEW " + qIdent(tid) + " AS SELECT * FROM " + qIdent(pName));
+				db.exec("CREATE VIEW " + quoteIdent(tid) + " AS SELECT * FROM " + quoteIdent(pName));
 				used.add(tid);
 			} catch {}
 			loadedNotes.push(tid + "→" + pName + "(" + rows_len(rs) + "行, 列:" + cols.slice(0, 10).join("/") + ")");
@@ -4053,19 +4085,6 @@ async function querySourceData(deps, args) {
 }
 function rows_len(r) {
 	return Array.isArray(r) ? r.length : 0;
-}
-function mdEscape(v) {
-	if (v === null || v === void 0) return "NULL";
-	return (typeof v === "object" ? JSON.stringify(v) : String(v)).split("|").join("\\|").split("\n").join(" ").slice(0, 120);
-}
-function renderMdTable(rows, colsHint) {
-	const cols = colsHint && colsHint.length ? colsHint : Array.from(new Set(rows.flatMap((r) => Object.keys(r || {})))).slice(0, 12);
-	if (!cols.length || !rows.length) return "（无数据行）";
-	return [
-		"| " + cols.join(" | ") + " |",
-		"| " + cols.map(() => "---").join(" | ") + " |",
-		...rows.map((r) => "| " + cols.map((c) => mdEscape(r[c])).join(" | ") + " |")
-	].join("\n");
 }
 function makeQueryTool(deps) {
 	return {
@@ -4140,7 +4159,7 @@ function makeQueryTool(deps) {
 				for (const item of list) {
 					lines.push("");
 					lines.push("### " + item.label + (item.error ? "（执行失败: " + item.error + "）" : "（" + item.rowCount + " 行" + (item.scope === "sample" ? "，样本/限量" : "") + "）"));
-					if (!item.error) lines.push(renderMdTable(item.rows || [], item.columns));
+					if (!item.error) lines.push(renderMarkdownTable(item.rows || [], item.columns));
 				}
 				return [{
 					type: "text",
@@ -4156,56 +4175,103 @@ function makeQueryTool(deps) {
 		}
 	};
 }
-// src/preview-cache.ts
-const cache = /* @__PURE__ */ new Map();
-const MAX_KEYS = 600;
-function sanitizePreviewRows(rows, maxRows = 5) {
-	if (!Array.isArray(rows)) return [];
-	const out = [];
-	for (const r of rows.slice(0, maxRows)) {
-		if (!r || typeof r !== "object") continue;
-		const o = {};
-		for (const [k, v] of Object.entries(r)) if (v === null || v === void 0) o[k] = null;
-		else if (typeof v === "number" || typeof v === "boolean") o[k] = v;
-		else o[k] = String(typeof v === "object" ? JSON.stringify(v) : v).slice(0, 80);
-		out.push(o);
-	}
-	return out;
-}
+// src/source-preview.ts
+const previewCache = /* @__PURE__ */ new Map();
+const MAX_PREVIEW_KEYS = 600;
 function setPreview(sourceId, tableId, rows) {
 	const key = sourceId + "\0" + tableId;
-	if (cache.size >= MAX_KEYS && !cache.has(key)) {
-		const first = cache.keys().next();
-		if (!first.done) cache.delete(first.value);
+	if (previewCache.size >= MAX_PREVIEW_KEYS && !previewCache.has(key)) {
+		const first = previewCache.keys().next();
+		if (!first.done) previewCache.delete(first.value);
 	}
-	cache.set(key, rows);
+	previewCache.set(key, rows);
 }
 function getPreview(sourceId, tableId) {
-	return cache.get(sourceId + "\0" + tableId);
+	return previewCache.get(sourceId + "\0" + tableId);
+}
+function candidatePreviewKey(kind, params) {
+	const sorted = {};
+	for (const k of Object.keys(params || {}).sort()) sorted[k] = params[k];
+	return JSON.stringify({
+		kind,
+		params: sorted
+	});
+}
+async function buildCandidatePreview(kind, params) {
+	const key = candidatePreviewKey(kind, params);
+	const typeLabel = KIND_LABEL[kind] || String(kind);
+	const now = (/* @__PURE__ */ new Date()).toISOString();
+	const cfg = {
+		id: "preview-cand",
+		kind,
+		name: typeLabel,
+		visibility: "personal",
+		owner: "preview",
+		params,
+		createdAt: now
+	};
+	try {
+		const adapter = getAdapter(kind);
+		const refs = await adapter.listTables(cfg);
+		const slice = refs.slice(0, 6);
+		const tables = new Array(slice.length);
+		let cursor = 0;
+		const worker = async () => {
+			while (cursor < slice.length) {
+				const idx = cursor++;
+				const ref = slice[idx];
+				const cleanRows = sanitizePreviewRows(await adapter.sampleRows(cfg, ref.tableId, 5).catch(() => []), 5);
+				const schema = cleanRows.length ? null : await adapter.describeSchema(cfg, ref.tableId).catch(() => null);
+				const columns = cleanRows.length ? colNamesOf(cleanRows) : schema ? schema.columns.map((c) => c.name).slice(0, 24) : [];
+				tables[idx] = {
+					tableId: ref.tableId,
+					displayName: ref.displayName || ref.tableId,
+					columns,
+					sampleRows: cleanRows
+				};
+			}
+		};
+		await Promise.all([
+			worker(),
+			worker(),
+			worker()
+		]);
+		return {
+			key,
+			ok: true,
+			kind,
+			typeLabel,
+			totalTables: refs.length,
+			tables,
+			...refs.length > 6 ? { truncated: true } : {},
+			updatedAt: now
+		};
+	} catch (e) {
+		const ex = e;
+		return {
+			key,
+			ok: false,
+			kind,
+			typeLabel,
+			totalTables: 0,
+			tables: [],
+			error: String(ex?.message || e).slice(0, 260),
+			...ex?.code ? { code: ex.code } : {},
+			updatedAt: now
+		};
+	}
 }
 // src/tools.ts
-/** 懒建档（§13 验收 3）：无档案表 → describeSchema + writeProfile（schemaSnapshot + tags=[]）。 */
 const LIST_TABLES_LIMIT = 200;
 function accessText(kind) {
-	switch (kind) {
-		case "demo": return "adapter:demo（内置示例 CSV）";
-		case "local": return "adapter:local（本地文件/文件夹）";
-		case "sqlite": return "adapter:sqlite（本地文件库，只读）";
-		case "pg": return "adapter:pg（PostgreSQL，只读）";
-		case "mysql": return "adapter:mysql（MySQL/MariaDB，只读）";
-		case "clickhouse": return "adapter:clickhouse（ClickHouse，只读）";
-		case "bq": return "adapter:bq（BigQuery，只读）";
-		case "lark-base": return "adapter:lark-base（飞书多维表格，lark-cli 只读）";
-		case "lark-sheet": return "adapter:lark-sheet（飞书电子表格，lark-cli 只读）";
-		case "gws-sheet": return "adapter:gws-sheet（Google Sheets，gws/公开只读）";
-		default: return "adapter:" + kind;
-	}
+	return "adapter:" + kind + "（" + (KIND_LABEL[kind] || kind) + "，只读）";
 }
 async function findSource(store, sourceId) {
 	const cfg = (await store.listSources()).find((s) => s.id === sourceId);
 	if (!cfg) throw new DataVoiceError("not-found", "数据源未注册: " + sourceId + "（先登记，或用 datavoice_list_sources 看现有源）");
 	return cfg;
 }
+/** 懒建档：无档案表 → describeSchema + writeProfile + 样本缓存。 */
 async function fillPreviewCache(adapter, cfg, tableId) {
 	try {
 		const rows = await adapter.sampleRows(cfg, tableId, 5);
@@ -4234,7 +4300,7 @@ async function ensureProfile(store, tenant, cfg, tableId, displayName) {
 	return doc;
 }
 /** 档案全文渲染：YAML 头键值行 + 正文（「## 标签」小节）。 */
-function renderProfileText(cfg, tableId, doc, body) {
+function renderProfileText(doc, body) {
 	const lines = [];
 	lines.push("# 表档案 " + doc.source + "." + doc.table);
 	lines.push("source: " + doc.source);
@@ -4376,7 +4442,7 @@ function createDataVoiceTools(deps) {
 			const doc = await ensureProfile(store, tenant, cfg, tableId);
 			const file = await store.readProfileFile(tenant, cfg.id, tableId);
 			await deps.sync?.();
-			return renderProfileText(cfg, tableId, doc, file?.body ?? "");
+			return renderProfileText(doc, file?.body ?? "");
 		}
 	};
 	const refreshSchema = {
@@ -4526,6 +4592,7 @@ function createDataVoiceTools(deps) {
 				kind: String(args?.kind ?? ""),
 				params
 			});
+			if (!probe.ok) throw new DataVoiceError("probe-failed", "测试连接未通过，未保存数据源：" + probe.detail);
 			const cfg = await store.addSource({
 				id: String(args?.id ?? "").trim(),
 				kind: String(args?.kind ?? ""),
@@ -4534,10 +4601,15 @@ function createDataVoiceTools(deps) {
 				owner: String(args?.owner ?? "current-user").trim(),
 				params
 			});
+			await store.updateSources((cur) => cur.map((s) => s.id === cfg.id ? {
+				...s,
+				lastProbe: (/* @__PURE__ */ new Date()).toISOString(),
+				probeOk: true
+			} : s));
 			await deps.sync?.();
 			return {
 				id: cfg.id,
-				probeOk: probe.ok,
+				probeOk: true,
 				probeDetail: probe.detail,
 				visibility: cfg.visibility
 			};
@@ -4694,7 +4766,7 @@ function sanitizeParamsForSnapshot(params = {}) {
 	}
 	return out;
 }
-async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResolution = null, feishuSetup = null, probeErrors = {}, candidatePreview = null, credentials = null) {
+async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResolution = null, feishuSetup = null, probeErrors = {}, candidatePreview = null, credentials = null, probeChecks = {}) {
 	const sources = await store.listSources();
 	const tables = await readAllProfiles(store, tenant, sources);
 	return {
@@ -4707,6 +4779,7 @@ async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResoluti
 		linkResolution,
 		feishuSetup,
 		probeErrors,
+		probeChecks,
 		candidatePreview,
 		credentials,
 		sources: sources.map((s) => ({
@@ -4728,8 +4801,8 @@ async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResoluti
 * 工作区绝对路径读取；host cwd≠工作区，2026-12-26 真机实测确认）。best effort。
 * 已知局限 v1：新登记工作区在下一次索引变更（工具调用）时才会补写快照。
 */
-async function writeIndexSnapshots(store, tenant, workspaceRoots = [], dbCandidates = [], linkResolution = null, feishuSetup = null, probeErrors = {}, candidatePreview = null, credentials = null) {
-	const snap = await buildIndexSnapshot(store, tenant, dbCandidates, linkResolution, feishuSetup, probeErrors, candidatePreview, credentials);
+async function writeIndexSnapshots(store, tenant, workspaceRoots = [], dbCandidates = [], linkResolution = null, feishuSetup = null, probeErrors = {}, candidatePreview = null, credentials = null, probeChecks = {}) {
+	const snap = await buildIndexSnapshot(store, tenant, dbCandidates, linkResolution, feishuSetup, probeErrors, candidatePreview, credentials, probeChecks);
 	const body = JSON.stringify(snap, null, 2) + "\n";
 	const targets = [path.join(store.dataDir, "index.json")].concat(workspaceRoots.map((root) => path.join(root, ".datavoice", "index.json")));
 	for (const target of targets) try {
@@ -4744,7 +4817,6 @@ function localUser() {
 	return process.env.USER || process.env.USERNAME || "postgres";
 }
 function pgDirs(dataDir) {
-	os.homedir();
 	const dirs = [];
 	const walkBins = (dir, depth) => {
 		if (depth < 0 || !existsSync(dir)) return;
@@ -4811,8 +4883,19 @@ async function ensureLocalPgCluster(dataDir) {
 	if (!initdb || !pgCtl) return 0;
 	const user = localUser();
 	const pgdata = path.join(dataDir, "pgdata");
+	const readRealPort = () => {
+		try {
+			const pidFile = path.join(pgdata, "postmaster.pid");
+			if (!existsSync(pidFile)) return 0;
+			const lines = readFileSync(pidFile, "utf8").split("\n");
+			const p = Number(String(lines[3] || "").trim());
+			return Number.isFinite(p) && p > 0 ? p : 0;
+		} catch {
+			return 0;
+		}
+	};
 	try {
-		let port = 5432;
+		let freshlyInitialized = false;
 		let running = false;
 		try {
 			await execFileP$2(pgCtl, [
@@ -4825,7 +4908,7 @@ async function ensureLocalPgCluster(dataDir) {
 			running = false;
 		}
 		if (!running) {
-			if (await tcpOpen("127.0.0.1", 5432, 300)) port = 55432;
+			const port = await tcpOpen("127.0.0.1", 5432, 300) ? 55432 : 5432;
 			if (!existsSync(path.join(pgdata, "PG_VERSION"))) {
 				await mkdir(pgdata, { recursive: true });
 				await execFileP$2(initdb, [
@@ -4837,6 +4920,7 @@ async function ensureLocalPgCluster(dataDir) {
 					"--encoding=UTF8",
 					"--locale=C"
 				], { timeout: 9e4 });
+				freshlyInitialized = true;
 			}
 			await mkdir(dataDir, { recursive: true });
 			const logFile = path.join(dataDir, "pg.log");
@@ -4853,11 +4937,9 @@ async function ensureLocalPgCluster(dataDir) {
 				"25"
 			], { timeout: 35e3 });
 		}
-		const marker = path.join(pgdata, ".datavoice-seeded");
-		if (!existsSync(marker)) {
-			await seedSampleDatabases("", user, port);
-			writeFileSync(marker, (/* @__PURE__ */ new Date()).toISOString() + "\n");
-		}
+		const port = readRealPort();
+		if (!port) return 0;
+		if (freshlyInitialized) await seedSampleDatabases(user, port).catch(() => {});
 		return port;
 	} catch (error) {
 		try {
@@ -4866,8 +4948,8 @@ async function ensureLocalPgCluster(dataDir) {
 		return 0;
 	}
 }
-async function seedSampleDatabases(psql, user, port) {
-	const run = (db, sql) => psqlRaw(psql, user, port, db, sql, false);
+async function seedSampleDatabases(user, port) {
+	const run = (db, sql) => psqlRaw("", user, port, db, sql, false);
 	await run("postgres", "CREATE DATABASE sales_dw");
 	await run("sales_dw", `
 CREATE TABLE regions (region_id INT PRIMARY KEY, region_name TEXT, manager TEXT);
@@ -4965,6 +5047,76 @@ async function discoverLocalDatabases(dataDir, workspaceRoots = [], autoStartPg 
 			}
 		} catch {}
 	}
+	for (const port of [
+		3306,
+		3307,
+		13306
+	]) {
+		if (!await tcpOpen("127.0.0.1", port, 250)) continue;
+		for (const u of Array.from(/* @__PURE__ */ new Set([localUser(), "root"]))) try {
+			const ts = await Promise.race([mysqlAdapter.listTables({
+				id: "disc",
+				kind: "mysql",
+				name: "disc",
+				visibility: "personal",
+				owner: u,
+				createdAt: "",
+				params: {
+					host: "127.0.0.1",
+					port: String(port),
+					user: u
+				}
+			}), new Promise((_, rej) => setTimeout(() => rej(/* @__PURE__ */ new Error("timeout")), 2e3))]);
+			const dbs = Array.from(new Set(ts.map((t) => String((t.tags || [])[0] || t.tableId.split(".")[0])).filter(Boolean))).slice(0, 15);
+			for (const db of dbs) {
+				const key = "mysql:127.0.0.1:" + port + "/" + db;
+				out.set(key, {
+					id: key,
+					kind: "mysql",
+					name: db,
+					sub: "本机 MySQL · " + port,
+					params: {
+						host: "127.0.0.1",
+						port: String(port),
+						user: u,
+						database: db
+					}
+				});
+			}
+			break;
+		} catch {}
+	}
+	if (await tcpOpen("127.0.0.1", 8123, 250)) try {
+		const ts = await Promise.race([clickhouseAdapter.listTables({
+			id: "chd",
+			kind: "clickhouse",
+			name: "chd",
+			visibility: "personal",
+			owner: "default",
+			createdAt: "",
+			params: {
+				host: "127.0.0.1",
+				port: "8123",
+				user: "default"
+			}
+		}), new Promise((_, rej) => setTimeout(() => rej(/* @__PURE__ */ new Error("timeout")), 2e3))]);
+		const dbs = Array.from(new Set(ts.map((t) => t.tableId.split(".")[0]).filter(Boolean))).slice(0, 10);
+		for (const db of dbs) {
+			const key = "clickhouse:127.0.0.1:8123/" + db;
+			out.set(key, {
+				id: key,
+				kind: "clickhouse",
+				name: db,
+				sub: "本机 ClickHouse · 8123",
+				params: {
+					host: "127.0.0.1",
+					port: "8123",
+					user: "default",
+					database: db
+				}
+			});
+		}
+	} catch {}
 	return Array.from(out.values());
 }
 // src/feishu-setup.ts
@@ -5395,96 +5547,6 @@ function createFeishuSetup(deps) {
 		getState: () => state
 	};
 }
-// src/source-preview.ts
-var source_preview_exports = /* @__PURE__ */ __exportAll({
-	buildCandidatePreview: () => buildCandidatePreview,
-	candidatePreviewKey: () => candidatePreviewKey
-});
-function candidatePreviewKey(kind, params) {
-	const keys = Object.keys(params || {}).sort();
-	const sorted = {};
-	for (const k of keys) sorted[k] = params[k];
-	return JSON.stringify({
-		kind,
-		params: sorted
-	});
-}
-const TYPE_LABEL = {
-	local: "本地文件 / 文件夹",
-	sqlite: "SQLite 数据库",
-	pg: "PostgreSQL 数据库",
-	"lark-sheet": "飞书电子表格",
-	"lark-base": "飞书多维表格",
-	"gws-sheet": "Google 表格",
-	bq: "BigQuery 数据仓库",
-	mysql: "MySQL / MariaDB 数据库",
-	clickhouse: "ClickHouse 数据库",
-	demo: "示例数据"
-};
-async function buildCandidatePreview(kind, params) {
-	const key = candidatePreviewKey(kind, params);
-	const typeLabel = TYPE_LABEL[kind] || String(kind);
-	const now = (/* @__PURE__ */ new Date()).toISOString();
-	const cfg = {
-		id: "preview-cand",
-		kind,
-		name: typeLabel,
-		visibility: "personal",
-		owner: "preview",
-		params,
-		createdAt: now
-	};
-	try {
-		const adapter = getAdapter(kind);
-		const refs = await adapter.listTables(cfg);
-		const slice = refs.slice(0, 6);
-		const tables = new Array(slice.length);
-		let cur = 0;
-		const worker = async () => {
-			while (cur < slice.length) {
-				const idx = cur++;
-				const ref = slice[idx];
-				const cleanRows = sanitizePreviewRows(await adapter.sampleRows(cfg, ref.tableId, 5).catch(() => []), 5);
-				const schema = cleanRows.length ? null : await adapter.describeSchema(cfg, ref.tableId).catch(() => null);
-				const colNames = cleanRows.length ? Array.from(new Set(cleanRows.flatMap((r) => Object.keys(r)))) : schema ? schema.columns.map((c) => c.name) : [];
-				tables[idx] = {
-					tableId: ref.tableId,
-					displayName: ref.displayName || ref.tableId,
-					columns: colNames.slice(0, 24),
-					sampleRows: cleanRows
-				};
-			}
-		};
-		await Promise.all([
-			worker(),
-			worker(),
-			worker()
-		]);
-		return {
-			key,
-			ok: true,
-			kind,
-			typeLabel,
-			totalTables: refs.length,
-			tables,
-			...refs.length > 6 ? { truncated: true } : {},
-			updatedAt: now
-		};
-	} catch (e) {
-		const ex = e;
-		return {
-			key,
-			ok: false,
-			kind,
-			typeLabel,
-			totalTables: 0,
-			tables: [],
-			error: String(ex?.message || e).slice(0, 260),
-			...ex?.code ? { code: ex.code } : {},
-			updatedAt: now
-		};
-	}
-}
 // src/credential-controller.ts
 const execFileP = promisify(execFile);
 function createCredentialController(deps) {
@@ -5497,6 +5559,7 @@ function createCredentialController(deps) {
 	let pendingResolveUrl = "";
 	let running = false;
 	let pendingAction = null;
+	let gcloudLoginInflight = false;
 	let migratedOnce = false;
 	let lastBqInfo = void 0;
 	let lastBqDatasets;
@@ -5853,6 +5916,41 @@ function createCredentialController(deps) {
 			}
 			return;
 		}
+		if (action === "gcloud-login") {
+			if (gcloudLoginInflight) return;
+			gcloudLoginInflight = true;
+			oauthFlow = {
+				status: "authorizing",
+				purpose: "gcloud",
+				message: "正在打开浏览器执行 gcloud auth login，请完成 Google 账号登录…"
+			};
+			await buildAndPublish();
+			try {
+				await execFileP("gcloud", [
+					"auth",
+					"login",
+					"--update-adc"
+				], { timeout: 18e4 });
+				clearTokenCaches();
+				clearBqCache();
+				oauthFlow = {
+					status: "success",
+					purpose: "gcloud",
+					message: "✓ gcloud 登录成功（ADC 已更新），现在可以直接免授权读取 BigQuery"
+				};
+				await buildAndPublish();
+			} catch (e) {
+				oauthFlow = {
+					status: "error",
+					purpose: "gcloud",
+					message: "gcloud 登录未完成：" + String(e?.message || e).slice(0, 140)
+				};
+				await buildAndPublish();
+			} finally {
+				gcloudLoginInflight = false;
+			}
+			return;
+		}
 		if (action === "start-google-oauth") {
 			if (currentServer) {
 				try {
@@ -5916,7 +6014,7 @@ function createCredentialController(deps) {
 			return;
 		}
 	};
-	const runLoopbackOAuth = async (clientId, clientSecret, label, dir, scopeList, purpose, opts) => {
+	const runLoopbackOAuth = async (clientId, clientSecret, _label, dir, scopeList, purpose, opts) => {
 		const scope = scopeList.join(" ");
 		const stateParam = crypto.randomBytes(16).toString("hex");
 		let redirectUri = "";
@@ -6222,19 +6320,6 @@ function extractDataSourceRefs(text) {
 		refs
 	};
 }
-function mdCell(v) {
-	if (v === null || v === void 0) return "";
-	return (typeof v === "object" ? JSON.stringify(toLossless(v)) : String(v)).split("|").join("\\|").split("\n").join(" ").replace(/\s+/g, " ").slice(0, 80);
-}
-function formatRowsTable(rows) {
-	if (!rows.length) return "（该表暂无数据行）";
-	const cols = Array.from(new Set(rows.flatMap((r) => Object.keys(r)))).slice(0, 20);
-	return [
-		"| " + cols.map(mdCell).join(" | ") + " |",
-		"| " + cols.map(() => "---").join(" | ") + " |",
-		...rows.map((r) => "| " + cols.map((c) => mdCell(r[c])).join(" | ") + " |")
-	].join("\n");
-}
 function targetSummary(cfg) {
 	const p = cfg.params || {};
 	if (cfg.kind === "local") return "本地路径: " + String(p.rootPath || "");
@@ -6244,18 +6329,6 @@ function targetSummary(cfg) {
 	if (p.url) return "在线链接: " + String(p.url);
 	return "";
 }
-const KIND_CN = {
-	demo: "内置示例数据（CSV）",
-	local: "本地文件/文件夹（CSV/Excel/TSV/JSON）",
-	sqlite: "SQLite 数据库",
-	pg: "PostgreSQL 数据库",
-	mysql: "MySQL/MariaDB 数据库",
-	clickhouse: "ClickHouse 数据库",
-	bq: "BigQuery 云数仓",
-	"lark-sheet": "飞书在线电子表格",
-	"lark-base": "飞书多维表格",
-	"gws-sheet": "Google 在线表格"
-};
 /** 由插件后端预读引用源的真实数据样本，生成紧跟用户消息之后的上下文文本（不含任何密码字段）。 */
 async function buildDataSourceContextText(store, refs) {
 	const all = await store.listSources();
@@ -6277,14 +6350,14 @@ async function buildDataSourceContextText(store, refs) {
 		const adapter = getAdapter(cfg.kind);
 		const lines = [];
 		lines.push("## 数据源：" + cfg.name + "（sourceId=" + cfg.id + "）");
-		lines.push("类型: " + (KIND_CN[cfg.kind] || cfg.kind) + "（kind=" + cfg.kind + "）" + (targetSummary(cfg) ? "；" + targetSummary(cfg) : ""));
+		lines.push("类型: " + (KIND_LABEL[cfg.kind] || cfg.kind) + "（kind=" + cfg.kind + "）" + (targetSummary(cfg) ? "；" + targetSummary(cfg) : ""));
 		try {
 			if (r.tableId) {
 				const rows = await adapter.sampleRows(cfg, r.tableId, 80);
 				const cols = Array.from(new Set(rows.flatMap((x) => Object.keys(x || {}))));
 				lines.push("目标表: " + r.tableId + "（列: " + cols.join(", ") + "）");
 				lines.push("以下是插件预读取的真实数据（最多 80 行，返回 " + rows.length + " 行）：");
-				lines.push(formatRowsTable(rows.slice(0, 80)));
+				lines.push(renderMarkdownTable(rows.slice(0, 80)));
 			} else {
 				const refsList = await adapter.listTables(cfg);
 				lines.push("共 " + refsList.length + " 张表。");
@@ -6294,7 +6367,7 @@ async function buildDataSourceContextText(store, refs) {
 					const cols = Array.from(new Set(rows.flatMap((x) => Object.keys(x || {}))));
 					lines.push("");
 					lines.push("### 表 " + t.tableId + "（列: " + cols.join(", ") + "；以下为真实样本 " + rows.length + " 行）");
-					lines.push(formatRowsTable(rows.slice(0, 15)));
+					lines.push(renderMarkdownTable(rows.slice(0, 15)));
 				} catch (e) {
 					lines.push("表 " + t.tableId + " 读取样本失败: " + String(e.message).slice(0, 120));
 				}
@@ -6356,7 +6429,7 @@ async function expandDataSourceInMessages(messages, store) {
 			content: newContent
 		});
 		try {
-			const ctxText = await buildDataSourceContextText(store, pendingRefs);
+			const ctxText = await Promise.race([buildDataSourceContextText(store, pendingRefs), new Promise((resolve) => setTimeout(() => resolve("（数据源预读超时，已跳过自动附加快照；可改用 datavoice_query 按需查询）"), 8e3))]);
 			if (ctxText) out.push({
 				id: globalThis.crypto && typeof globalThis.crypto.randomUUID === "function" ? globalThis.crypto.randomUUID() : "dv-" + Date.now() + "-" + Math.random().toString(16).slice(2),
 				role: "user",
@@ -6374,6 +6447,22 @@ async function expandDataSourceInMessages(messages, store) {
 	return out;
 }
 // src/index.ts
+const rootAlsSnapshot = AsyncLocalStorage.snapshot();
+/** 在干净的 AsyncLocalStorage 作用域中执行派生任务。
+* 背景：面板的 settings.update 在 HMR runExclusive 内执行，配置事件回调与派生 setTimeout 会继承 executing=true 的 ALS 上下文；
+* 回调里若再调 configEditor.edit（内部也走 hmr.runExclusive）就会被拒绝「HMR transactions cannot be nested」。
+* 通过 hmr.executing.run(undefined, fn) 显式清空该作用域，使异步子回调也不携带 HMR 执行标记。
+*/
+function runDetached(ctx, fn) {
+	let als = null;
+	try {
+		const c = ctx;
+		const ex = (c && typeof c.get === "function" ? c.get("hmr") : c?.hmr)?.executing;
+		if (ex && typeof ex.run === "function") als = ex;
+	} catch {}
+	if (als) als.run(void 0, fn);
+	else rootAlsSnapshot(fn);
+}
 const inject = [
 	"tools",
 	"workspaceRegistry",
@@ -6385,18 +6474,7 @@ const Config = z.object({
 	activeTenant: z.string().default("default"),
 	sources: z.array(z.object({
 		id: z.string(),
-		kind: z.union([
-			"demo",
-			"local",
-			"sqlite",
-			"pg",
-			"mysql",
-			"clickhouse",
-			"bq",
-			"lark-base",
-			"lark-sheet",
-			"gws-sheet"
-		]),
+		kind: z.string(),
 		name: z.string(),
 		visibility: z.union(["personal", "shared"]),
 		owner: z.string(),
@@ -6434,36 +6512,44 @@ function plainConfig(config) {
 		sources
 	};
 }
+function storeDataDir(dataDir) {
+	return dataDir && dataDir.trim() ? dataDir : path.join(homedir(), ".datavoice");
+}
+async function writeRegistryFallback(dir, sources) {
+	const { mkdir, writeFile } = await import("node:fs/promises");
+	await mkdir(dir, { recursive: true });
+	await writeFile(path.join(dir, "sources.json"), JSON.stringify({ sources }, null, 2) + "\n", "utf8");
+}
 function apply(ctx, config = {}) {
 	const plain = plainConfig(config);
 	if (!plain.enabled) return () => {};
-	let entryId = void 0;
+	let entryRef = void 0;
 	try {
-		entryId = (ctx.configEditor?.entries?.() ?? []).find((e) => e.id === "include:data-voice" || e.name === "@oh-summy/data-voice");
+		entryRef = (ctx.configEditor?.entries?.() ?? []).find((e) => e?.options?.id === "data-voice" || e?.options?.id === "include:data-voice" || e?.id === "data-voice" || e?.id === "include:data-voice" || e?.name === "@oh-summy/data-voice");
 	} catch {
-		entryId = void 0;
+		entryRef = void 0;
 	}
-	const configEditorReady = !!entryId && typeof ctx.configEditor?.edit === "function";
-	if (!configEditorReady) ctx?.logger?.warn?.("[data-voice] configEditor 不可用——源注册表降级文件模式，面板添加不可用");
-	let seedSources = plain.sources;
-	if (seedSources.length === 0) try {
-		const legacyPath = path.join(plain.dataDir || path.join(homedir(), ".datavoice"), "sources.json");
-		const raw = JSON.parse(readFileSync(legacyPath, "utf8"));
-		const legacy = Array.isArray(raw) ? raw : Array.isArray(raw?.sources) ? raw.sources : [];
-		if (legacy.length > 0) seedSources = legacy;
-	} catch {}
+	const configEditorReady = !!entryRef && typeof ctx?.configEditor?.edit === "function";
+	const localList = plain.sources.map((s) => ({ ...s }));
 	const storeOptions = configEditorReady ? {
-		getSources: () => {
-			const latest = plainConfig(ctx?.fiber?.effectiveConfig || config).sources;
-			return latest.length > 0 ? latest : seedSources;
-		},
+		getSources: () => plainConfig(ctx?.fiber?.effectiveConfig || config).sources,
 		onPersist: async (next) => {
-			await ctx.configEditor.edit(entryId, (current) => ({
-				...current,
-				sources: next
-			}));
+			await new Promise((resolve, reject) => {
+				runDetached(ctx, () => {
+					Promise.resolve(ctx.configEditor.edit(entryRef, (current) => ({
+						...current,
+						sources: next
+					}))).then(() => resolve(), reject);
+				});
+			});
 		}
-	} : void 0;
+	} : {
+		getSources: () => localList,
+		onPersist: async (next) => {
+			localList.splice(0, localList.length, ...next.map((s) => ({ ...s })));
+			await writeRegistryFallback(storeDataDir(plain.dataDir), next);
+		}
+	};
 	const store = new DataVoiceStore(plain.dataDir, storeOptions);
 	try {
 		ctx.dataVoice = {
@@ -6480,6 +6566,7 @@ function apply(ctx, config = {}) {
 	let candidatePreviewState = null;
 	let credentialsState = null;
 	const probeErrors = {};
+	const probeChecks = {};
 	const workspaceRoots = () => {
 		try {
 			return Array.from(new Set((ctx.workspaceRegistry?.list?.() ?? []).map((w) => String(w.path))));
@@ -6491,7 +6578,7 @@ function apply(ctx, config = {}) {
 	const sync = () => {
 		const next = syncChain.then(async () => {
 			if (disposed) return;
-			await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState, probeErrors, candidatePreviewState, credentialsState);
+			await writeIndexSnapshots(store, plain.activeTenant, workspaceRoots(), dbCandidates, linkResolution, feishuSetupState, probeErrors, candidatePreviewState, credentialsState, probeChecks);
 		}).catch(() => {});
 		syncChain = next;
 		return next;
@@ -6523,11 +6610,16 @@ function apply(ctx, config = {}) {
 	sync().catch(() => {});
 	let syncTimer = null;
 	let disposed = false;
-	const readScanNonce = () => {
-		const raw = config?.scanNonce;
-		const v = isVolatile(raw) ? raw.get() : raw;
-		return typeof v === "number" ? v : Number(v || 0);
+	const pendingTimers = /* @__PURE__ */ new Set();
+	const later = (fn, ms) => {
+		const t = setTimeout(() => {
+			pendingTimers.delete(t);
+			runDetached(ctx, fn);
+		}, ms);
+		pendingTimers.add(t);
+		return t;
 	};
+	const readScanNonce = () => Number(readField("scanNonce") || 0);
 	const readField = (key) => {
 		const raw = (ctx?.fiber?.effectiveConfig || config)?.[key];
 		return isVolatile(raw) ? raw.get() : raw;
@@ -6539,13 +6631,30 @@ function apply(ctx, config = {}) {
 	}).catch(() => {});
 	let probingBg = false;
 	const manualInflight = /* @__PURE__ */ new Set();
+	const sidKey = (id) => id;
 	const runManualProbe = async (targetId, tableKey) => {
 		if (disposed) return;
 		const scopeKey = tableKey.includes("||") ? tableKey : targetId;
 		if (!scopeKey || manualInflight.has(scopeKey)) return;
 		manualInflight.add(scopeKey);
 		try {
-			if (tableKey.includes("||")) {
+			if (tableKey === "probe-test") {
+				const cfg = (await store.listSources()).find((s) => s.id === targetId);
+				if (cfg) {
+					const chk = await runSourceProbeCheck(cfg);
+					probeChecks[sidKey(targetId)] = chk;
+					if (chk.ok) delete probeErrors[targetId];
+					else probeErrors[targetId] = {
+						message: chk.detail,
+						at: (/* @__PURE__ */ new Date()).toISOString()
+					};
+					await store.updateSources((cur) => cur.map((s) => s.id === targetId ? {
+						...s,
+						lastProbe: chk.checkedAt,
+						probeOk: chk.ok
+					} : s));
+				}
+			} else if (tableKey.includes("||")) {
 				const parts = tableKey.split("||");
 				const sid = parts[0];
 				const tid = parts.slice(1).join("||");
@@ -6679,7 +6788,7 @@ function apply(ctx, config = {}) {
 		}
 	});
 	let lastCredNonce = Number(readField("credNonce") || 0);
-	const initCredTimer = setTimeout(() => {
+	const initCredTimer = later(() => {
 		credController.handle(JSON.stringify({ action: "refresh" })).catch(() => {});
 	}, 2200);
 	let lastFsNonce = Number(readField("fsNonce") || 0);
@@ -6696,13 +6805,16 @@ function apply(ctx, config = {}) {
 		}
 		if (!spec || !spec.kind || !spec.params) return;
 		const nonceAtStart = Number(readField("previewNonce") || 0);
-		const timeoutP = new Promise((_, rej) => setTimeout(() => rej(/* @__PURE__ */ new Error("预览拉取超时（超过 45 秒），可缩小数据集范围后点「刷新预览」重试")), 45e3));
+		let previewTimer = null;
+		const timeoutP = new Promise((_, rej) => {
+			previewTimer = setTimeout(() => rej(/* @__PURE__ */ new Error("预览拉取超时（超过 45 秒），可缩小数据集范围后点「刷新预览」重试")), 45e3);
+		});
 		let res;
 		try {
 			res = await Promise.race([buildCandidatePreview(spec.kind, spec.params), timeoutP]);
 		} catch (e) {
 			res = {
-				key: (await Promise.resolve().then(() => source_preview_exports)).candidatePreviewKey(spec.kind, spec.params),
+				key: candidatePreviewKey(spec.kind || "", spec.params || {}),
 				ok: false,
 				kind: spec.kind,
 				typeLabel: "数据源",
@@ -6711,6 +6823,8 @@ function apply(ctx, config = {}) {
 				error: String(e?.message || e),
 				updatedAt: (/* @__PURE__ */ new Date()).toISOString()
 			};
+		} finally {
+			if (previewTimer) clearTimeout(previewTimer);
 		}
 		if (nonceAtStart !== Number(readField("previewNonce") || 0)) return;
 		candidatePreviewState = res;
@@ -6744,6 +6858,8 @@ function apply(ctx, config = {}) {
 	};
 	const scheduleSync = (withDiscovery = false) => {
 		if (syncTimer) clearTimeout(syncTimer);
+		for (const t of pendingTimers) clearTimeout(t);
+		pendingTimers.clear();
 		syncTimer = setTimeout(() => {
 			syncTimer = null;
 			sync().then(() => {
@@ -6751,7 +6867,7 @@ function apply(ctx, config = {}) {
 			}).catch(() => {});
 		}, 200);
 	};
-	const initTimer = setTimeout(() => {
+	const initTimer = later(() => {
 		runDiscovery(true);
 	}, 1e3);
 	const bootProbeTimer = setTimeout(() => {
@@ -6783,14 +6899,14 @@ function apply(ctx, config = {}) {
 			if (cN !== lastCredNonce) {
 				lastCredNonce = cN;
 				const cRaw = String(readField("credAction") || "");
-				if (cRaw) setTimeout(() => {
+				if (cRaw) later(() => {
 					credController.handle(cRaw).catch(() => {});
 				}, 80);
 			}
 			const pvN = Number(readField("previewNonce") || 0);
 			if (pvN !== lastPreviewNonce) {
 				lastPreviewNonce = pvN;
-				setTimeout(() => {
+				later(() => {
 					runCandidatePreview().catch(() => {});
 				}, 80);
 			}
@@ -6799,14 +6915,14 @@ function apply(ctx, config = {}) {
 				lastFsNonce = fsN;
 				const act = String(readField("fsAction") || "");
 				const prm = String(readField("fsParam") || "");
-				if (act) setTimeout(() => {
+				if (act) later(() => {
 					fsSetup.handle(act, prm).catch(() => {});
 				}, 80);
 			}
 			const rNonce = Number(readField("resolveNonce") || 0);
 			if (rNonce !== lastResolveNonce) {
 				lastResolveNonce = rNonce;
-				setTimeout(() => {
+				later(() => {
 					runLinkResolve().catch(() => {});
 				}, 150);
 			}
@@ -6820,20 +6936,20 @@ function apply(ctx, config = {}) {
 				const target = String(readField("probeSourceId") || "");
 				const tKey = String(readField("probeTableKey") || "");
 				scheduleSync(false);
-				setTimeout(() => {
+				later(() => {
 					runManualProbe(target, tKey);
 				}, 120);
 				return;
 			}
 			if (scanRequested) {
 				scheduleSync(false);
-				setTimeout(() => {
+				later(() => {
 					runDiscovery(true);
 				}, 300);
 				return;
 			}
 			scheduleSync(false);
-			setTimeout(() => {
+			later(() => {
 				checkNewSourcesBg();
 			}, 400);
 		});
@@ -6856,4 +6972,4 @@ function apply(ctx, config = {}) {
 		} catch {}
 	};
 }
-export { Config, DataVoiceError, DataVoiceStore, apply, assertReadOnlySql, buildCandidatePreview, buildDataSourceContextText, buildIndexSnapshot, candidatePreviewKey, configureCredentials, createCredentialController, createDataVoiceTools, createFeishuSetup, curlJson, demoAdapter, discoverCredentials, discoverLocalDatabases, ensureLocalPgCluster, expandDataSourceInMessages, extractByKeyPath, extractDataSourceRefs, extractFeishuFromObj, extractGoogleFromObj, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseDotenvText, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, querySourceData, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveGoogleAuth, resolveLarkLink, resolveLinkInfo, sanitizeParamsForSnapshot, sanitizePreviewRows, setPreview, sqliteAdapter, toLossless };
+export { Config, DataVoiceError, DataVoiceStore, apply, inject };

@@ -13,57 +13,11 @@ import { getAdapter } from "./adapters/contract.js";
 import { runSqliteReadOnlyQuery } from "./adapters/sqlite.js";
 import { runMysqlReadOnlyQuery } from "./adapters/mysql.js";
 import { runPsql, pgConnOf, parseCsv } from "./adapters/pg.js";
+import { assertReadOnlySql, toLossless, quoteIdent, renderMarkdownTable, clampLimit } from "./sql-util.js";
 
-const FORBIDDEN_SQL = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|MERGE|GRANT|REVOKE|COPY)\b/i;
+export { assertReadOnlySql, toLossless };
 
-export function assertReadOnlySql(input: unknown): string {
-  let s = String(input || "").trim();
-  while (s.endsWith(";")) s = s.slice(0, -1).trim();
-  if (!s) throw new DataVoiceError("bad-sql", "SQL 不能为空");
-  if (!/^(SELECT\b|WITH\b)/i.test(s)) throw new DataVoiceError("bad-sql", "仅支持只读 SELECT 或 WITH 查询，禁止写操作");
-  let stripped = "";
-  let inStr = false;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (ch === "'") {
-      if (inStr && s[i + 1] === "'") { stripped += "  "; i++; continue; }
-      inStr = !inStr; stripped += " "; continue;
-    }
-    stripped += inStr ? " " : ch;
-  }
-  if (stripped.includes(";")) throw new DataVoiceError("bad-sql", "禁止包含多条 SQL 语句（分号逃逸）");
-  if (FORBIDDEN_SQL.test(stripped)) throw new DataVoiceError("bad-sql", "检测到非只读 SQL 关键字（仅允许 SELECT/WITH 查询）");
-  return s;
-}
-
-/** 深度清洗为无损 JSON 值：undefined/NaN/Infinity→null，bigint→number，Date→字符串，循环引用→字符串，确保宿主桥接绝不报 not lossless JSON。 */
-export function toLossless(v: unknown, depth = 0, seen = new WeakSet<object>()): unknown {
-  if (v === undefined || v === null) return null;
-  if (typeof v === "number") return Number.isFinite(v) ? v : null;
-  if (typeof v === "boolean" || typeof v === "string") return v;
-  if (typeof v === "bigint") return Number(v);
-  if (v instanceof Date) return v.toISOString();
-  if (typeof v !== "object") return String(v);
-  if (seen.has(v as object)) return "[Circular]";
-  seen.add(v as object);
-  if (Array.isArray(v)) {
-    const arr = depth < 10 ? v.map((x) => toLossless(x, depth + 1, seen)) : [];
-    seen.delete(v as object);
-    return arr;
-  }
-  const o: Record<string, unknown> = {};
-  if (depth < 10) {
-    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
-      o[k] = toLossless(val, depth + 1, seen);
-    }
-  }
-  seen.delete(v as object);
-  return o;
-}
-
-export function qIdent(name: string): string {
-  return '"' + String(name).split('"').join('""') + '"';
-}
+export interface QueryDeps { store: DataVoiceStore; tenant?: string }
 
 function toSqlValue(v: unknown): string | number | null {
   if (v === null || v === undefined) return null;
@@ -81,7 +35,6 @@ async function resolveSource(store: DataVoiceStore, sourceId: string): Promise<S
   if (!found) throw new DataVoiceError("not-found", "未找到数据源 '" + sourceId + "'，可用 datavoice_list_sources 查看当前可用源");
   return found;
 }
-
 export interface ResultSetItem {
   label: string;
   table?: string;
@@ -126,7 +79,7 @@ export async function querySourceData(deps: { store: DataVoiceStore; tenant?: st
   if (!sourceId) throw new DataVoiceError("bad-params", "sourceId 必填（取自 @ 引用标签的 sourceId 属性）");
   const cfg = await resolveSource(deps.store, sourceId);
   const adapter = getAdapter(cfg.kind);
-  const limit = Math.max(1, Math.min(500, Math.trunc(Number(args?.limit) || 50)));
+  const limit = Math.min(500, clampLimit(args?.limit, 50, 500) || 50);
 
   // 统一收集需要执行的 SQL 列表（queries 数组优先于 sql）
   const sqlTasks: Array<{ label: string; sql: string }> = [];
@@ -195,14 +148,14 @@ export async function querySourceData(deps: { store: DataVoiceStore; tenant?: st
         const cols = Array.from(new Set(rs.flatMap((r) => Object.keys(r || {})))).slice(0, 40);
         const shortName = tid.includes(".") ? tid.split(".").pop()! : tid;
         const pName = !used.has(shortName) ? shortName : (!used.has(tid) ? tid : "t_" + used.size);
-        db.exec("CREATE TABLE " + qIdent(pName) + " (" + (cols.length ? cols.map((c) => qIdent(c)).join(", ") : "__empty TEXT") + ")");
+        db.exec("CREATE TABLE " + quoteIdent(pName) + " (" + (cols.length ? cols.map((c) => quoteIdent(c)).join(", ") : "__empty TEXT") + ")");
         used.add(pName);
         if (cols.length) {
-          const stmt = db.prepare("INSERT INTO " + qIdent(pName) + " VALUES (" + cols.map(() => "?").join(",") + ")");
+          const stmt = db.prepare("INSERT INTO " + quoteIdent(pName) + " VALUES (" + cols.map(() => "?").join(",") + ")");
           for (const r of rs) stmt.run(...cols.map((c) => toSqlValue(r[c])));
         }
         if (tid !== pName && !used.has(tid)) {
-          try { db.exec("CREATE VIEW " + qIdent(tid) + " AS SELECT * FROM " + qIdent(pName)); used.add(tid); } catch { }
+          try { db.exec("CREATE VIEW " + quoteIdent(tid) + " AS SELECT * FROM " + quoteIdent(pName)); used.add(tid); } catch { }
         }
         loadedNotes.push(tid + "→" + pName + "(" + rows_len(rs) + "行, 列:" + cols.slice(0, 10).join("/") + ")");
       } catch (e) {
@@ -227,22 +180,6 @@ export async function querySourceData(deps: { store: DataVoiceStore; tenant?: st
   }
 }
 function rows_len(r: unknown[]): number { return Array.isArray(r) ? r.length : 0; }
-
-function mdEscape(v: unknown): string {
-  if (v === null || v === undefined) return "NULL";
-  const s = typeof v === "object" ? JSON.stringify(v) : String(v);
-  return s.split("|").join("\\|").split("\n").join(" ").slice(0, 120);
-}
-
-function renderMdTable(rows: Array<Record<string, unknown>>, colsHint?: string[]): string {
-  const cols = colsHint && colsHint.length ? colsHint : Array.from(new Set(rows.flatMap((r) => Object.keys(r || {})))).slice(0, 12);
-  if (!cols.length || !rows.length) return "（无数据行）";
-  return [
-    "| " + cols.join(" | ") + " |",
-    "| " + cols.map(() => "---").join(" | ") + " |",
-    ...rows.map((r) => "| " + cols.map((c) => mdEscape(r[c])).join(" | ") + " |"),
-  ].join("\n");
-}
 
 export function makeQueryTool(deps: { store: DataVoiceStore; tenant: string }) {
   return {
@@ -283,7 +220,7 @@ export function makeQueryTool(deps: { store: DataVoiceStore; tenant: string }) {
         for (const item of list) {
           lines.push("");
           lines.push("### " + item.label + (item.error ? "（执行失败: " + item.error + "）" : "（" + item.rowCount + " 行" + (item.scope === "sample" ? "，样本/限量" : "") + "）"));
-          if (!item.error) lines.push(renderMdTable(item.rows || [], item.columns));
+          if (!item.error) lines.push(renderMarkdownTable(item.rows || [], item.columns));
         }
         return [{ type: "text" as const, text: lines.join("\n") }];
       },

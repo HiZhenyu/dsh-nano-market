@@ -4,10 +4,11 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
 import type { ColumnSchema, SourceConfig, SourceKind, TableRef } from "../types.js";
+import { mapColumnType } from "../sql-util.js";
 import { DataVoiceError } from "../types.js";
 import type { DataAdapter } from "./contract.js";
 import { curlJson } from "../http-curl.js";
-import { getGoogleAccessToken, getCredentialsDataDir, loadAuthSettings, readShellEnv, scopeHasBq, tokenScopeText } from "../credentials.js";
+import { getGoogleAccessToken, getCredentialsDataDir, getHiddenCredDir, loadAuthSettings, readShellEnv, scopeHasBq, tokenScopeText } from "../credentials.js";
 
 const execFileP = promisify(execFile);
 const BT = String.fromCharCode(96);
@@ -35,7 +36,7 @@ function safeIdentProject(p: string): string {
   if (!/^[A-Za-z0-9:-]+$/.test(p)) throw new DataVoiceError("bad-params", "项目 ID 格式不正确: " + String(p).slice(0, 60));
   return p;
 }
-export function findBqCli(): string | null {
+function findBqCli(): string | null {
   const cands: string[] = [];
   if (process.env.DATAVOICE_BQ_CLI) cands.push(process.env.DATAVOICE_BQ_CLI);
   for (const d of String(process.env.PATH || "").split(path.delimiter).filter(Boolean)) cands.push(path.join(d, "bq"));
@@ -165,7 +166,7 @@ export async function inspectBqAccess(): Promise<any> {
     accounts.push({ id: "gcloud-adc:default", kind: "gcloud", label: (accountEmail || "gcloud 登录态") + "（gcloud 登录态）", email: accountEmail, bqReady: true });
   }
   try {
-    const gdir = path.join(homedir(), ".datavoice", "credentials", "google");
+    const gdir = path.join(getHiddenCredDir(), "google");
     for (const f of (await (await import("node:fs/promises")).readdir(gdir)).filter((x) => x.endsWith(".json"))) {
       try {
         const rec = JSON.parse(await (await import("node:fs/promises")).readFile(path.join(gdir, f), "utf8"));
@@ -204,14 +205,6 @@ export async function inspectBqAccess(): Promise<any> {
 }
 export function clearBqCache(): void { lastGoodCandIdx = 0; bqProjectsCache = { at: 0, list: [] }; }
 
-function mapBqType(t: string): string {
-  const u = String(t || "").toUpperCase();
-  if (u === "INT64" || u === "INTEGER") return "int";
-  if (u === "FLOAT64" || u === "FLOAT" || u === "NUMERIC" || u === "BIGNUMERIC") return "float";
-  if (u === "BOOL" || u === "BOOLEAN") return "bool";
-  if (u === "DATE" || u === "DATETIME" || u === "TIMESTAMP" || u === "TIME") return "date";
-  return "string";
-}
 
 function unwrapCell(v: unknown): unknown {
   if (v === null || v === undefined) return null;
@@ -365,7 +358,7 @@ export const bqAdapter: DataAdapter = {
       return {
         columns: fields.map((f) => {
           const vals = rows.map((r) => r[f.name]).filter((v) => v !== null && v !== undefined && v !== "");
-          return { name: f.name, type: mapBqType(f.type), nullable: f.mode !== "REQUIRED" || vals.length < rows.length, ...(vals.length ? { sample: String(vals[0]).slice(0, 80) } : {}) };
+          return { name: f.name, type: mapColumnType(f.type), nullable: f.mode !== "REQUIRED" || vals.length < rows.length, ...(vals.length ? { sample: String(vals[0]).slice(0, 80) } : {}) };
         }),
         probedAt,
       };
@@ -380,7 +373,7 @@ export const bqAdapter: DataAdapter = {
     return {
       columns: fields.map((f) => {
         const vals = rows.map((r) => r[f.name]).filter((v) => v !== null && v !== undefined && v !== "");
-        return { name: f.name, type: mapBqType(f.type), nullable: f.mode !== "REQUIRED" || vals.length < rows.length, ...(vals.length ? { sample: String(vals[0]).slice(0, 80) } : {}) };
+        return { name: f.name, type: mapColumnType(f.type), nullable: f.mode !== "REQUIRED" || vals.length < rows.length, ...(vals.length ? { sample: String(vals[0]).slice(0, 80) } : {}) };
       }),
       probedAt,
     };

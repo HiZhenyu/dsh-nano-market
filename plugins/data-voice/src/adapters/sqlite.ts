@@ -1,5 +1,5 @@
 // SQLite 只读适配器（node:sqlite，Node 24 内置，零依赖；设计 §15：本地零引擎，SQL 在源侧执行）。
-// 契约（Plan 1 Task 4 逐字）：
+// 行为契约：
 //   listTables   = SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'
 //   describeSchema = PRAGMA table_info（+ LIMIT 5 采样补 sample）
 //   sampleRows   = 参数化 SELECT * FROM <标识符> LIMIT ?

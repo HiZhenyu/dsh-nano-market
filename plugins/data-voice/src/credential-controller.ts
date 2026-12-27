@@ -1,5 +1,5 @@
 // 凭据动作控制器：处理设置页的 选择/测试/保存/导入文件/一键 Google OAuth，并把脱敏状态写入快照
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -8,7 +8,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import {
   discoverCredentials, loadAuthSettings, saveAuthSettings, saveExternalRef, writeSecretJson,
-  ensureHiddenDir, getHiddenCredDir, getCredentialsDataDir, clearTokenCaches,
+  getHiddenCredDir, getCredentialsDataDir, clearTokenCaches,
   readCredentialFileSync, extractFeishuFromObj, extractGoogleFromObj, getFeishuTenantToken,
   getGoogleAccessToken, resolveFeishuAuth, resolveGoogleAuth, maskSecret, readShellEnv,
   mergeAndSaveMainGoogle, upsertGoogleCredentialByEmail, migrateToSingleGoogleFile, exchangeGoogleCode, GOOGLE_SCOPE_SHEETS, GOOGLE_SCOPE_BQ, MAIN_GOOGLE_ID,
@@ -50,12 +50,12 @@ export function createCredentialController(deps: Deps) {
   let running = false;
   let pendingAction: string | null = null;
 
+  let gcloudLoginInflight = false;
   let migratedOnce = false;
   let lastBqInfo: any = undefined;
   let lastBqDatasets: { projectId: string; datasets: string[]; updatedAt: string } | undefined;
   let lastDiscovery: Awaited<ReturnType<typeof discoverCredentials>> | null = null;
   let bqProbeInflight = false;
-  let lastSnapSent: CredentialSnapshot | null = null;
 
   const emitSnapshot = async () => {
     if (!lastDiscovery) return;
@@ -75,7 +75,6 @@ export function createCredentialController(deps: Deps) {
       ...(lastBqDatasets ? { bqDatasets: lastBqDatasets } : {}),
       ...(oauthFlow.status !== "idle" ? { oauthFlow } : {}),
     };
-    lastSnapSent = snap;
     await deps.publish(snap);
   };
 
@@ -275,6 +274,25 @@ export function createCredentialController(deps: Deps) {
       }
       return;
     }
+    if (action === "gcloud-login") {
+      // T4：触发 gcloud 自带浏览器登录，token 落在 gcloud ADC，插件绝不复制 token
+      if (gcloudLoginInflight) return;
+      gcloudLoginInflight = true;
+      oauthFlow = { status: "authorizing", purpose: "gcloud", message: "正在打开浏览器执行 gcloud auth login，请完成 Google 账号登录…" };
+      await buildAndPublish();
+      try {
+        await execFileP("gcloud", ["auth", "login", "--update-adc"], { timeout: 180000 });
+        clearTokenCaches(); clearBqCache();
+        oauthFlow = { status: "success", purpose: "gcloud", message: "✓ gcloud 登录成功（ADC 已更新），现在可以直接免授权读取 BigQuery" };
+        await buildAndPublish();
+      } catch (e) {
+        oauthFlow = { status: "error", purpose: "gcloud", message: "gcloud 登录未完成：" + String((e as Error)?.message || e).slice(0, 140) };
+        await buildAndPublish();
+      } finally {
+        gcloudLoginInflight = false;
+      }
+      return;
+    }
     if (action === "start-google-oauth") {
       if (currentServer) { try { currentServer.close(); } catch { } currentServer = null; }
       // client_id/secret 来源链：显式参数 → 指定 client 文件 → gws client_secret.json → 环境变量 / rc
@@ -334,7 +352,7 @@ export function createCredentialController(deps: Deps) {
     }
   };
 
-  const runLoopbackOAuth = async (clientId: string, clientSecret: string, label: string, dir: string, scopeList: string[], purpose: string, opts?: { newAccount?: boolean }): Promise<void> => {
+  const runLoopbackOAuth = async (clientId: string, clientSecret: string, _label: string, dir: string, scopeList: string[], purpose: string, opts?: { newAccount?: boolean }): Promise<void> => {
     const scope = scopeList.join(" ");
     const stateParam = crypto.randomBytes(16).toString("hex");
     let redirectUri = "";
