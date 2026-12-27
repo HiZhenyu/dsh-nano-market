@@ -385,7 +385,6 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const updCf = (patch) => setCf((prev) => Object.assign({}, prev, patch));
   const cs = index && index.credentials ? index.credentials : null;
   const settingsTriedRef = React.useRef(false);
-  const [visMenuOpen, setVisMenuOpen] = React.useState(false);
   const [bqPickedTables, setBqPickedTables] = React.useState(null);
   const [dsCache, setDsCache] = React.useState({});
   React.useEffect(() => {
@@ -1766,43 +1765,6 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                     React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "7px", marginBottom: "12px", flexWrap: "wrap" } },
                       React.createElement("span", { style: { fontSize: "15px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, viewSrc.name || viewSrc.id),
                       React.createElement(TagC, { tone: "neutral" }, kindShort(viewSrc.kind)),
-                      React.createElement("span", { style: { position: "relative", display: "inline-flex", marginLeft: "2px" } },
-                        React.createElement("button", {
-                          type: "button",
-                          className: "dv-vis-badge",
-                          title: "归属表示谁能看到这个数据源（个人=仅自己可见；公共=团队共享可见）。点击切换归属。"
-                          ,
-                          onClick: () => setVisMenuOpen(!visMenuOpen),
-                        }, "归属：" + (viewSrc.visibility === "shared" ? "公共" : "个人") + " ▾"),
-                        visMenuOpen ? React.createElement("div", { className: "dv-vis-pop", onClick: (e) => e.stopPropagation() },
-                          React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, marginBottom: "4px", color: "var(--dsw-alias-label-primary)" } }, "设置归属"),
-                          React.createElement("div", { style: { fontSize: "11.5px", lineHeight: 1.6, color: "var(--dsw-alias-label-secondary)", marginBottom: "10px" } }, "个人：仅你自己在列表和 @ 引用里可见。公共：团队内所有人都能查看和使用（不公开你的源密码）。"),
-                          React.createElement("div", { style: { display: "flex", gap: "8px" } },
-                            (() => {
-                              const isPersonal = viewSrc.visibility !== "shared";
-                              const canToPersonal = isPersonal || canChangeVisibility(viewSrc, "personal");
-                              return React.createElement("button", {
-                                type: "button",
-                                className: "dv-vis-pill" + (isPersonal ? " dv-vis-pill-on" : "") + (!isPersonal && !canToPersonal ? " dv-vis-pill-lock" : ""),
-                                title: canToPersonal ? "改为仅自己可见" : "仅添加者本人可将公共改为个人",
-                                disabled: isPersonal || !canToPersonal,
-                                onClick: () => { if (!isPersonal && canToPersonal) { changeSourceVisibility(viewSrc, "personal"); setVisMenuOpen(false); } },
-                              }, isPersonal ? "个人 ✓" : "个人");
-                            })(),
-                            (() => {
-                              const isShared = viewSrc.visibility === "shared";
-                              return React.createElement("button", {
-                                type: "button",
-                                className: "dv-vis-pill" + (isShared ? " dv-vis-pill-on" : ""),
-                                title: isShared ? "当前为公共（所有人可见）" : "点击改为公共，所有人都可以把个人改为公共",
-                                disabled: isShared,
-                                onClick: () => { if (!isShared) { changeSourceVisibility(viewSrc, "shared"); setVisMenuOpen(false); } },
-                              }, isShared ? "公共 ✓" : "公共");
-                            })(),
-                          ),
-                          (!isSelfOwner(viewSrc) && viewSrc.visibility === "shared" ? React.createElement("div", { style: { fontSize: "11px", color: "#d97706", marginTop: "8px" } }, "🔒 这是他人添加的公共源，仅添加者本人可改回个人") : React.createElement("div", { style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)", marginTop: "8px" } }, "个人 → 公共任何人可改；公共 → 个人仅添加者可改")),
-                        ) : null,
-                      ),
                       (viewSrc.tags || []).map((tg) => React.createElement(TagC, { key: tg, tone: "quiet" }, tg)),
                       React.createElement("div", { style: { marginLeft: "auto" } },
                         React.createElement(Btn, { variant: "ghost", size: "sm", disabled: scanningSrc, onClick: () => refreshSourceNow(viewSrc.id) }, scanningSrc ? "刷新中…" : "↻ 刷新表")),
