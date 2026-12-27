@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DataVoice 数说",
+    "description": "数说 · 把数据背后的内容说出来。接入本地文件（CSV/Excel/Parquet）、SQLite/PG/MySQL/ClickHouse、飞书/Google 表格与 BigQuery，@数据源自动附数据快照，只读 SQL 精确取数分析。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

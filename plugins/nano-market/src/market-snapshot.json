@@ -89,6 +89,30 @@
         }
       ],
       "defaultVersion": "0.3.1"
+    },
+    {
+      "name": "@oh-summy/data-voice",
+      "title": {
+        "en": "DataVoice 数说",
+        "zh": "DataVoice 数说"
+      },
+      "description": {
+        "zh": "数说 · 数据分析工作台：接入本地 CSV/Excel/Parquet、SQLite/PG/MySQL/ClickHouse、飞书/Google 表格与 BigQuery，@数据源自动附数据快照与只读 SQL 分析。",
+        "en": "DataVoice — data-analysis workspace: connect local CSV/Excel/Parquet, SQLite/PG/MySQL/ClickHouse, Feishu/Google Sheets and BigQuery; @-reference injects live data context and read-only SQL analytics."
+      },
+      "icon": "https://oh-summy.github.io/dsh-nano-market/icons/data-voice.svg",
+      "versions": [
+        {
+          "version": "0.1.0",
+          "engines": {
+            "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
+          },
+          "install": {
+            "spec": "@oh-summy/data-voice@0.1.0"
+          }
+        }
+      ],
+      "defaultVersion": "0.1.0"
     }
   ]
 }

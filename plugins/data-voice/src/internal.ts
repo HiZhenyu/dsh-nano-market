@@ -1,0 +1,38 @@
+// 内部模块聚合导出（仅用于 lib/internal.mjs 供单测导入，不作为插件公开 API 暴露给宿主）。
+export { DataVoiceStore } from "./store.js";
+export { DataVoiceError } from "./types.js";
+export type { SourceConfig, SourceKind, ColumnSchema, ProfileDoc, Visibility } from "./types.js";
+export { getAdapter } from "./adapters/contract.js";
+export type { DataAdapter } from "./adapters/contract.js";
+export { localAdapter } from "./adapters/local.js";
+export { demoAdapter } from "./adapters/demo.js";
+export { sqliteAdapter, runSqliteReadOnlyQuery } from "./adapters/sqlite.js";
+export { pgAdapter, parseCsv as parsePgCsv, runPsql } from "./adapters/pg.js";
+export { mysqlAdapter, runMysqlReadOnlyQuery } from "./adapters/mysql.js";
+export { clickhouseAdapter } from "./adapters/clickhouse.js";
+export { bqAdapter } from "./adapters/bq.js";
+export { discoverLocalDatabases, ensureLocalPgCluster } from "./db-discovery.js";
+export { curlJson } from "./http-curl.js";
+export {
+  configureCredentials, getHiddenCredDir, discoverCredentials, readShellEnv,
+  parseDotenvText, extractByKeyPath, maskSecret, extractFeishuFromObj, extractGoogleFromObj,
+  getGoogleAccessToken, resolveGoogleAuth, upsertGoogleCredentialByEmail, MAIN_GOOGLE_ID,
+} from "./credentials.js";
+export { createCredentialController } from "./credential-controller.js";
+export type { CredentialSnapshot } from "./credential-controller.js";
+export { createFeishuSetup } from "./feishu-setup.js";
+export type { FeishuSetupState } from "./feishu-setup.js";
+export {
+  resolveLinkInfo, parseDataLink, resolveLarkLink, normalizeLarkValue, matrixToSchema, matrixToRows,
+  larkBaseAdapter, larkSheetAdapter, gwsSheetAdapter,
+} from "./adapters/remote-links.js";
+export { probeSource, checkPrerequisites, runSourceProbeCheck } from "./probes.js";
+export type { ProbeResult } from "./probes.js";
+export {
+  createDataVoiceTools, registerDataVoiceTools, probeSourceTables, refreshSourceTables, refreshTableProfile,
+} from "./tools.js";
+export type { DataVoiceToolDef, DataVoiceToolsDeps } from "./tools.js";
+export { buildCandidatePreview, candidatePreviewKey, setPreview, getPreview, sanitizePreviewRows } from "./source-preview.js";
+export { assertReadOnlySql, querySourceData, toLossless } from "./query-tool.js";
+export { expandDataSourceInMessages, buildDataSourceContextText, extractDataSourceRefs } from "./ref-context.js";
+export { sanitizeParamsForSnapshot, buildIndexSnapshot } from "./snapshot.js";
