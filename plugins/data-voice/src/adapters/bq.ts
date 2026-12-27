@@ -7,7 +7,7 @@ import type { ColumnSchema, SourceConfig, SourceKind, TableRef } from "../types.
 import { DataVoiceError } from "../types.js";
 import type { DataAdapter } from "./contract.js";
 import { curlJson } from "../http-curl.js";
-import { getGoogleAccessToken, getCredentialsDataDir, readShellEnv, scopeHasBq, tokenScopeText } from "../credentials.js";
+import { getGoogleAccessToken, getCredentialsDataDir, loadAuthSettings, readShellEnv, scopeHasBq, tokenScopeText } from "../credentials.js";
 
 const execFileP = promisify(execFile);
 const BT = String.fromCharCode(96);
@@ -24,6 +24,17 @@ function parseBqTableId(tableId: string): { ds: string; tbl: string } {
   return { ds: safeIdent(parts[0], "dataset"), tbl: safeIdent(parts[1], "table") };
 }
 
+async function resolveProjectId(cfg: SourceConfig): Promise<string> {
+  const p = String(cfg.params?.projectId || cfg.params?.project || "").trim();
+  if (p) return safeIdentProject(p);
+  const dp = await defaultProjectId();
+  if (dp) return dp;
+  throw new DataVoiceError("bad-params", "请填写或选择 BigQuery 项目 ID（projectId）");
+}
+function safeIdentProject(p: string): string {
+  if (!/^[A-Za-z0-9:-]+$/.test(p)) throw new DataVoiceError("bad-params", "项目 ID 格式不正确: " + String(p).slice(0, 60));
+  return p;
+}
 export function findBqCli(): string | null {
   const cands: string[] = [];
   if (process.env.DATAVOICE_BQ_CLI) cands.push(process.env.DATAVOICE_BQ_CLI);
@@ -52,35 +63,65 @@ async function defaultProjectId(): Promise<string> {
 }
 
 // 按优先级提供 BigQuery 候选访问令牌：统一 Google OAuth（含 BQ scope）→ gcloud ADC（cloud-platform，BQ 支持）
-async function getBqTokenCandidates(): Promise<Array<{ accessToken: string; sourceLabel: string; scope: string }>> {
-  const out: Array<{ accessToken: string; sourceLabel: string; scope: string }> = [];
+
+interface BqCand { accessToken: string; sourceLabel: string; scope: string }
+
+async function fetchCandByOption(optionId: string, labelHint?: string): Promise<BqCand | null> {
+  try {
+    const dataDir = getCredentialsDataDir();
+    const tk = await getGoogleAccessToken(dataDir, optionId);
+    if (!tk || !tk.accessToken) return null;
+    const sc = tokenScopeText(tk.scope) || (optionId === "gcloud-adc:default" ? "https://www.googleapis.com/auth/cloud-platform" : "");
+    if (sc && !scopeHasBq(sc)) return { accessToken: tk.accessToken, sourceLabel: labelHint || optionId, scope: sc }; // 仍返回（可能实际接口允许），由 HTTP 状态判断
+    return { accessToken: tk.accessToken, sourceLabel: labelHint || optionId, scope: sc };
+  } catch { return null; }
+}
+
+async function getBqTokenCandidates(googleOptionId?: string): Promise<BqCand[]> {
+  const out: BqCand[] = [];
   const dataDir = getCredentialsDataDir();
+  const specified = String(googleOptionId || "").trim();
+  if (specified) {
+    const c = await fetchCandByOption(specified, specified === "gcloud-adc:default" ? "gcloud 登录态" : "Google OAuth 凭据");
+    return c ? [c] : [];
+  }
+  // auto：先看 settings.bqGoogleOptionId
+  try {
+    const st = await loadAuthSettings(dataDir);
+    if (st.bqGoogleOptionId) {
+      const c = await fetchCandByOption(st.bqGoogleOptionId);
+      if (c) out.push(c);
+    }
+  } catch { }
+  if (out.length) return out;
   const [tk, ad] = await Promise.all([
     getGoogleAccessToken(dataDir).catch(() => null),
     getGoogleAccessToken(dataDir, "gcloud-adc:default").catch(() => null),
   ]);
-  const sc1 = tokenScopeText(tk && tk.scope);
-  if (tk && tk.accessToken && (!sc1 || scopeHasBq(sc1))) out.push({ accessToken: tk.accessToken, sourceLabel: "Google 统一授权", scope: sc1 });
   const sc2 = tokenScopeText(ad && ad.scope) || "https://www.googleapis.com/auth/cloud-platform";
-  if (ad && ad.accessToken && scopeHasBq(sc2) && !out.some((x) => x.accessToken === ad.accessToken)) out.push({ accessToken: ad.accessToken, sourceLabel: "gcloud ADC 登录态（免重复认证）", scope: sc2 });
+  if (ad && ad.accessToken && scopeHasBq(sc2)) out.push({ accessToken: ad.accessToken, sourceLabel: "gcloud 登录态（免重复认证）", scope: sc2 });
+  const sc1 = tokenScopeText(tk && tk.scope);
+  if (tk && tk.accessToken && (!sc1 || scopeHasBq(sc1)) && !out.some((x) => x.accessToken === tk.accessToken)) out.push({ accessToken: tk.accessToken, sourceLabel: "Google 授权凭据", scope: sc1 });
   return out;
 }
 
 let lastGoodCandIdx = 0;
-async function bqRestRequest(method: string, pathAndQuery: string, body?: unknown): Promise<any> {
-  const cands = await getBqTokenCandidates();
+async function bqRestRequest(method: string, pathAndQuery: string, body?: unknown, googleOptionId?: string): Promise<any> {
+  const specified = String(googleOptionId || "").trim();
+  const cands = await getBqTokenCandidates(specified || undefined);
   let lastErr: any = null;
-  const order = cands.length > 1 && lastGoodCandIdx === 1 ? [1, 0] : cands.map((_, i) => i);
+  const order = !specified && cands.length > 1 && lastGoodCandIdx === 1 ? [1, 0] : cands.map((_, i) => i);
   for (const idx of order) {
     const c = cands[idx];
     if (!c) continue;
     try {
-      const r = await curlJson(method, "https://bigquery.googleapis.com/bigquery/v2" + pathAndQuery, { headers: { Authorization: "Bearer " + c.accessToken }, ...(body !== undefined ? { body } : {}), timeoutSec: 25 });
+      const r = await curlJson(method, "https://bigquery.googleapis.com/bigquery/v2" + pathAndQuery, { headers: { Authorization: "Bearer " + c.accessToken }, ...(body !== undefined ? { body } : {}), timeoutSec: 20 });
       if (r.status >= 200 && r.status < 300) {
-        lastGoodCandIdx = idx === 1 ? 1 : 0;
+        if (!specified) lastGoodCandIdx = idx === 1 ? 1 : 0;
         return r.data;
       }
-      const msg = String((r.data && r.data.error && r.data.error.message) || "").slice(0, 160);
+      const rawMsg = r.data && r.data.error && (r.data.error.message || r.data.error);
+      const msg = String(typeof rawMsg === "object" ? JSON.stringify(rawMsg) : rawMsg || "").slice(0, 180);
       lastErr = new DataVoiceError(r.status === 401 || r.status === 403 ? "bq-auth" : "bq-api", "BigQuery 接口返回 HTTP " + r.status + (msg ? ": " + msg : ""));
       if (r.status !== 401 && r.status !== 403) throw lastErr;
     } catch (e) {
@@ -88,68 +129,80 @@ async function bqRestRequest(method: string, pathAndQuery: string, body?: unknow
       if (!(e instanceof DataVoiceError && e.code === "http-transport")) throw e;
     }
   }
-  if (lastErr) throw lastErr;
-  throw new DataVoiceError("bq-auth", "BigQuery 暂无可用访问令牌（可复用 gcloud 登录态或点击一键授权 BigQuery）");
-}
-
-async function resolveProjectId(cfg: SourceConfig): Promise<string> {
-  const p = String(cfg.params?.projectId || cfg.params?.project || "").trim();
-  if (p) return safeIdentProject(p);
-  const dp = await defaultProjectId();
-  if (dp) return dp;
-  throw new DataVoiceError("bad-params", "请填写 BigQuery 项目 ID（projectId）");
-}
-function safeIdentProject(p: string): string {
-  if (!/^[A-Za-z0-9:-]+$/.test(p)) throw new DataVoiceError("bad-params", "项目 ID 格式不正确: " + p.slice(0, 60));
-  return p;
-}
-
-export interface BqAccessInfo {
-  readyNow: boolean;
-  authModeLabel: string;
-  defaultProject: string;
-  projects: string[];
-}
-
-let bqProjectsCache: { at: number; list: string[] } = { at: 0, list: [] };
-export async function inspectBqAccess(): Promise<BqAccessInfo> {
-  const dp = await defaultProjectId();
-  let readyNow = false;
-  let authModeLabel = "";
-  const cands = await getBqTokenCandidates();
-  // 用真实 BQ REST 轻量探测（maxResults=1 datasets，走缓存 token 秒回）确认哪个候选直接可用
-  for (const idx of [0, 1]) {
-    const c = cands[idx === 0 ? 0 : 1] || cands[0];
-    if (!c || !c.accessToken) continue;
-    try {
-      const testPath = dp ? ("/projects/" + encodeURIComponent(dp) + "/datasets?maxResults=1") : "/projects/sjsj-385106/datasets?maxResults=1";
-      const r = await curlJson("GET", "https://bigquery.googleapis.com/bigquery/v2" + testPath, { headers: { Authorization: "Bearer " + c.accessToken }, timeoutSec: 8 });
-      if (r.status >= 200 && r.status < 300) { readyNow = true; authModeLabel = c.sourceLabel; break; }
-      if (!dp) continue;
-    } catch { }
+  if (lastErr) {
+    if (lastErr instanceof DataVoiceError && lastErr.code === "bq-auth") {
+      throw new DataVoiceError("bq-auth", specified ? ("当前所选 BQ 账号暂无该资源权限或缺少 BigQuery scope：" + lastErr.message) : ("当前 Google 凭据暂无 BigQuery 权限（" + lastErr.message + "），可切换账号或点「一键授权 BigQuery」"));
+    }
+    throw lastErr;
   }
-  if (!readyNow && findBqCli()) {
-    try {
-      const { stdout } = await execFileP("gcloud", ["auth", "list", "--filter=status:ACTIVE", "--format=value(account)"], { timeout: 8000 });
-      if (String(stdout || "").trim()) { readyNow = true; authModeLabel = "gcloud 已登录账号（bq CLI）"; }
-    } catch { }
+  throw new DataVoiceError("bq-auth", "BigQuery 暂无可用访问令牌（可新增/切换 Google 账号或先执行 gcloud 登录）");
+}
+
+export async function listBqDatasets(projectId: string, googleOptionId?: string): Promise<string[]> {
+  const p = safeIdentProject(String(projectId || "").trim());
+  if (!p) return [];
+  const res = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets?maxResults=200", undefined, googleOptionId);
+  return (Array.isArray(res.datasets) ? res.datasets : []).map((d: any) => String(d.datasetReference && d.datasetReference.datasetId || "")).filter(Boolean);
+}
+
+let bqProjectsCache: { at: number; list: Array<{ projectId: string; name: string }> } = { at: 0, list: [] };
+export async function inspectBqAccess(): Promise<any> {
+  const dp = await defaultProjectId();
+  const dataDir = getCredentialsDataDir();
+  const settings: any = await loadAuthSettings(dataDir).catch(() => ({}));
+  const activeOptionId = String(settings.bqGoogleOptionId || (settings as any).bqActiveOptionId || "gcloud-adc:default");
+  // 获取 gcloud 账号邮箱
+  let accountEmail = "";
+  try {
+    const { stdout } = await execFileP("gcloud", ["config", "get-value", "account"], { timeout: 6000 });
+    const v = String(stdout || "").trim();
+    if (v && v !== "(unset)") accountEmail = v;
+  } catch { }
+
+  // 组装可选身份列表：gcloud 登录态 + 隐藏目录 OAuth 凭据
+  const accounts: Array<{ id: string; kind: string; label: string; email: string; bqReady: boolean }> = [];
+  if (accountEmail || await getGoogleAccessToken(dataDir, "gcloud-adc:default").then((t) => !!t.accessToken).catch(() => false)) {
+    accounts.push({ id: "gcloud-adc:default", kind: "gcloud", label: (accountEmail || "gcloud 登录态") + "（gcloud 登录态）", email: accountEmail, bqReady: true });
   }
-  if (Date.now() - bqProjectsCache.at > 60000) {
-    for (const c of cands) {
+  try {
+    const gdir = path.join(homedir(), ".datavoice", "credentials", "google");
+    for (const f of (await (await import("node:fs/promises")).readdir(gdir)).filter((x) => x.endsWith(".json"))) {
       try {
-        const r = await curlJson("GET", "https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE&pageSize=50", { headers: { Authorization: "Bearer " + c.accessToken }, timeoutSec: 6 });
-        if (r.status >= 200 && r.status < 300 && r.data && Array.isArray(r.data.projects)) {
-          bqProjectsCache = { at: Date.now(), list: r.data.projects.map((p: any) => String(p.projectId || "")).filter(Boolean) };
-          break;
-        }
+        const rec = JSON.parse(await (await import("node:fs/promises")).readFile(path.join(gdir, f), "utf8"));
+        if (!rec.refresh_token) continue;
+        const id = String(rec.id || f.replace(".json", ""));
+        const em = String(rec.email || "").trim();
+        const sc = Array.isArray(rec.scopes) ? rec.scopes.join(" ") : String(rec.scopes || "");
+        accounts.push({ id, kind: "oauth", label: (em || "Google OAuth 账号") + "（OAuth 授权）", email: em, bqReady: scopeHasBq(sc) });
       } catch { }
     }
-  }
-  const projects = Array.from(new Set([dp, ...bqProjectsCache.list].filter(Boolean)));
-  return { readyNow, authModeLabel: authModeLabel || "需授权 BigQuery 读取权限", defaultProject: dp, projects };
-}
+  } catch { }
 
-export function clearBqCache(): void { lastGoodCandIdx = 0; }
+  // 若当前 active 是 OAuth 且 scopes 不含 BQ 则 readyNow=false 触发引导（提示增量授权 BQ，保留原 scope）
+  const activeAcc = accounts.find((a) => a.id === activeOptionId) || accounts[0];
+  const effectiveOptId = activeAcc ? activeAcc.id : "gcloud-adc:default";
+  let readyNow = !!(activeAcc && activeAcc.bqReady);
+  let authModeLabel = activeAcc ? (activeAcc.label + (activeAcc.bqReady ? " · 无需重复认证" : " · 缺 BigQuery scope")) : "";
+  // 探测该项目列表（使用有效凭据）
+  let projects: Array<{ projectId: string; name: string }> = [];
+  if (Date.now() - bqProjectsCache.at < 60000) {
+    projects = bqProjectsCache.list.slice();
+  }
+  const cand = await fetchCandByOption(effectiveOptId, activeAcc ? activeAcc.label : "BQ 账号");
+  if (cand && cand.accessToken) {
+    try {
+      const r = await curlJson("GET", "https://bigquery.googleapis.com/bigquery/v2/projects?maxResults=100", { headers: { Authorization: "Bearer " + cand.accessToken }, timeoutSec: 8 });
+      if (r.status >= 200 && r.status < 300 && r.data && Array.isArray(r.data.projects)) {
+        projects = r.data.projects.map((p: any) => ({ projectId: String((p.projectReference && p.projectReference.projectId) || p.id || ""), name: String(p.friendlyName || p.name || "") })).filter((x: { projectId: string; name: string }) => x.projectId);
+        bqProjectsCache = { at: Date.now(), list: projects };
+        if (!readyNow) { readyNow = true; authModeLabel = (activeAcc ? activeAcc.label : "当前 BQ 账号") + " · 直接可用"; }
+      }
+    } catch { }
+  }
+  if (dp && !projects.some((x) => x.projectId === dp)) projects.unshift({ projectId: dp, name: "默认项目" });
+  return { readyNow, authModeLabel: authModeLabel || "需授权 BigQuery", accountEmail, activeOptionId: effectiveOptId, defaultProject: dp, projects, accounts };
+}
+export function clearBqCache(): void { lastGoodCandIdx = 0; bqProjectsCache = { at: 0, list: [] }; }
 
 function mapBqType(t: string): string {
   const u = String(t || "").toUpperCase();
@@ -173,23 +226,24 @@ function unwrapCell(v: unknown): unknown {
 const tableMetaCache = new Map<string, { at: number; info: any }>();
 const dataSampleCache = new Map<string, { at: number; rows: Record<string, unknown>[]; fields: Array<{ name: string; type: string; mode?: string }> }>();
 
-async function getTableMetaCached(p: string, ds: string, tbl: string): Promise<any> {
-  const ck = p + ":" + ds + "." + tbl;
+async function getTableMetaCached(p: string, ds: string, tbl: string, optId?: string): Promise<any> {
+  const ck = p + ":" + ds + "." + tbl + ":" + (optId || "auto");
   const hit = tableMetaCache.get(ck);
   if (hit && Date.now() - hit.at < 60000) return hit.info;
-  const info = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets/" + ds + "/tables/" + tbl);
+  const info = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets/" + ds + "/tables/" + tbl, undefined, optId);
   tableMetaCache.set(ck, { at: Date.now(), info });
   return info;
 }
 
 async function restSample(cfg: SourceConfig, ds: string, tbl: string, limit: number): Promise<{ rows: Record<string, unknown>[]; fields: Array<{ name: string; type: string; mode?: string }> }> {
   const p = await resolveProjectId(cfg);
-  const ck = p + ":" + ds + "." + tbl + ":" + limit;
+  const optId = cfg.params && (cfg.params.googleOptionId || cfg.params.bqOptionId) ? String(cfg.params.googleOptionId || cfg.params.bqOptionId) : undefined;
+  const ck = p + ":" + ds + "." + tbl + ":" + limit + ":" + (optId || "auto");
   const hit = dataSampleCache.get(ck);
   if (hit && Date.now() - hit.at < 10000) return { rows: hit.rows, fields: hit.fields };
-  const info = await getTableMetaCached(p, ds, tbl);
+  const info = await getTableMetaCached(p, ds, tbl, optId);
   const fields: Array<{ name: string; type: string; mode?: string }> = (info.schema && Array.isArray(info.schema.fields) ? info.schema.fields : []).map((f: any) => ({ name: String(f.name), type: String(f.type || "STRING"), mode: f.mode as string | undefined }));
-  const d = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets/" + ds + "/tables/" + tbl + "/data?maxResults=" + limit);
+  const d = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets/" + ds + "/tables/" + tbl + "/data?maxResults=" + limit, undefined, optId);
   const rawRows = Array.isArray(d.rows) ? d.rows : [];
   const rows = rawRows.map((r: any) => {
     const o: Record<string, unknown> = {};
@@ -202,7 +256,8 @@ async function restSample(cfg: SourceConfig, ds: string, tbl: string, limit: num
 
 async function describeOnlySchema(cfg: SourceConfig, ds: string, tbl: string): Promise<Array<{ name: string; type: string; mode?: string }>> {
   const p = await resolveProjectId(cfg);
-  const info = await getTableMetaCached(p, ds, tbl);
+  const optId = cfg.params && (cfg.params.googleOptionId || cfg.params.bqOptionId) ? String(cfg.params.googleOptionId || cfg.params.bqOptionId) : undefined;
+  const info = await getTableMetaCached(p, ds, tbl, optId);
   return (info.schema && Array.isArray(info.schema.fields) ? info.schema.fields : []).map((f: any) => ({ name: String(f.name), type: String(f.type || "STRING"), mode: f.mode as string | undefined }));
 }
 
@@ -223,54 +278,82 @@ export const bqAdapter: DataAdapter = {
   prerequisites: [],
   async listTables(cfg: SourceConfig): Promise<TableRef[]> {
     const p = await resolveProjectId(cfg);
+    const optId = cfg.params && (cfg.params.googleOptionId || cfg.params.bqOptionId) ? String(cfg.params.googleOptionId || cfg.params.bqOptionId) : undefined;
     const dsFilter = cfg.params && cfg.params.dataset ? safeIdent(cfg.params.dataset, "dataset") : "";
-    try {
-      const dsResp = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets?maxResults=200");
-      const dss: string[] = (Array.isArray(dsResp.datasets) ? dsResp.datasets : []).map((d: any) => safeIdent(d.datasetReference.datasetId, "dataset"));
-      const targets = (dsFilter ? dss.filter((d) => d === dsFilter) : dss).slice(0, 40);
+    // 1) 显式勾选表名白名单（tables 支持 JSON 数组字符串或逗号分隔）
+    const rawTables = cfg.params && cfg.params.tables ? String(cfg.params.tables).trim() : "";
+    if (rawTables) {
+      let list: string[] = [];
+      try { const j = JSON.parse(rawTables); if (Array.isArray(j)) list = j.map(String); } catch { list = rawTables.split(",").map((s) => s.trim()).filter(Boolean); }
       const out: TableRef[] = [];
-      // 并发 6 拉各数据集的表（最多 300 张供列表，probes 建档另有上限）
+      for (const item of list) {
+        const s = String(item || "").trim();
+        if (!s) continue;
+        const tid = s.includes(".") ? safeIdent(s.split(".")[0], "dataset") + "." + safeIdent(s.split(".")[1], "table") : (dsFilter ? dsFilter + "." + safeIdent(s, "table") : safeIdent(s, "table"));
+        const dsName = tid.includes(".") ? tid.split(".")[0] : "";
+        out.push({ sourceId: cfg.id, tableId: tid, displayName: tid, tags: dsName && !dsFilter ? [dsName] : [] });
+      }
+      return out;
+    }
+    // 2) 指定单个 dataset 时直接只拉该数据集的表（1 次请求，2~3 秒），不再全项目遍历
+    if (dsFilter) {
+      try {
+        const tr = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets/" + dsFilter + "/tables?maxResults=1000", undefined, optId);
+        const out: TableRef[] = [];
+        for (const t of (Array.isArray(tr.tables) ? tr.tables : [])) {
+          const type = String(t.type || "TABLE");
+          if (type !== "TABLE" && type !== "VIEW" && type !== "MATERIALIZED_VIEW") continue;
+          const tid = safeIdent(t.tableReference.tableId, "table");
+          out.push({ sourceId: cfg.id, tableId: dsFilter + "." + tid, displayName: dsFilter + "." + tid, tags: [] });
+        }
+        return out;
+      } catch (e) {
+        if (optId) throw e; // 指定身份时明确报权限错
+      }
+    }
+    // 3) 未指定 dataset（全项目）：列出项目所有数据集并并发拉表
+    try {
+      const dsResp = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets?maxResults=200", undefined, optId);
+      const dss: string[] = (Array.isArray(dsResp.datasets) ? dsResp.datasets : []).map((d: any) => safeIdent(d.datasetReference.datasetId, "dataset"));
+      const targets = dss.slice(0, 40);
+      const out: TableRef[] = [];
       let cursor = 0;
       const worker = async () => {
         while (cursor < targets.length && out.length < 300) {
           const ds = targets[cursor++];
           try {
-            const tr = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets/" + ds + "/tables?maxResults=1000");
+            const tr = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets/" + ds + "/tables?maxResults=1000", undefined, optId);
             for (const t of (Array.isArray(tr.tables) ? tr.tables : [])) {
               const type = String(t.type || "TABLE");
               if (type !== "TABLE" && type !== "VIEW" && type !== "MATERIALIZED_VIEW") continue;
               const tid = safeIdent(t.tableReference.tableId, "table");
-              out.push({ sourceId: cfg.id, tableId: ds + "." + tid, displayName: ds + "." + tid, tags: dsFilter ? [] : [ds] });
+              out.push({ sourceId: cfg.id, tableId: ds + "." + tid, displayName: ds + "." + tid, tags: [ds] });
             }
-          } catch { /* 单个数据集无权限跳过，不影响其它数据集 */ }
+          } catch { }
         }
       };
       await Promise.all([worker(), worker(), worker(), worker(), worker(), worker()]);
-      if (out.length) return out;
+      if (out.length || !optId) { if (out.length) return out; }
     } catch (e) {
-      if (e instanceof DataVoiceError && e.code === "bq-auth") {
-        // REST token 无权限时先尝试 bq CLI（用户已登录 gcloud 时可直接用）
-      } else if (!(e instanceof DataVoiceError && e.code === "http-transport")) throw e;
+      if (optId) throw e;
     }
     const cli = findBqCli();
-    if (!cli) throw new DataVoiceError("bq-auth", "BigQuery 暂无可用读取权限。请在右侧点击「一键授权 BigQuery」完成一次 Google 授权，或先执行 gcloud auth application-default login 登录。");
+    if (!cli) throw new DataVoiceError("bq-auth", "BigQuery 暂无可用读取权限。请在上方切换/新增 BQ 账号，或点「一键授权 BigQuery」。");
     const dsOut = await execFileP(cli, ["ls", "--project_id=" + p, "--format=json", "--max_results=40"], { timeout: 60000, maxBuffer: 16 * 1024 * 1024 });
     const dsList = JSON.parse(dsOut.stdout || "[]");
     const out: TableRef[] = [];
     for (const d of (Array.isArray(dsList) ? dsList.slice(0, 20) : [])) {
       const ds = safeIdent(d.datasetReference && d.datasetReference.datasetId, "dataset");
-      if (dsFilter && ds !== dsFilter) continue;
       try {
         const tOut = await execFileP(cli, ["ls", "--project_id=" + p, "--format=json", "--max_results=200", ds], { timeout: 60000, maxBuffer: 16 * 1024 * 1024 });
         const tList = JSON.parse(tOut.stdout || "[]");
         for (const t of (Array.isArray(tList) ? tList : [])) {
           const tid = safeIdent(t.tableReference && t.tableReference.tableId, "table");
-          out.push({ sourceId: cfg.id, tableId: ds + "." + tid, displayName: ds + "." + tid, tags: dsFilter ? [] : [ds] });
+          out.push({ sourceId: cfg.id, tableId: ds + "." + tid, displayName: ds + "." + tid, tags: [ds] });
         }
       } catch { }
       if (out.length >= 300) break;
     }
-    if (!out.length && dsFilter) return [];
     return out;
   },
   async describeSchema(cfg: SourceConfig, tableId: string): Promise<ColumnSchema> {

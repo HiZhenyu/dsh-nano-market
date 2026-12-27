@@ -108,6 +108,56 @@ export async function migrateToSingleGoogleFile(dataDir?: string): Promise<void>
   } catch { }
 }
 
+
+/** 为 BigQuery 等场景按 Google 邮箱保存/更新 OAuth 凭据：同一邮箱原地更新已有文件；新邮箱才新建 gacc-<hex>.json（互不覆盖） */
+export async function upsertGoogleCredentialByEmail(
+  dataDir: string | undefined,
+  email: string,
+  patch: Record<string, unknown>,
+): Promise<{ id: string; createdNew: boolean }> {
+  const hiddenDir = await ensureHiddenDir(dataDir);
+  const gdir = path.join(hiddenDir, "google");
+  const em = String(email || "").trim().toLowerCase();
+  let foundId = "";
+  try {
+    const files = (await readdir(gdir)).filter((f) => f.endsWith(".json"));
+    for (const f of files) {
+      try {
+        const rec = JSON.parse(await readFile(path.join(gdir, f), "utf8"));
+        const recEmail = String(rec.email || "").trim().toLowerCase();
+        if (em && recEmail === em) { foundId = String(rec.id || f.replace(".json", "")); break; }
+      } catch { }
+    }
+  } catch { }
+  if (foundId === MAIN_GOOGLE_ID) {
+    // 命中主文件则原地合并更新（不改变 Sheets 的 active 指针，仅更新凭据内容）
+    await mergeAndSaveMainGoogle(dataDir, { ...patch, email: email || undefined, label: email ? ("Google 账号 · " + email) : patch.label }, false);
+    return { id: MAIN_GOOGLE_ID, createdNew: false };
+  }
+  const id = foundId || ("gacc-" + Math.random().toString(16).slice(2, 8));
+  const file = path.join(gdir, id + ".json");
+  let old: Record<string, unknown> = {};
+  try { old = JSON.parse(await readFile(file, "utf8")); } catch { }
+  const oldScopes = Array.isArray(old.scopes) ? old.scopes.map(String) : String(old.scopes || "").split(" ").filter(Boolean);
+  const newScopes = Array.isArray(patch.scopes) ? patch.scopes.map(String) : [];
+  const scopes = Array.from(new Set([...oldScopes, ...newScopes]));
+  const hasSh = scopes.some((s) => s.includes("spreadsheets"));
+  const hasBqS = scopes.some((s) => scopeHasBq(s));
+  const rec = {
+    ...old, ...patch,
+    id, kind: "oauth",
+    email: email || old.email || "",
+    label: "Google 账号 · " + (email || old.email || id),
+    client_id: String(patch.client_id || old.client_id || ""),
+    client_secret: String(patch.client_secret || old.client_secret || ""),
+    refresh_token: String(patch.refresh_token || old.refresh_token || ""),
+    scopes,
+    updatedAt: new Date().toISOString(),
+  };
+  await writeSecretJson(file, rec);
+  return { id, createdNew: !foundId };
+}
+
 export function maskSecret(v: string | undefined | null): string {
   const s = String(v || "").trim();
   if (!s) return "";
@@ -257,7 +307,7 @@ export async function listExternalRefs(dataDir?: string): Promise<ExternalRef[]>
   return readExternalRefs(getHiddenCredDir(dataDir));
 }
 
-export interface AuthSettings { feishuOptionId?: string; googleOptionId?: string; updatedAt?: string }
+export interface AuthSettings { feishuOptionId?: string; googleOptionId?: string; bqGoogleOptionId?: string; updatedAt?: string }
 export async function loadAuthSettings(dataDir?: string): Promise<AuthSettings> {
   try { return JSON.parse(await readFile(path.join(getHiddenCredDir(dataDir), "settings.json"), "utf8")); } catch { return {}; }
 }

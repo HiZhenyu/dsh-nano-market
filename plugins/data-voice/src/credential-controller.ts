@@ -11,10 +11,11 @@ import {
   ensureHiddenDir, getHiddenCredDir, getCredentialsDataDir, clearTokenCaches,
   readCredentialFileSync, extractFeishuFromObj, extractGoogleFromObj, getFeishuTenantToken,
   getGoogleAccessToken, resolveFeishuAuth, resolveGoogleAuth, maskSecret, readShellEnv,
-  mergeAndSaveMainGoogle, migrateToSingleGoogleFile, exchangeGoogleCode, GOOGLE_SCOPE_SHEETS, GOOGLE_SCOPE_BQ, MAIN_GOOGLE_ID,
+  mergeAndSaveMainGoogle, upsertGoogleCredentialByEmail, migrateToSingleGoogleFile, exchangeGoogleCode, GOOGLE_SCOPE_SHEETS, GOOGLE_SCOPE_BQ, MAIN_GOOGLE_ID,
   type KeyMap,
 } from "./credentials.js";
-import { inspectBqAccess, clearBqCache } from "./adapters/bq.js";
+import { inspectBqAccess, clearBqCache, listBqDatasets } from "./adapters/bq.js";
+import { curlJson } from "./http-curl.js";
 import type { FeishuSafeOption, GoogleSafeOption } from "./credentials.js";
 
 const execFileP = promisify(execFile);
@@ -29,7 +30,8 @@ export interface CredentialSnapshot {
   google: { activeOptionId: string; hasClientForOAuth: boolean; oauthClientInfo: string; options: Array<GoogleSafeOption & { test?: CredOptionTest }> };
   cliStatus: { hasLarkCli: boolean; hasGwsCli: boolean };
   oauthFlow?: OAuthFlowState;
-  bq?: { readyNow: boolean; authModeLabel: string; defaultProject: string; projects: string[] };
+  bq?: any;
+  bqDatasets?: { projectId: string; datasets: string[]; updatedAt: string };
 }
 
 interface Deps {
@@ -49,7 +51,8 @@ export function createCredentialController(deps: Deps) {
   let pendingAction: string | null = null;
 
   let migratedOnce = false;
-  let lastBqInfo: { readyNow: boolean; authModeLabel: string; defaultProject: string; projects: string[] } | undefined;
+  let lastBqInfo: any = undefined;
+  let lastBqDatasets: { projectId: string; datasets: string[]; updatedAt: string } | undefined;
   let lastDiscovery: Awaited<ReturnType<typeof discoverCredentials>> | null = null;
   let bqProbeInflight = false;
   let lastSnapSent: CredentialSnapshot | null = null;
@@ -69,6 +72,7 @@ export function createCredentialController(deps: Deps) {
       },
       cliStatus: { hasLarkCli: d.hasLarkCli, hasGwsCli: d.hasGwsCli },
       ...(lastBqInfo ? { bq: lastBqInfo } : {}),
+      ...(lastBqDatasets ? { bqDatasets: lastBqDatasets } : {}),
       ...(oauthFlow.status !== "idle" ? { oauthFlow } : {}),
     };
     lastSnapSent = snap;
@@ -250,6 +254,27 @@ export function createCredentialController(deps: Deps) {
       }
       return;
     }
+    if (cmd.action === "bq-select-account") {
+      const oid = String(cmd.optionId || "gcloud-adc:default").trim() || "gcloud-adc:default";
+      await saveAuthSettings(dir, { bqGoogleOptionId: oid });
+      clearTokenCaches(); clearBqCache();
+      lastBqDatasets = undefined;
+      await buildAndPublish();
+      return;
+    }
+    if (cmd.action === "bq-list-datasets") {
+      const pj = String(cmd.projectId || "").trim();
+      if (pj) {
+        try {
+          const ds = await listBqDatasets(pj, cmd.optionId ? String(cmd.optionId) : undefined);
+          lastBqDatasets = { projectId: pj, datasets: ds, updatedAt: new Date().toISOString() };
+        } catch {
+          lastBqDatasets = { projectId: pj, datasets: [], updatedAt: new Date().toISOString() };
+        }
+        await emitSnapshot();
+      }
+      return;
+    }
     if (action === "start-google-oauth") {
       if (currentServer) { try { currentServer.close(); } catch { } currentServer = null; }
       // client_id/secret 来源链：显式参数 → 指定 client 文件 → gws client_secret.json → 环境变量 / rc
@@ -286,27 +311,30 @@ export function createCredentialController(deps: Deps) {
       }
       pendingResolveUrl = String(cmd.urlToResolve || "").trim();
       const purpose = cmd.purpose === "bigquery" ? "bigquery" : "sheets";
+      const isNewAcc = cmd.newAccount === true;
       const reqScopes: string[] = Array.isArray(cmd.scopes) && cmd.scopes.length
         ? cmd.scopes.map((x: any) => String(x))
         : (purpose === "bigquery" ? [GOOGLE_SCOPE_BQ] : [GOOGLE_SCOPE_SHEETS]);
       let finalScopes = reqScopes.slice();
-      if (cmd.keepExistingScopes !== false) {
+      if (!isNewAcc && cmd.keepExistingScopes !== false) {
         try {
-          const mainFile = path.join(getHiddenCredDir(dir), "google", MAIN_GOOGLE_ID + ".json");
-          if (existsSync(mainFile)) {
-            const rec = JSON.parse(await readFile(mainFile, "utf8"));
+          const st: any = await loadAuthSettings(dir).catch(() => ({}));
+          const targetOpt = st.bqGoogleOptionId && st.bqGoogleOptionId !== "gcloud-adc:default" ? st.bqGoogleOptionId : MAIN_GOOGLE_ID;
+          const targetFile = path.join(getHiddenCredDir(dir), "google", targetOpt + ".json");
+          if (existsSync(targetFile)) {
+            const rec = JSON.parse(await readFile(targetFile, "utf8"));
             const ex = Array.isArray(rec.scopes) ? rec.scopes.map(String) : [];
             for (const s2 of ex) if (!finalScopes.includes(s2)) finalScopes.push(s2);
           }
         } catch { }
       }
-      const labelAuto = purpose === "bigquery" ? "Google 授权（BigQuery）" : String(cmd.label || "Google Sheets 账号授权");
-      await runLoopbackOAuth(clientId, clientSecret, labelAuto, dir, finalScopes, purpose);
+      const labelAuto = isNewAcc ? "新增 BigQuery 账号授权" : (purpose === "bigquery" ? "Google 授权（BigQuery）" : String(cmd.label || "Google Sheets 账号授权"));
+      await runLoopbackOAuth(clientId, clientSecret, labelAuto, dir, finalScopes, purpose, { newAccount: isNewAcc });
       return;
     }
   };
 
-  const runLoopbackOAuth = async (clientId: string, clientSecret: string, label: string, dir: string, scopeList: string[], purpose: string): Promise<void> => {
+  const runLoopbackOAuth = async (clientId: string, clientSecret: string, label: string, dir: string, scopeList: string[], purpose: string, opts?: { newAccount?: boolean }): Promise<void> => {
     const scope = scopeList.join(" ");
     const stateParam = crypto.randomBytes(16).toString("hex");
     let redirectUri = "";
@@ -348,18 +376,44 @@ export function createCredentialController(deps: Deps) {
               return;
             }
             clearTimeout(timer);
-            const id = MAIN_GOOGLE_ID;
-            const scopes = String(tk.scope || scope).split(" ").join(" ").split(" ").filter(Boolean);
-            const extraSc = String(tk.scope || "").split(" ").filter(Boolean);
-            const merged = Array.from(new Set([...scopes, ...extraSc]));
-            await mergeAndSaveMainGoogle(dir, {
-              client_id: clientId, client_secret: clientSecret,
-              ...(tk.refresh_token ? { refresh_token: tk.refresh_token } : {}),
-              access_token: tk.access_token, expiry_date: Date.now() + Number(tk.expires_in || 3600) * 1000,
-              scopes: merged,
-            }, true);
-            clearTokenCaches(); clearBqCache();
-            testResults[id] = { ok: true, message: "✓ Google 授权成功（权限合并保存到隐藏目录单一文件，自动续期）", checkedAt: new Date().toISOString() };
+            if (opts && opts.newAccount) {
+              let email = "";
+              try {
+                const ui = await curlJson("GET", "https://www.googleapis.com/oauth2/v2/userinfo", { headers: { Authorization: "Bearer " + tk.access_token }, timeoutSec: 12 });
+                email = String((ui.data && ui.data.email) || "");
+              } catch { }
+              const saved = await upsertGoogleCredentialByEmail(dir, email || ("bq-acc-" + Date.now()), {
+                client_id: clientId, client_secret: clientSecret,
+                ...(tk.refresh_token ? { refresh_token: tk.refresh_token } : {}),
+                access_token: tk.access_token, expiry_date: Date.now() + Number(tk.expires_in || 3600) * 1000,
+                scopes: scopeList,
+              });
+              await saveAuthSettings(dir, { bqGoogleOptionId: saved.id });
+              clearTokenCaches(); clearBqCache();
+              testResults[saved.id] = { ok: true, message: "✓ BigQuery 账号已添加" + (email ? "（" + email + "）" : "") + "并切换为当前 BQ 账号", checkedAt: new Date().toISOString() };
+            } else if (purpose === "bigquery") {
+              let email = "";
+              try { const ui = await curlJson("GET", "https://www.googleapis.com/oauth2/v2/userinfo", { headers: { Authorization: "Bearer " + tk.access_token }, timeoutSec: 10 }); email = String((ui.data && ui.data.email) || ""); } catch { }
+              const st: any = await loadAuthSettings(dir).catch(() => ({}));
+              if (st.bqGoogleOptionId && st.bqGoogleOptionId !== "gcloud-adc:default" && st.bqGoogleOptionId !== MAIN_GOOGLE_ID) {
+                const saved = await upsertGoogleCredentialByEmail(dir, email, { client_id: clientId, client_secret: clientSecret, ...(tk.refresh_token ? { refresh_token: tk.refresh_token } : {}), access_token: tk.access_token, expiry_date: Date.now() + Number(tk.expires_in || 3600) * 1000, scopes: scopeList });
+                await saveAuthSettings(dir, { bqGoogleOptionId: saved.id });
+              } else {
+                await mergeAndSaveMainGoogle(dir, { client_id: clientId, client_secret: clientSecret, ...(tk.refresh_token ? { refresh_token: tk.refresh_token } : {}), ...(email ? { email } : {}), access_token: tk.access_token, expiry_date: Date.now() + Number(tk.expires_in || 3600) * 1000, scopes: scopeList }, true);
+                await saveAuthSettings(dir, { bqGoogleOptionId: MAIN_GOOGLE_ID });
+              }
+              clearTokenCaches(); clearBqCache();
+              testResults[MAIN_GOOGLE_ID] = { ok: true, message: "✓ BigQuery 读取权限已增量合并到原凭据文件", checkedAt: new Date().toISOString() };
+            } else {
+              await mergeAndSaveMainGoogle(dir, {
+                client_id: clientId, client_secret: clientSecret,
+                ...(tk.refresh_token ? { refresh_token: tk.refresh_token } : {}),
+                access_token: tk.access_token, expiry_date: Date.now() + Number(tk.expires_in || 3600) * 1000,
+                scopes: scopeList,
+              }, true);
+              clearTokenCaches(); clearBqCache();
+              testResults[MAIN_GOOGLE_ID] = { ok: true, message: "✓ Google 授权成功（权限合并保存到隐藏目录单一文件，自动续期）", checkedAt: new Date().toISOString() };
+            }
             oauthFlow = { status: "success", purpose, message: "Google 授权成功！凭据已原地保存到隐藏目录单一文件，正在自动读取…" };
             await buildAndPublish();
             res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -399,7 +453,7 @@ export function createCredentialController(deps: Deps) {
     const authUrl = "https://accounts.google.com/o/oauth2/v2/auth?client_id=" + encodeURIComponent(clientId)
       + "&redirect_uri=" + encodeURIComponent(redirectUri)
       + "&response_type=code&scope=" + encodeURIComponent(scope)
-      + "&access_type=offline&prompt=consent&include_granted_scopes=true&state=" + encodeURIComponent(stateParam);
+      + "&access_type=offline&prompt=" + encodeURIComponent(opts && opts.newAccount ? "consent select_account" : "consent") + (opts && opts.newAccount ? "" : "&include_granted_scopes=true") + "&state=" + encodeURIComponent(stateParam);
     let qrDataUrl: string | undefined;
     try {
       const qrFile = path.join(dir, "google-oauth-qr.png");

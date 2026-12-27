@@ -305,6 +305,51 @@ function dvKindTint(kind) {
   return { background: 'rgba(100,116,139,0.12)', color: '#64748b' };
 }
 
+function BqSelect(props) {
+  const [open, setOpen] = React.useState(false);
+  const [kw, setKw] = React.useState("");
+  const ref = React.useRef(null);
+  const opts = Array.isArray(props.options) ? props.options : [];
+  const val = String(props.value || "");
+  React.useEffect(() => {
+    if (!open) return undefined;
+    const h = (e) => { if (ref.current && !ref.current.contains(e.target)) { setOpen(false); if (kw.trim() && props.onChange) props.onChange(kw.trim()); setKw(""); } };
+    document.addEventListener("mousedown", h);
+    return () => document.removeEventListener("mousedown", h);
+  }, [open, kw]);
+  const hit = opts.find((o) => String(o.value) === val);
+  const disp = hit ? hit.label : (val || "");
+  const list = kw.trim() ? opts.filter((o) => String(o.label + " " + o.value).toLowerCase().includes(kw.trim().toLowerCase())) : opts;
+  return React.createElement("div", { ref, style: { position: "relative", width: "100%", marginBottom: props.mb || "8px" } },
+    React.createElement("div", { style: { position: "relative", display: "flex", alignItems: "center" } },
+      React.createElement("input", {
+        className: "dv-in",
+        value: open ? kw : disp,
+        placeholder: open ? (disp || props.placeholder || "请选择或输入…") : (props.placeholder || "请选择或输入…"),
+        style: { fontSize: "12px", height: "33px", paddingRight: "28px", boxSizing: "border-box" },
+        onFocus: () => { setKw(""); setOpen(true); },
+        onClick: () => { if (!open) { setKw(""); setOpen(true); } },
+        onChange: (e) => { const v = e.target.value; setKw(v); if (props.onType) props.onType(v); },
+        onKeyDown: (e) => { if (e.key === "Enter") { e.preventDefault(); const v = kw.trim(); if (v) props.onChange(v); setOpen(false); setKw(""); } },
+      }),
+      React.createElement("button", {
+        type: "button", title: "展开下拉列表",
+        onMouseDown: (e) => e.preventDefault(),
+        onClick: (e) => { e.stopPropagation(); setKw(""); setOpen((o) => !o); },
+        style: { position: "absolute", right: "4px", top: "4px", width: "25px", height: "25px", border: 0, background: "transparent", color: "var(--dsw-alias-label-tertiary, #64748b)", fontSize: "12px", cursor: "pointer", borderRadius: "5px" },
+      }, open ? "▴" : "▾"),
+    ),
+    open ? React.createElement("div", { style: { position: "absolute", top: "36px", left: 0, right: 0, maxHeight: "220px", overflowY: "auto", background: "var(--dsw-alias-bg-base, #fff)", border: "1px solid rgba(15,23,42,0.14)", borderRadius: "10px", boxShadow: "0 10px 28px rgba(15,23,42,0.16)", zIndex: 300, padding: "4px" } },
+      list.length ? list.slice(0, 200).map((o) => React.createElement("div", {
+        key: String(o.value),
+        onMouseDown: (e) => e.preventDefault(),
+        onClick: () => { props.onChange(o.value); setOpen(false); setKw(""); },
+        className: "dv-bq-opt" + (String(o.value) === val ? " dv-bq-opt-on" : ""),
+        style: { padding: "7px 10px", borderRadius: "7px", fontSize: "12px", cursor: "pointer", color: "var(--dsw-alias-label-primary, #0f172a)", lineHeight: 1.4, wordBreak: "break-all" },
+      }, o.label)) : React.createElement("div", { style: { padding: "10px", fontSize: "12px", color: "var(--dsw-alias-label-tertiary)" } }, props.emptyHint || "暂无匹配项，可直接输入"),
+    ) : null,
+  );
+}
 function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const t = ctx.locale.bind(NS);
   const Btn = (props) => React.createElement("button", { type: "button", className: props.variant === "primary" ? "dv-primary-btn" : ("dv-sub-btn" + (props.size === "sm" ? " dv-sub-sm" : "")), onClick: props.onClick, disabled: props.disabled, style: props.style, title: props.title }, props.children);
@@ -334,6 +379,8 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const cs = index && index.credentials ? index.credentials : null;
   const settingsTriedRef = React.useRef(false);
   const [visMenuOpen, setVisMenuOpen] = React.useState(false);
+  const [bqPickedTables, setBqPickedTables] = React.useState(null);
+  const [dsCache, setDsCache] = React.useState({});
   React.useEffect(() => {
     const dp = cs && cs.bq && cs.bq.defaultProject ? cs.bq.defaultProject : "";
     if (dp) setDraft((prev) => (prev.bqProject ? prev : Object.assign({}, prev, { bqProject: dp })));
@@ -634,6 +681,10 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     const id = "src-" + Date.now().toString(36);
     const params = Object.assign({}, cand.params);
     const kind = cand.kind;
+    if (kind === "bq" && Array.isArray(bqPickedTables)) {
+      if (!bqPickedTables.length) { setFormErr("请至少勾选一张要同步的表"); return; }
+      params.tables = JSON.stringify(bqPickedTables);
+    }
     const autoName = params.database || params.projectId || basename(params.dbPath || params.rootPath || "") || (linkMeta && linkMeta.title) || id;
     const entry = {
       id, kind, name: draft.name.trim() || autoName,
@@ -808,7 +859,8 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (draft.mode === "bq") {
       const pj = (draft.bqProject || "").trim();
       const dsF = (draft.bqDataset || "").trim();
-      return pj ? { kind: "bq", params: Object.assign({ projectId: pj }, dsF ? { dataset: dsF } : {}) } : null;
+      const bqOptId = (draft.bqOptionId || (cs && cs.bq && cs.bq.activeOptionId) || "").trim();
+      return pj ? { kind: "bq", params: Object.assign({ projectId: pj, googleOptionId: bqOptId || "gcloud-adc:default" }, dsF ? { dataset: dsF } : {}) } : null;
     }
     if (draft.mode === "link") {
       const u = draft.url.trim();
@@ -865,6 +917,19 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     const timer = setTimeout(() => { autoPrevRef.current.key = curCandKey; void runCandidatePreview(curCand, false); }, 350);
     return () => clearTimeout(timer);
   }, [curCandKey, showForm, draft.mode, linkMeta && linkMeta.ok, linkMeta && linkMeta.url]);
+  React.useEffect(() => {
+    if (!showForm || draft.mode !== "bq") return undefined;
+    const pj = (draft.bqProject || "").trim();
+    if (!pj || !/^[A-Za-z0-9:-]+$/.test(pj)) return undefined;
+    if (dsCache[pj]) return undefined;
+    const timer = setTimeout(() => { void runCred({ action: "bq-list-datasets", projectId: pj }); }, 450);
+    return () => clearTimeout(timer);
+  }, [showForm, draft.mode, draft.bqProject, Object.keys(dsCache).length]);
+  React.useEffect(() => {
+    const bd = cs && cs.bqDatasets;
+    if (!bd || !bd.projectId) return;
+    setDsCache((prev) => (prev[bd.projectId] && prev[bd.projectId].join("|") === (bd.datasets || []).join("|")) ? prev : Object.assign({}, prev, { [bd.projectId]: bd.datasets || [] }));
+  }, [cs && cs.bqDatasets && cs.bqDatasets.updatedAt]);
   const SourceRow = (s) => {
     const count = tables.filter((x) => x.sourceId === s.id).length;
     const on = viewSrc && viewSrc.id === s.id;
@@ -888,7 +953,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     );
   };
 
-  const submitReady = () => !!buildDraftCandidate() && !draftDupSource();
+  const submitReady = () => !!buildDraftCandidate() && !draftDupSource() && !(draft.mode === "bq" && Array.isArray(bqPickedTables) && bqPickedTables.length === 0);
   const dupNotice = (dup) => dup ? React.createElement("div", { style: { marginTop: "6px", fontSize: "12px", color: "#0284c7", background: "rgba(14,165,233,0.08)", padding: "5px 9px", borderRadius: "7px", fontSize: "11.5px" } },
     "已接入为「" + (dup.name || dup.id) + "」，无需重复添加") : null;
   const renderQr = (dataUrl) => dataUrl ? React.createElement("img", { src: dataUrl, alt: "飞书授权二维码", style: { width: 112, height: 112, borderRadius: 8, border: "1px solid var(--dsw-alias-border-l1)", flexShrink: 0 } }) : null;
@@ -1108,13 +1173,33 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
               "✓ 共找到 " + cp.totalTables + " 张表" + (cp.truncated ? "（下方展示前 6 张）" : "") + " · " + cp.typeLabel),
             cp.tables.length > 0 ? React.createElement("div", { className: "dv-ws-split" },
               React.createElement("div", { className: "dv-ws-tables", style: { maxHeight: "260px", overflowY: "auto" } },
-                cp.tables.map((t, i) => React.createElement("div", {
-                  key: t.tableId, className: "dv-ws-tbl-row" + (i === Math.min(pvSelTable, cp.tables.length - 1) ? " dv-ws-tbl-row-on" : ""),
-                  title: t.displayName, onClick: () => setPvSelTable(i),
-                },
-                  React.createElement("span", { className: "dv-ellipsis", style: { flex: 1, minWidth: 0 } }, t.displayName || t.tableId),
-                  React.createElement("span", { style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)" } }, t.columns.length + " 列"),
-                )),
+                draft.mode === "bq" ? React.createElement("div", { style: { padding: "2px 6px 8px", borderBottom: "1px dashed rgba(100,116,139,0.18)", marginBottom: "6px" } },
+                  React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", fontSize: "11.5px", flexWrap: "wrap" } },
+                    React.createElement("span", { style: { fontWeight: 600 } }, Array.isArray(bqPickedTables) ? ("只同步已选 " + bqPickedTables.length + " 张") : "默认同步全部表"),
+                    React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", padding: 0 }, onClick: () => setBqPickedTables(cp.tables.map((x) => x.tableId)) }, "全选"),
+                    React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", padding: 0 }, onClick: () => setBqPickedTables([]) }, "清空")),
+                  React.createElement("div", { style: { ...small, fontSize: "10.5px", marginTop: "3px" } }, "默认接入该范围全部表；取消勾选后仅同步勾选的表")
+                ) : null,
+                cp.tables.map((t, i) => {
+                  const isPicked = !Array.isArray(bqPickedTables) || bqPickedTables.includes(t.tableId);
+                  return React.createElement("div", {
+                    key: t.tableId, className: "dv-ws-tbl-row" + (i === Math.min(pvSelTable, cp.tables.length - 1) ? " dv-ws-tbl-row-on" : ""),
+                    title: t.displayName, onClick: () => setPvSelTable(i),
+                  },
+                    draft.mode === "bq" ? React.createElement("input", {
+                      type: "checkbox", checked: isPicked, style: { flexShrink: 0, margin: 0 },
+                      onClick: (e) => e.stopPropagation(),
+                      onChange: () => {
+                        setBqPickedTables((prev) => {
+                          const cur = Array.isArray(prev) ? prev.slice() : cp.tables.map((x) => x.tableId);
+                          return cur.includes(t.tableId) ? cur.filter((id) => id !== t.tableId) : cur.concat([t.tableId]);
+                        });
+                      },
+                    }) : null,
+                    React.createElement("span", { className: "dv-ellipsis", style: { flex: 1, minWidth: 0, opacity: isPicked ? 1 : 0.5 } }, t.displayName || t.tableId),
+                    React.createElement("span", { style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)" } }, t.columns.length + " 列"),
+                  );
+                }),
               ),
               (() => {
                 const pt = cp.tables[Math.min(pvSelTable, cp.tables.length - 1)];
@@ -1368,50 +1453,81 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
 
   if (showSettings) return settingsView;
 
-  // 第 4 张并列卡片：BigQuery（复用 Google 统一凭据或 gcloud 登录态）
+  // 第 4 张并列卡片：BigQuery（账号选择/新增 + 项目下拉 + 数据集下拉 + 表勾选）
   const bqAuthorizing = !!(cs && cs.oauthFlow && cs.oauthFlow.status === "authorizing" && cs.oauthFlow.purpose === "bigquery");
   const bqInfo = cs && cs.bq ? cs.bq : null;
-  const bqProjectSuggestions = bqInfo && Array.isArray(bqInfo.projects) ? bqInfo.projects : [];
-  const bqAuthView = bqAuthorizing
-    ? React.createElement("div", { style: { marginTop: "10px", padding: "10px", borderRadius: "10px", background: "rgba(59,130,246,0.06)" } },
+  const curBqOpt = draft.bqOptionId || (bqInfo && bqInfo.activeOptionId) || "gcloud-adc:default";
+  const bqAccounts = bqInfo && Array.isArray(bqInfo.accounts) ? bqInfo.accounts : [];
+  const bqAccOptions = bqAccounts.map((a) => ({ value: a.id, label: a.label }));
+  if (curBqOpt && !bqAccOptions.some((o) => o.value === curBqOpt)) bqAccOptions.push({ value: curBqOpt, label: curBqOpt === "gcloud-adc:default" ? "本机 gcloud 登录态" : curBqOpt });
+  const bqProjects = bqInfo && Array.isArray(bqInfo.projects) ? bqInfo.projects : [];
+  const bqProjOptions = bqProjects.map((p) => {
+    if (typeof p === "string") return { value: p, label: p };
+    const pid = String(p.projectId || ""); const nm = String(p.name || "");
+    return { value: pid, label: nm && nm !== pid ? (nm + "（" + pid + "）") : pid };
+  }).filter((o) => o.value);
+  const dsList = (draft.bqProject && dsCache[draft.bqProject]) ? dsCache[draft.bqProject] : [];
+  const bqDsOptions = [{ value: "", label: "全部数据集（项目下所有表）" }].concat(dsList.map((d) => ({ value: d, label: d })));
+  const curAccBqReady = !!(bqInfo && bqInfo.readyNow && (bqInfo.activeOptionId === curBqOpt || curBqOpt === "gcloud-adc:default"));
+  const pickBqOpt = (val) => {
+    void runCred({ action: "bq-select-account", optionId: val });
+    setBqPickedTables(null);
+    autoPrevRef.current.key = "";
+    setDraft((prev) => Object.assign({}, prev, { mode: "bq", bqOptionId: val, bqDataset: "" }));
+  };
+  const pickBqProj = (val) => {
+    const v = String(val || "").trim();
+    setBqPickedTables(null);
+    setDraft((prev) => Object.assign({}, prev, { mode: "bq", bqProject: v, bqDataset: "", ...fillName(v ? ("BQ-" + v) : "", prev) }));
+  };
+  const pickBqDs = (val) => {
+    const v = String(val || "").trim();
+    setBqPickedTables(null);
+    setDraft((prev) => Object.assign({}, prev, { mode: "bq", bqDataset: v }));
+  };
+  const addBqAccount = () => { setFormErr(""); void runCred({ action: "start-google-oauth", purpose: "bigquery", newAccount: true }); };
+
+  const bqStatusView = bqAuthorizing
+    ? React.createElement("div", { style: { marginBottom: "8px", padding: "9px 10px", borderRadius: "9px", background: "rgba(59,130,246,0.06)" } },
         React.createElement("div", { style: { display: "flex", gap: "10px", alignItems: "center" } },
           renderQr(cs.oauthFlow.qrDataUrl),
           React.createElement("div", null,
-            React.createElement("div", { style: { fontWeight: 600 } }, "正在授权 BigQuery 读取权限…"),
-            React.createElement("div", { style: { marginTop: "6px" } }, primaryLink(cs.oauthFlow.verificationUrl, "在浏览器授权")),
-            React.createElement("div", { style: { ...small, fontSize: "10.5px", marginTop: "5px" } }, "增量追加 scope，与表格共用同一凭据文件"))))
-    : bqInfo && bqInfo.readyNow
-      ? React.createElement("div", { style: { marginTop: "10px", padding: "9px 10px", borderRadius: "9px", background: "rgba(34,197,94,0.07)", fontSize: "11.5px", lineHeight: 1.55 } },
-          React.createElement("div", { style: { color: "#16a34a", fontWeight: 600 } }, "✓ 当前即可读取 BigQuery"),
-          React.createElement("div", { style: { color: "var(--dsw-alias-label-secondary)", fontSize: "11px", marginTop: "2px" } }, bqInfo.authModeLabel + " · 无需重复认证"),
-          React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", paddingLeft: 0, marginTop: "3px" }, onClick: () => runCred({ action: "start-google-oauth", purpose: "bigquery", keepExistingScopes: cf.bqKeepScopes !== false }) }, "改用 OAuth 授权其他 Google 账号"))
-      : React.createElement("div", { style: { marginTop: "10px", padding: "10px", borderRadius: "9px", background: "var(--dsw-alias-bg-base, #fff)", border: "1px solid rgba(59,130,246,0.18)", fontSize: "11.5px" } },
-          React.createElement("div", { style: { fontWeight: 600 } }, "BigQuery 需要一次 Google 读取权限"),
-          React.createElement("div", { style: { marginTop: "8px" } }, React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runCred({ action: "start-google-oauth", purpose: "bigquery", keepExistingScopes: cf.bqKeepScopes !== false }) }, "一键授权 BigQuery")),
-          React.createElement("label", { style: { display: "flex", alignItems: "center", gap: "5px", marginTop: "7px", fontSize: "11px", color: "var(--dsw-alias-label-secondary)", cursor: "pointer" } },
-            React.createElement("input", { type: "checkbox", checked: cf.bqKeepScopes !== false, onChange: (e) => updCf({ bqKeepScopes: e.target.checked }) }),
-            "保留已有 Google 表格权限（增量合并）"));
+            React.createElement("div", { style: { fontWeight: 600, fontSize: "11.5px" } }, "请在浏览器完成 Google 账号授权…"),
+            React.createElement("div", { style: { marginTop: "5px", fontSize: "11px" } }, primaryLink(cs.oauthFlow.verificationUrl, "打开授权页")),
+            React.createElement("div", { style: { ...small, fontSize: "10.5px", marginTop: "4px" } }, "只授权 BigQuery 只读权限，不影响其他账号"))))
+    : curAccBqReady
+      ? React.createElement("div", { style: { marginBottom: "8px", padding: "7px 9px", borderRadius: "8px", background: "rgba(34,197,94,0.07)", fontSize: "11px", color: "#15803d", lineHeight: 1.45 } },
+          "✓ 当前账号即可读取 BigQuery（免重复认证）",
+          bqInfo && bqInfo.projects && bqInfo.projects.length ? React.createElement("div", { style: { color: "var(--dsw-alias-label-secondary)", fontSize: "10.5px" } }, "已自动发现 " + bqInfo.projects.length + " 个可访问项目") : null)
+      : React.createElement("div", { style: { marginBottom: "8px", padding: "9px 10px", borderRadius: "9px", background: "rgba(245,158,11,0.08)", fontSize: "11px", lineHeight: 1.5 } },
+          React.createElement("div", { style: { fontWeight: 600 } }, "当前所选账号还缺 BigQuery 读取权限"),
+          React.createElement("div", { style: { ...small, fontSize: "10.5px", margin: "3px 0 6px" } }, "增量授权只给这个账号加上 BigQuery 只读权限，原有其他权限保留"),
+          React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runCred({ action: "start-google-oauth", purpose: "bigquery", keepExistingScopes: true }) }, "一键授权 BigQuery"));
 
   const addColBq = React.createElement("div", { className: "dv-clean-card dv-add-card" + (draft.mode === "bq" ? " dv-add-card-on" : "") },
-    React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px", cursor: "pointer" }, onClick: () => { setDraft((prev) => ({ ...prev, mode: "bq" })); setFormErr(""); } },
+    React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px", cursor: "pointer" }, onClick: () => { setDraft((prev) => ({ ...prev, mode: "bq" })); setFormErr(""); } },
       React.createElement("span", { className: "dv-radio-dot" + (draft.mode === "bq" ? " dv-radio-on" : "") }),
       React.createElement("span", { style: { fontSize: "13.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "BigQuery"),
       React.createElement(TagC, { tone: "quiet" }, "数据仓库"),
     ),
-    React.createElement("div", { style: { ...small, fontSize: "11px", marginBottom: "4px" } }, "GCP 项目 ID（projectId，可手输也可选下拉建议）"),
-    React.createElement("input", {
-      className: "dv-in", list: "dv-bq-project-list", value: draft.bqProject || "", placeholder: "例如 sjsj-385106",
-      style: { fontSize: "12px", height: "33px", marginBottom: "8px" },
-      onChange: (e) => { const v = e.target.value; setDraft((prev) => ({ ...prev, mode: "bq", bqProject: v, ...fillName(v ? ("BQ-" + v) : "", prev) })); },
+    React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "3px" } },
+      React.createElement("span", { style: { ...small, fontSize: "11px" } }, "BQ 账号（Google 身份）"),
+      React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", padding: 0 }, onClick: addBqAccount }, "＋ 新增 BQ 账号")),
+    React.createElement(BqSelect, { value: curBqOpt, placeholder: "选择 BQ 账号", options: bqAccOptions, mb: "2px", onChange: (v) => pickBqOpt(v) }),
+    bqStatusView,
+    React.createElement("div", { style: { ...small, fontSize: "11px", marginBottom: "3px" } }, "项目（点 ▼ 选择，也可手输项目 ID）"),
+    React.createElement(BqSelect, {
+      value: draft.bqProject || "", placeholder: "选择或输入 GCP 项目", options: bqProjOptions, emptyHint: "项目列表加载中…（也可直接输入项目 ID）",
+      onType: (txt) => { setBqPickedTables(null); setDraft((p) => Object.assign({}, p, { mode: "bq", bqProject: txt })); },
+      onChange: (v) => pickBqProj(v),
     }),
-    React.createElement("datalist", { id: "dv-bq-project-list" }, bqProjectSuggestions.map((pj) => React.createElement("option", { key: pj, value: pj }))),
-    React.createElement("div", { style: { ...small, fontSize: "11px", marginBottom: "4px" } }, "指定数据集（可选，留空列出整个项目的表）"),
-    React.createElement("input", {
-      className: "dv-in", value: draft.bqDataset || "", placeholder: "例如 signal_hunter_dw（留空全部）",
-      style: { fontSize: "12px", height: "32px" },
-      onChange: (e) => { const v = e.target.value; setDraft((prev) => ({ ...prev, mode: "bq", bqDataset: v })); },
+    React.createElement("div", { style: { ...small, fontSize: "11px", marginBottom: "3px" } }, "数据集（默认全部，也可只选某一个）"),
+    React.createElement(BqSelect, {
+      value: draft.bqDataset || "", placeholder: "全部数据集（不限制）", options: bqDsOptions, emptyHint: dsList.length ? "无匹配" : "正在读取数据集列表…（也可手输）",
+      onType: (txt) => { setBqPickedTables(null); setDraft((p) => Object.assign({}, p, { mode: "bq", bqDataset: txt })); },
+      onChange: (v) => pickBqDs(v),
     }),
-    bqAuthView,
+    React.createElement("div", { style: { ...small, fontSize: "10.5px", lineHeight: 1.5, color: "var(--dsw-alias-label-tertiary)" } }, "选好项目和数据集后自动预览表；在下方预览列表可勾选只同步其中部分表。"),
   );
   if (showForm) {
     return React.createElement("div", { className: "dv-panel-root", style: { padding: "20px 26px", width: "100%", maxWidth: "none", flex: "1 1 0%", minWidth: 0, height: "100%", overflowY: "auto", boxSizing: "border-box" } },
@@ -1947,6 +2063,8 @@ function apply(ctx) {
       '.dv-cred-row{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.08));background:var(--dsw-alias-bg-base,#fff);cursor:pointer;transition:border-color .14s,background .14s}',
       '.dv-cred-row:hover{background:var(--dsw-alias-bg-layer-2,#f8fafc)}',
       '.dv-cred-row-on,.dv-cred-row-on:hover{border-color:#4f8cff;background:rgba(79,140,255,0.05)}',
+      '.dv-bq-opt:hover{background:rgba(59,130,246,0.09)!important}',
+      '.dv-bq-opt-on{background:rgba(59,130,246,0.07)}',
       '.dv-vis-badge{padding:3px 10px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.1));background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-secondary,#64748b);font:inherit;font-size:11.5px;line-height:18px;cursor:pointer;white-space:nowrap}',
       '.dv-vis-badge:hover{border-color:rgba(59,130,246,0.4);color:#2563eb}',
       '.dv-vis-pop{position:absolute;top:30px;left:0;width:256px;padding:12px 14px;border-radius:12px;border:1px solid var(--dsw-alias-border-l2,rgba(15,23,42,0.1));background:var(--dsw-alias-bg-base,#fff);box-shadow:0 8px 28px rgba(15,23,42,0.14);z-index:60}',
