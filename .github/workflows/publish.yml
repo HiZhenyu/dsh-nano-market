@@ -51,72 +51,44 @@ jobs:
       - name: Plugin build + test sync guard
         run: |
           set -e
-          drifted=0
           for pkg in plugins/*/; do
             [ -f "$pkg/package.json" ] || continue
             echo "=== $pkg"
             has() { node -e "process.exit(require('./$pkg/package.json').scripts?.$1 ? 0 : 1)"; }
-            # 有 lockfile 才 npm ci；没有就跳过（模板不强制提交 lockfile）
             if [ -f "$pkg/package-lock.json" ]; then
               npm --prefix "$pkg" ci
-            else
-              echo "  (no package-lock.json — skipping npm ci)"
             fi
-            # build BEFORE test: the plugin tests consume lib/, so they must run against
-            # the current source's fresh artifacts, not a stale committed copy.
             if has build; then
               npm --prefix "$pkg" run build
             fi
             if has test; then
               npm --prefix "$pkg" test
             fi
-            # lib/ 必须存在（市场装的就是 lib/）；git status --porcelain 同时捕获
-            # 已修改与未跟踪（git diff 只查已跟踪 = 忘提交 lib/ 会假绿）。
             if [ ! -d "$pkg/lib" ]; then
               echo "ERROR: $pkg has no lib/ directory (market installs lib/; run a build or remove the plugin)"
               exit 1
             fi
-            if [ -n "$(git status --porcelain -- "$pkg/lib" "$pkg/src/market-snapshot.json")" ]; then
-              drifted=1
+            # 漂移拦截只在 PR 通道生效（防改 src 忘提交 lib/）。
+            # main 的 push / schedule / workflow_dispatch 重建只从实时 registry 生成最新 dist/ 并部署 Pages，
+            # 不在 CI 里自动切分支、推提交或开 PR（仓库 Actions 未开创建 PR 权限、main 禁止直推；
+            # nano-market 内嵌离线快照随其自身发版构建自然更新，不影响线上索引）。
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              if [ -n "$(git status --porcelain -- "$pkg/lib" "$pkg/src/market-snapshot.json")" ]; then
+                echo "ERROR: $pkg 构建产物与提交内容不一致（源码改了未重新构建提交 lib/）："
+                git status --porcelain -- "$pkg/lib" "$pkg/src/market-snapshot.json"
+                exit 1
+              fi
             fi
           done
-
-          # 漂移语义（2026-12-24 订正）：
-          #   lib/ 纯源码派生 → 漂移 = 源码改了没提交构建输出，PR 通道判死阻断合并（原语义保持）。
-          #   市场快照派生自 src + **实时 registry** → 每次插件发版必然漂移；判死 = 每次发版后的
-          #   即时重建通道必红（实证两案：dsh-remote 0.7.1 连红 4 天；connect-lark 0.3.1 即时重建红）。
-          # 自愈（仅 main 重建通道）：CI 刚用当前源码 + 实时 registry 重新生成产物，与源码必然同源——
-          #   自动提交到分支并开 PR，部署用本 run 的全新 dist 继续。PR 由负责人合并后仓库内快照归位。
-          if [ "$drifted" = 1 ]; then
-            echo "drifted artifacts:"
-            git status --porcelain -- plugins/
-            if [ "${{ github.event_name }}" = "pull_request" ]; then
-              echo "PR 通道：构建产物/市场快照与提交内容不一致 = 源码改了没提交构建输出 → 红灯阻断合并（原语义保持）"
-              exit 1
-            fi
-            branch="chore/auto-sync-snapshot-$(date -u +%Y%m%dT%H%M%SZ)"
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git checkout -b "$branch"
-            git add plugins/
-            git commit -m "chore(nano-market): 同步市场快照与构建产物（registry 漂移自愈，run ${{ github.run_id }})"
-            git push origin "$branch"
-            gh pr create --base main --head "$branch" \
-              --title "chore: 自动同步市场快照与构建产物" \
-              --body "publish 构建时检测到生成物与提交内容漂移（registry 新版本发布所致）。内容 = 以当前源码 + 实时 registry 重新生成的构建产物；合并后仓库内快照归位，下一次重建恢复绿。" \
-            || echo "(PR 创建失败或已存在——不阻断部署)"
-            echo "自愈 PR 已创建；部署继续。"
-          else
-            echo "guard: all in-repo plugin build outputs in sync."
-          fi
+          echo "guard: plugin build + test passed."
 
       - uses: actions/upload-pages-artifact@v5
         with:
           path: dist
   deploy:
     needs: build
-    # deploy only on real main pushes, never on PR runs
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule'
+    # deploy on real main pushes, 6h schedules and manual/release-triggered workflow_dispatch (never on PR runs)
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     permissions:
       pages: write
       id-token: write
