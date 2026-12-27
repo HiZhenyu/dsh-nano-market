@@ -146,8 +146,11 @@ function render() {
 test("渲染探针：非空快照首渲染不抛错、无安装按钮、水合窗口开关禁用（fail-closed）", async () => {
   const tree = render(); // 旧代码在此处抛 freshConfirmed ReferenceError（一轮 P0）
   const acc = collect(tree);
-  // 自我列出修复后市场行不含 nano-market 自己 → 2 行
-  assert.equal(Object.keys(acc.rows).length, 2);
+  // 自我列出修复后市场行不含 nano-market 自己；期望行集合动态对齐构建期内联快照中的所有非自身插件
+  const snapshot = JSON.parse(readFileSync(join(here, "../src/market-snapshot.json"), "utf8"));
+  const expectedNonSelf = (snapshot.entries || []).map((e) => e.name).filter((n) => n !== "@oh-summy/nano-market").sort();
+  assert.ok(expectedNonSelf.includes("@oh-summy/dsh-remote") && expectedNonSelf.includes("@oh-summy/connect-lark"));
+  assert.deepEqual(Object.keys(acc.rows).sort(), expectedNonSelf);
   assert.ok(acc.rows["@oh-summy/dsh-remote"]);
   assert.equal(acc.rows["@oh-summy/nano-market"], undefined);
   for (const row of Object.values(acc.rows)) {

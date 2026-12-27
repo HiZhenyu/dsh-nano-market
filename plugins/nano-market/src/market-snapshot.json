@@ -97,8 +97,8 @@
         "zh": "DataVoice 数说"
       },
       "description": {
-        "en": "Multi-source data access for DSH: register BigQuery, local files, SQLite, Feishu and Google Sheets; reference any table with inline @source.table; grow self-evolving table profiles (business rules flow back with approval).",
-        "zh": "DSH 多源数据接入：登记 BigQuery、本地文件、SQLite、飞书、Google 表格；@源.表 内联引用分析；表档案自进化（业务规则持续回填，先审批后生效）。"
+        "zh": "数说 · 数据分析工作台：接入本地 CSV/Excel/Parquet、SQLite/PG/MySQL/ClickHouse、飞书/Google 表格与 BigQuery，@数据源自动附数据快照与只读 SQL 分析。",
+        "en": "DataVoice — data-analysis workspace: connect local CSV/Excel/Parquet, SQLite/PG/MySQL/ClickHouse, Feishu/Google Sheets and BigQuery; @-reference injects live data context and read-only SQL analytics."
       },
       "icon": "https://oh-summy.github.io/dsh-nano-market/icons/data-voice.svg",
       "versions": [
