@@ -1,22 +1,25 @@
 // @oh-summy/data-voice — 落盘层（~/.datavoice 宿主数据，插件升级不触碰）。
 // 布局：
-//   <dataDir>/sources.json                     源注册表（仅非敏感连接参数）
-//   <dataDir>/workspaces/<tenant>/sources/<sid>/tables/<tid>/profile.md   表档案（事实源）
-// 一期红线：tenantId 恒 default（目录层级保留，无切换）；档案 YAML 头 + 「## 标签」正文；
-// 路径白名单（等价 [A-Za-z0-9_.-]，即计划所称 [\w.-]+）且禁 '..'，防目录逃逸；一切写操作过全局串行链（writeChain）。
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+//   <dataDir>/sources.json（仅无 configEditor 时的源注册表兜底）
+//   <dataDir>/workspaces/<tenant>/sources/<sid>/source-profile.json                源级数据档案（纯 JSON）
+//   <dataDir>/workspaces/<tenant>/sources/<sid>/tables/<tid>/profile.json         表级数据档案（纯 JSON，唯一事实源）
+// 纪律：AI 只传参、仅代码写盘；一切写与「读-改-写」操作在全局串行链中执行并采用「临时文件 + 原子 rename」落盘；
+// 一期旧 profile.md 首次读取自动一次性迁移为 profile.json（此后不再读取/维护旧 md）。
+import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { DataVoiceError, type ColumnSchema, type ProfileDoc, type SourceConfig } from './types.js';
+import { DataVoiceError, type ColumnSchema, type SourceConfig } from './types.js';
 import { SOURCE_KINDS } from './sql-util.js';
+import {
+  type DataProfile, type ProposalInput, type RuleBucket,
+  buildProposal, approveProfileChange, rejectProfileChange, removeRuleEntry,
+  createDraftProfile, normalizeLoadedProfile, withSchemaSnapshot,
+} from './profile.js';
 
-const BS = String.fromCharCode(92); // 运行时反斜杠字符（用于转义解算，避免转写层歧义）
 const VISIBILITIES: readonly string[] = ['personal', 'shared'];
-
-// 白名单（等价 [\w.-]+，显式字符类避免正则转义歧义）+ 禁 '..' 段
 const ID_WHITELIST = /^[A-Za-z0-9_.-]+$/;
-
-const TABLE_ID_WHITELIST = /^[\p{L}\p{N}_]([\p{L}\p{N}_. -]*[\p{L}\p{N}_-])?$/u; // 支持中文/英文/数字表名，禁斜杠与首尾点空格
+const TABLE_ID_WHITELIST = /^[\p{L}\p{N}_]([\p{L}\p{N}_. -]*[\p{L}\p{N}_-])?$/u;
 
 function checkId(value: string, what: string): string {
   const ok = what === 'tableId'
@@ -48,211 +51,50 @@ async function writeRegistry(dir: string, sources: SourceConfig[]): Promise<void
   await writeFile(path.join(dir, 'sources.json'), JSON.stringify({ schema: 1, sources }, null, 2) + '\n', 'utf8');
 }
 
-// ---- 最小 YAML（仅覆盖 profile 档案序列化/反序列化所需子集，零依赖）----
-// 我们自产的档案只用：标量（JSON 双引号串 / 布尔 / null）、[]、{}、两空格缩进嵌套 map、
-// 「- 」起的标量列表与 map 列表。解析器只认这一子集，手改档案写花 → 读档返回 null（按缺失处理）。
-
-function emitYaml(doc: ProfileDoc): string {
-  const out: string[] = [];
-  out.push('source: ' + JSON.stringify(doc.source));
-  out.push('table: ' + JSON.stringify(doc.table));
-  if (doc.displayName !== undefined) out.push('displayName: ' + JSON.stringify(doc.displayName));
-  out.push('updatedAt: ' + JSON.stringify(doc.updatedAt));
-  const snap = doc.schemaSnapshot;
-  if (snap) {
-    out.push('schemaSnapshot:');
-    out.push('  columns:');
-    for (const col of snap.columns) {
-      out.push('    - name: ' + JSON.stringify(col.name));
-      out.push('      type: ' + JSON.stringify(col.type));
-      out.push('      nullable: ' + String(col.nullable));
-      if (col.sample !== undefined) out.push('      sample: ' + JSON.stringify(String(col.sample)));
-    }
-    out.push('  probedAt: ' + JSON.stringify(snap.probedAt));
-  }
-  out.push(doc.tags.length === 0 ? 'tags: []' : 'tags:');
-  for (const t of doc.tags) out.push('  - ' + JSON.stringify(t));
-  out.push('access: ' + JSON.stringify(doc.access));
-  if (doc.freshness !== undefined) out.push('freshness: ' + JSON.stringify(doc.freshness));
-  out.push(doc.rules.length === 0 ? 'rules: []' : 'rules:');
-  for (const r of doc.rules) {
-    out.push('  - id: ' + JSON.stringify(r.id));
-    out.push('    kind: ' + JSON.stringify(r.kind));
-    out.push('    subject: ' + JSON.stringify(r.subject));
-    out.push('    status: ' + JSON.stringify(r.status));
-  }
-  return out.join('\n');
+async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
+  await mkdir(path.dirname(file), { recursive: true });
+  const tmp = file + '.' + process.pid + '.' + randomBytes(4).toString('hex') + '.tmp';
+  await writeFile(tmp, JSON.stringify(value, null, 2) + '\n', 'utf8');
+  await rename(tmp, file);
 }
 
-function indentOf(line: string): number {
-  let n = 0;
-  while (n < line.length && (line[n] === ' ' || line[n] === '\t')) n++;
-  return n;
-}
-
-function parseScalar(tok: string): unknown {
-  const t = tok.trim();
-  if (t === '') return null;
-  if (t === 'null' || t === '~') return null;
-  if (t === 'true') return true;
-  if (t === 'false') return false;
-  if (t.startsWith('"')) {
-    let s = t.slice(1);
-    if (s.endsWith('"')) s = s.slice(0, -1);
-    // 反解双引号转义（自产 YAML 只用 JSON 引号）：反斜杠+引号 -> 引号；双反斜杠 -> 单反斜杠
-    return s.split(BS + '"').join('"').split(BS + BS).join(BS);
-  }
-  if (/^-?[0-9]+([.][0-9]+)?$/.test(t)) return Number(t);
-  return t;
-}
-
-function looksLikeMap(text: string): boolean {
-  const t = text.trim();
-  if (t === '' || t.startsWith('- ')) return false;
-  return t.indexOf(':') > 0;
-}
-
-type MiniLine = { indent: number; text: string }; // text = 去掉缩进后的内容
-
-function toMiniLines(lines: string[]): MiniLine[] {
-  const out: MiniLine[] = [];
-  for (const raw of lines) {
-    const t = raw.trim();
-    if (t === '' || t.startsWith('#')) continue;
-    out.push({ indent: indentOf(raw), text: t });
-  }
-  return out;
-}
-
-/** 从 from 起收集缩进 >= childBase 的连续块，重排成「原缩进 + 内容」的原始行（供递归解析）。 */
-function collectBlock(arr: MiniLine[], from: number, childBase: number): { child: string[]; next: number } {
-  let j = from;
-  const child: string[] = [];
-  while (j < arr.length && arr[j].indent >= childBase) {
-    child.push(' '.repeat(arr[j].indent) + arr[j].text);
-    j++;
-  }
-  return { child, next: j };
-}
-
-function parseMiniMapRaw(lines: string[], base: number): Record<string, unknown> {
-  const arr = toMiniLines(lines);
-  let i = 0;
-  const obj: Record<string, unknown> = {};
-  while (i < arr.length && arr[i].indent === base && !arr[i].text.startsWith('- ')) {
-    const line = arr[i].text;
-    const ci = line.indexOf(':');
-    if (ci <= 0) { i++; continue; }
-    const key = String(parseScalar(line.slice(0, ci)));
-    const rest = line.slice(ci + 1).trim();
-    i++;
-    if (rest === '') {
-      if (i < arr.length && arr[i].indent > base) {
-        const childBase = arr[i].indent;
-        const { child, next } = collectBlock(arr, i, childBase);
-        const first = (child[0] ?? '').trim();
-        obj[key] = first.startsWith('- ') ? parseMiniListRaw(child, childBase) : parseMiniMapRaw(child, childBase);
-        i = next;
-      } else {
-        obj[key] = null;
-      }
-    } else if (rest === '[]') obj[key] = [];
-    else if (rest === '{}') obj[key] = {};
-    else obj[key] = parseScalar(rest);
-  }
-  return obj;
-}
-
-function parseMiniListRaw(lines: string[], base: number): unknown[] {
-  const sub = toMiniLines(lines);
-  let i = 0;
-  const out: unknown[] = [];
-  while (i < sub.length && sub[i].indent === base && sub[i].text.startsWith('- ')) {
-    const text = sub[i].text; // trimmed
-    i++;
-    const inline = text.slice(2).trim();
-    if (inline === '' || inline === '-') {
-      // 裸项：子块或 null
-      if (i < sub.length && sub[i].indent > base) {
-        const childBase = sub[i].indent;
-        const { child, next } = collectBlock(sub, i, childBase);
-        const first = (child[0] ?? '').trim();
-        out.push(first.startsWith('- ') ? parseMiniListRaw(child, childBase) : parseMiniMapRaw(child, childBase));
-        i = next;
-      } else {
-        out.push(null);
-      }
-      continue;
-    }
-    if (inline.indexOf(':') >= 0 && looksLikeMap(inline)) {
-      // 行内 map 首键：'    - name: x' 视为 (base+2) 缩进的 map 块起头，续行同缩进
-      const pad = ' '.repeat(base + 2);
-      const block: string[] = [pad + inline];
-      while (i < sub.length && sub[i].indent === base + 2 && !sub[i].text.startsWith('- ')) {
-        block.push(' '.repeat(sub[i].indent) + sub[i].text);
-        i++;
-      }
-      out.push(parseMiniMapRaw(block, base + 2));
-    } else {
-      out.push(parseScalar(inline));
+/** 把一期旧 profile.md 一次性迁移为 JSON 档案（提取 tags/displayName/正文 note；schema 若未提取成功由下次懒探查补齐）。 */
+function migrateLegacyMarkdown(text: string, init: { sourceId: string; tableId: string; sourceKind: string }): DataProfile {
+  let head = text;
+  let body = '';
+  if (text.startsWith('---\n')) {
+    const end = text.indexOf('\n---\n');
+    if (end !== -1) {
+      head = text.slice(4, end);
+      body = text.slice(end + 5).trim();
     }
   }
-  return out;
-}
-
-function parseMiniYaml(text: string): unknown {
-  const lines = toMiniLines(text.split('\n'));
-  if (lines.length === 0) return null;
-  const raw = lines.map((l) => ' '.repeat(l.indent) + l.text);
-  if (lines[0].text.startsWith('- ')) return parseMiniListRaw(raw, lines[0].indent);
-  return parseMiniMapRaw(raw, lines[0].indent);
-}
-
-function normalizeSnapshot(v: unknown): ColumnSchema | undefined {
-  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
-  const s = v as Record<string, unknown>;
-  const colsRaw = Array.isArray(s.columns) ? s.columns : undefined;
-  if (!colsRaw) return undefined;
-  const cols = colsRaw.map((c) => {
-    const o = (c ?? {}) as Record<string, unknown>;
-    return {
-      name: String(o.name ?? ''),
-      type: String(o.type ?? 'string'),
-      nullable: o.nullable === undefined ? true : Boolean(o.nullable),
-      ...(typeof o.sample === 'string' ? { sample: o.sample } : {}),
-    };
+  const tags: string[] = [];
+  const tagMatch = head.match(/^tags:\s*\[([^\]]*)\]/m);
+  if (tagMatch) {
+    for (const m of tagMatch[1].matchAll(/"([^"]*)"/g)) if (m[1]) tags.push(m[1]);
+  }
+  const dmMatch = head.match(/^displayName:\s*"?([^"\n]+)"?\s*$/m);
+  const displayName = dmMatch ? dmMatch[1].trim() : undefined;
+  // 提取 JSON 化的 schemaSnapshot 片段：旧格式 columns 数组项含 name/type/nullable 行，交由下次 schema 探查精确刷新，这里不手解 YAML。
+  const cleanBody = body.replace(/^##\s*标签\s*/m, '').trim();
+  const draft = createDraftProfile({
+    scope: 'table', sourceId: init.sourceId, sourceKind: init.sourceKind, tableName: init.tableId,
+    ...(displayName ? { displayName } : {}), tags, ...(cleanBody ? { note: cleanBody } : {}),
   });
-  return { columns: cols, probedAt: typeof s.probedAt === 'string' ? s.probedAt : String(s.probedAt ?? '') };
-}
-
-function normalizeDoc(raw: unknown): ProfileDoc {
-  const o = (raw ?? {}) as Record<string, unknown>;
-  const src = typeof o.source === 'string' ? o.source : String(o.source ?? '');
-  const tbl = typeof o.table === 'string' ? o.table : String(o.table ?? '');
-  if (src === '' || tbl === '') throw new DataVoiceError('corrupt-profile', '档案 YAML 头缺 source/table 字段');
-  const tagsRaw = o.tags;
-  const rulesRaw = o.rules;
-  return {
-    source: src,
-    table: tbl,
-    ...(typeof o.displayName === 'string' && o.displayName !== '' ? { displayName: o.displayName } : {}),
-    updatedAt: typeof o.updatedAt === 'string' ? o.updatedAt : String(o.updatedAt ?? ''),
-    ...(normalizeSnapshot(o.schemaSnapshot) ? { schemaSnapshot: normalizeSnapshot(o.schemaSnapshot) } : {}),
-    tags: Array.isArray(tagsRaw) ? tagsRaw.map((t) => String(t)) : [],
-    access: typeof o.access === 'string' ? o.access : String(o.access ?? ''),
-    ...(typeof o.freshness === 'string' ? { freshness: o.freshness } : {}),
-    rules: Array.isArray(rulesRaw)
-      ? rulesRaw.map((r) => {
-          const ro = (r ?? {}) as Record<string, unknown>;
-          return {
-            id: String(ro.id ?? ''),
-            kind: String(ro.kind ?? ''),
-            subject: String(ro.subject ?? ''),
-            status: String(ro.status ?? ''),
-          };
-        })
-      : [],
-  };
+  // 尝试从旧 YAML 头提取简单列定义（name/type/nullable/sample），保证懒加载前 index.json 仍能看到字段列表
+  const cols: ColumnSchema['columns'] = [];
+  const colRegex = /- name:\s*"([^"]+)"\s*\n\s+type:\s*"([^"]+)"\s*\n\s+nullable:\s*(true|false)(?:\s*\n\s+sample:\s*"([^"]*)")?/g;
+  for (const m of head.matchAll(colRegex)) {
+    cols.push({ name: m[1], type: m[2], nullable: m[3] === 'true', ...(m[4] !== undefined ? { sample: m[4] } : {}) });
+  }
+  const probedM = head.match(/probedAt:\s*"([^"]+)"/);
+  if (cols.length > 0) {
+    const probedAt = probedM ? probedM[1] : new Date().toISOString();
+    draft.schemaSnapshot = { columns: cols, probedAt };
+    draft.freshness = probedAt;
+  }
+  return draft;
 }
 
 const GLOBAL_CHAIN_KEY = '__DATA_VOICE_WRITE_CHAIN__';
@@ -260,10 +102,7 @@ type GlobalWithChain = typeof globalThis & { [GLOBAL_CHAIN_KEY]?: Promise<void> 
 
 export class DataVoiceStore {
   readonly dataDir: string;
-  /** 全局串行写链：跨 HMR 模块实例唯一（挂在 globalThis，参照 connect-lark globalThis 链注释，防 nested transactions）。 */
   writeChain: Promise<void>;
-
-  /** config 驱动模式（v2）：注册表 = config.sources（volatile 实时 getter），写操作经 onPersist 回调落到 configEditor。 */
   private getSources: (() => SourceConfig[]) | null;
   private onPersist: ((sources: SourceConfig[]) => Promise<void>) | null;
 
@@ -271,11 +110,9 @@ export class DataVoiceStore {
     this.dataDir = path.resolve(dataDir && dataDir.trim() !== '' ? dataDir : path.join(homedir(), '.datavoice'));
     this.getSources = typeof options?.getSources === 'function' ? options.getSources : null;
     this.onPersist = typeof options?.onPersist === 'function' ? options.onPersist : null;
-    // 兼容早期 ~/.data-voice 目录残留：仅当新目录尚不存在时一次性改名迁移。
-    // 幂等：迁移后旧路径不存在，二次装载直接跳过；显式 dataDir 不触发（用户明确指定了落点）。
-    const target = this.dataDir;
     if (!dataDir || dataDir.trim() === '') {
       const legacy = path.join(homedir(), '.data-voice');
+      const target = this.dataDir;
       void (async () => {
         try {
           await stat(legacy);
@@ -288,20 +125,12 @@ export class DataVoiceStore {
     g[GLOBAL_CHAIN_KEY] = this.writeChain;
   }
 
-  /** 把一次写操作接进全局串行链：前序失败不阻塞后续（单条坏档案/坏写不阻塞整库）。 */
   private chain<T>(task: () => Promise<T>): Promise<T> {
     const run = this.writeChain.then(task);
-    const next = run.then(
-      () => undefined,
-      () => undefined,
-    ) as Promise<void>;
+    const next = run.then(() => undefined, () => undefined) as Promise<void>;
     this.writeChain = next;
     (globalThis as GlobalWithChain)[GLOBAL_CHAIN_KEY] = next;
     return run;
-  }
-
-  private profilePath(tenant: string, sourceId: string, tableId: string): string {
-    return path.join(this.dataDir, 'workspaces', tenant, 'sources', sourceId, 'tables', tableId, 'profile.md');
   }
 
   private async readSourceList(): Promise<SourceConfig[]> {
@@ -317,7 +146,6 @@ export class DataVoiceStore {
     return this.chain(() => this.readSourceList());
   }
 
-  /** 原子「读-改-写」统一入口：无论 config 模式还是文件模式都只过一条串行链，杜绝并发覆盖。 */
   updateSources(mutator: (current: SourceConfig[]) => SourceConfig[] | null): Promise<SourceConfig[]> {
     return this.chain(async () => {
       const current = await this.readSourceList();
@@ -357,62 +185,164 @@ export class DataVoiceStore {
       return next.length === cur.length ? null : next;
     }).then(() => undefined);
   }
-  /** 读档案；档案缺失或 YAML 头损坏 → null（单条坏档案不阻塞整库加载，§10；刷新时重建）。 */
-  async readProfile(tenant: string, sourceId: string, tableId: string): Promise<ProfileDoc | null> {
-    const file = await this.readProfileFile(tenant, sourceId, tableId);
-    return file ? file.doc : null;
+
+  // ==================== 数据档案（纯 JSON）存储：内部 *Unlocked 不进锁，公开方法统一进 chain 防嵌套死锁 ====================
+
+  private profileJsonPath(tenant: string, sourceId: string, tableId?: string): string {
+    const base = path.join(this.dataDir, 'workspaces', checkId(tenant, 'tenantId'), 'sources', checkId(sourceId, 'sourceId'));
+    return tableId !== undefined
+      ? path.join(base, 'tables', checkId(tableId, 'tableId'), 'profile.json')
+      : path.join(base, 'source-profile.json');
   }
 
-  /** 读档案（扩展方法，供工具渲染「档案全文 = YAML 头键值行 + 正文」）；缺失/损坏 → null。 */
-  async readProfileFile(tenant: string, sourceId: string, tableId: string): Promise<{ doc: ProfileDoc; body: string } | null> {
-    const t = checkId(tenant, 'tenantId');
-    const s = checkId(sourceId, 'sourceId');
-    const tb = checkId(tableId, 'tableId');
-    const file = this.profilePath(t, s, tb);
-    let text: string;
+  private legacyMdPath(tenant: string, sourceId: string, tableId: string): string {
+    return path.join(this.dataDir, 'workspaces', checkId(tenant, 'tenantId'), 'sources', checkId(sourceId, 'sourceId'), 'tables', checkId(tableId, 'tableId'), 'profile.md');
+  }
+
+  private async readProfileUnlocked(tenant: string, sourceId: string, tableId?: string, sourceKindHint?: string): Promise<DataProfile | null> {
+    const file = this.profileJsonPath(tenant, sourceId, tableId);
     try {
-      text = await readFile(file, 'utf8');
-    } catch {
-      return null; // 档案不存在（懒建档由工具完成）
+      const raw = await readFile(file, 'utf8');
+      try {
+        return normalizeLoadedProfile(JSON.parse(raw));
+      } catch (e) {
+        throw new DataVoiceError('corrupt-profile', '数据档案 JSON 损坏或不合规范（已保留原文件不覆盖）: ' + file + '（' + (e as Error).message + '）');
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
-    // 档案 = YAML 头（--- 包裹）+ Markdown 正文（「## 标签」小节）
-    let head = text;
-    let body = '';
-    if (text.startsWith('---\n')) {
-      const end = text.indexOf('\n---', 4);
-      if (end !== -1) {
-        head = text.slice(4, end);
-        const after = text.slice(end + 5);
-        body = after.startsWith('\n') ? after.slice(1) : after;
+    // profile.json 不存在时，尝试一次性迁移旧 profile.md（只迁移一次，生成 json 后永远只读 json）
+    if (tableId !== undefined) {
+      try {
+        const mdText = await readFile(this.legacyMdPath(tenant, sourceId, tableId), 'utf8');
+        const migrated = migrateLegacyMarkdown(mdText, { sourceId, tableId, sourceKind: sourceKindHint || 'unknown' });
+        await writeJsonAtomic(file, migrated);
+        return migrated;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
     }
-    let raw: unknown;
-    try {
-      raw = parseMiniYaml(head);
-    } catch {
-      return null;
-    }
-    try {
-      return { doc: normalizeDoc(raw), body };
-    } catch {
-      return null; // 损坏档案按缺失处理，刷新时重建
-    }
+    return null;
   }
 
-  /** 写档案：路径 workspaces/<tenant>/sources/<sid>/tables/<tid>/profile.md（YAML 头 + 「## 标签」正文），过全局串行写链。 */
-  async writeProfile(tenant: string, doc: ProfileDoc): Promise<void> {
-    if (doc === null || typeof doc !== 'object') throw new DataVoiceError('bad-profile', 'doc 必须是 ProfileDoc');
-    const t = checkId(tenant, 'tenantId');
-    const s = checkId(typeof doc.source === 'string' ? doc.source : '', 'sourceId');
-    const tb = checkId(typeof doc.table === 'string' ? doc.table : '', 'tableId');
-    if (typeof doc.updatedAt !== 'string') throw new DataVoiceError('bad-profile', 'updatedAt 必须是字符串');
-    const file = this.profilePath(t, s, tb);
-    const existing = await this.readProfileFile(t, s, tb).catch(() => null);
-    const body = existing && existing.body.trim() ? existing.body.trimEnd() + '\n' : '## 标签\n';
-    const content = '---\n' + emitYaml(doc) + '\n---\n' + body;
+  private async writeProfileUnlocked(tenant: string, profile: DataProfile): Promise<DataProfile> {
+    const clean = normalizeLoadedProfile(profile);
+    await writeJsonAtomic(this.profileJsonPath(tenant, clean.source_id, clean.scope === 'table' ? clean.table_name : undefined), clean);
+    return clean;
+  }
+
+  readProfile(tenant: string, sourceId: string, tableId?: string, sourceKindHint?: string): Promise<DataProfile | null> {
+    return this.chain(() => this.readProfileUnlocked(tenant, sourceId, tableId, sourceKindHint));
+  }
+
+  /** schema 探查/懒建档入口：已有档案只更新 schema 快照，绝不覆盖 overview/rules/pending/note。 */
+  upsertSchemaSnapshot(tenant: string, opts: {
+    sourceId: string; tableId: string; sourceKind: string; schema: ColumnSchema;
+    displayName?: string; access?: string; tags?: string[];
+  }): Promise<DataProfile> {
     return this.chain(async () => {
-      await mkdir(path.dirname(file), { recursive: true });
-      await writeFile(file, content, 'utf8');
+      const existing = await this.readProfileUnlocked(tenant, opts.sourceId, opts.tableId, opts.sourceKind);
+      const next: DataProfile = existing
+        ? withSchemaSnapshot(existing, opts.schema, opts.displayName, opts.access)
+        : createDraftProfile({
+            scope: 'table', sourceId: opts.sourceId, sourceKind: opts.sourceKind, tableName: opts.tableId,
+            ...(opts.displayName ? { displayName: opts.displayName } : {}), schemaSnapshot: opts.schema,
+            tags: opts.tags || [], ...(opts.access ? { access: opts.access } : {}),
+          });
+      await this.writeProfileUnlocked(tenant, next);
+      return next;
+    });
+  }
+
+  proposeRule(tenant: string, opts: {
+    sourceId: string; tableId?: string; sourceKind: string; displayName?: string; input: ProposalInput; skipCategoryCheck?: boolean;
+  }): Promise<{ nextProfile: DataProfile; proposal?: DataProfile['pending'][number]; filtered?: { action: 'discarded' | 'deferred'; message: string } }> {
+    return this.chain(async () => {
+      const existing = await this.readProfileUnlocked(tenant, opts.sourceId, opts.tableId, opts.sourceKind);
+      const base = existing || createDraftProfile({
+        scope: opts.tableId !== undefined ? 'table' : 'source', sourceId: opts.sourceId, sourceKind: opts.sourceKind,
+        ...(opts.tableId !== undefined ? { tableName: opts.tableId } : {}),
+        ...(opts.displayName ? { displayName: opts.displayName } : {}),
+      });
+      const res = buildProposal(base, opts.input, { ...(opts.skipCategoryCheck ? { skipCategoryCheck: true } : {}) });
+      if (res.proposal) await this.writeProfileUnlocked(tenant, res.nextProfile);
+      return { nextProfile: res.nextProfile, ...(res.proposal ? { proposal: res.proposal } : {}), ...(res.filtered ? { filtered: res.filtered } : {}) };
+    });
+  }
+
+  approveRule(tenant: string, opts: {
+    sourceId: string; tableId?: string; sourceKind: string; displayName?: string; pendingId?: string; direct?: ProposalInput;
+  }): Promise<{ nextProfile: DataProfile; applied: DataProfile['pending'][number]; assignedRulesId?: number }> {
+    return this.chain(async () => {
+      const existing = await this.readProfileUnlocked(tenant, opts.sourceId, opts.tableId, opts.sourceKind);
+      const base = existing || createDraftProfile({
+        scope: opts.tableId !== undefined ? 'table' : 'source', sourceId: opts.sourceId, sourceKind: opts.sourceKind,
+        ...(opts.tableId !== undefined ? { tableName: opts.tableId } : {}),
+        ...(opts.displayName ? { displayName: opts.displayName } : {}),
+      });
+      const res = approveProfileChange(base, {
+        ...(opts.pendingId ? { pendingId: opts.pendingId } : {}),
+        ...(opts.direct ? { direct: opts.direct } : {}),
+      });
+      await this.writeProfileUnlocked(tenant, res.nextProfile);
+      return { nextProfile: res.nextProfile, applied: res.applied, ...(res.assignedRulesId !== undefined ? { assignedRulesId: res.assignedRulesId } : {}) };
+    });
+  }
+
+  rejectRule(tenant: string, sourceId: string, tableId: string | undefined, pendingId: string): Promise<DataProfile> {
+    return this.chain(async () => {
+      const cur = await this.readProfileUnlocked(tenant, sourceId, tableId);
+      if (!cur) throw new DataVoiceError('not-found', '该数据档案不存在，无待审批提案: ' + pendingId);
+      const next = rejectProfileChange(cur, pendingId);
+      await this.writeProfileUnlocked(tenant, next);
+      return next;
+    });
+  }
+
+  deleteRule(tenant: string, sourceId: string, tableId: string | undefined, bucket: RuleBucket, rulesId: number): Promise<DataProfile> {
+    return this.chain(async () => {
+      const cur = await this.readProfileUnlocked(tenant, sourceId, tableId);
+      if (!cur) throw new DataVoiceError('not-found', '数据档案不存在');
+      const next = removeRuleEntry(cur, bucket, rulesId);
+      await this.writeProfileUnlocked(tenant, next);
+      return next;
+    });
+  }
+
+  listTableProfiles(tenant: string, sourceId?: string): Promise<Array<{ tableId: string; profile: DataProfile }>> {
+    return this.chain(async () => {
+      const safeTenant = checkId(tenant, 'tenantId');
+      const sourcesRoot = path.join(this.dataDir, 'workspaces', safeTenant, 'sources');
+      const sourceIds = sourceId !== undefined ? [checkId(sourceId, 'sourceId')] : await readdir(sourcesRoot).catch(() => []);
+      const out: Array<{ tableId: string; profile: DataProfile }> = [];
+      for (const sid of sourceIds) {
+        const tRoot = path.join(sourcesRoot, sid, 'tables');
+        const tids = await readdir(tRoot, { withFileTypes: true }).catch(() => []);
+        for (const d of tids) {
+          if (!d.isDirectory()) continue;
+          try {
+            const p = await this.readProfileUnlocked(tenant, sid, d.name);
+            if (p) out.push({ tableId: d.name, profile: p });
+          } catch { /* 单份坏档案跳过，不阻断整库 */ }
+        }
+      }
+      return out;
+    });
+  }
+
+  listSourceProfiles(tenant: string): Promise<Array<{ sourceId: string; profile: DataProfile }>> {
+    return this.chain(async () => {
+      const safeTenant = checkId(tenant, 'tenantId');
+      const sourcesRoot = path.join(this.dataDir, 'workspaces', safeTenant, 'sources');
+      const sourceIds = await readdir(sourcesRoot).catch(() => []);
+      const out: Array<{ sourceId: string; profile: DataProfile }> = [];
+      for (const sid of sourceIds) {
+        try {
+          const p = await this.readProfileUnlocked(tenant, sid);
+          if (p) out.push({ sourceId: sid, profile: p });
+        } catch { /* 跳过单份坏档案 */ }
+      }
+      return out;
     });
   }
 }

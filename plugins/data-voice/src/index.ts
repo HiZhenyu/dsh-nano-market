@@ -37,6 +37,8 @@ import { buildCandidatePreview, candidatePreviewKey, type CandidatePreview } fro
 import { createCredentialController, type CredentialSnapshot } from "./credential-controller.js";
 import { configureCredentials } from "./credentials.js";
 import { expandDataSourceInMessages } from "./ref-context.js";
+import { DATA_PROFILE_SKILLS } from "./profile-skills.js";
+import type { RuleBucket } from "./profile.js";
 
 // configEditor：源注册表写回宿主配置的必经服务（未声明 inject 则 ctx.configEditor 为 undefined）
 export const inject = ["tools", "workspaceRegistry", "configEditor"];
@@ -79,6 +81,9 @@ export const Config = z.object({
   // 凭据与授权设置页动作（JSON 字符串指令 + 自增序号）
   credAction: z.string().default('').volatile(),
   credNonce: z.number().default(0).volatile(),
+  // 侧边栏「数据档案」页的审批/编辑指令（JSON 字符串指令 + 自增序号，走 store 统一串行写锁）
+  profileAction: z.string().default('').volatile(),
+  profileNonce: z.number().default(0).volatile(),
 });
 
 // 宿主 configEditor 值可能是 volatile 包装（cosmokit）：归一为普通值再读（connect-lark plainConfig 同款）。
@@ -106,7 +111,8 @@ function plainConfig(config: unknown): { enabled: boolean; dataDir: string; acti
 
 // ---- 契约导出（测试与后续任务经 lib/index.mjs 消费；签名逐字见各源文件）----
 export { DataVoiceStore } from "./store.js";
-export type { SourceConfig, SourceKind, TableRef, ColumnSchema, ProfileDoc, Visibility } from "./types.js";
+export type { SourceConfig, SourceKind, TableRef, ColumnSchema, Visibility } from "./types.js";
+export type { DataProfile, ProfileOverview, RuleBucket, RuleEntry, PendingProposal } from "./profile.js";
 export { DataVoiceError } from "./types.js";
 
 function storeDataDir(dataDir: string): string {
@@ -190,10 +196,11 @@ export function apply(ctx: any, config: any = {}) {
     return next;
   };
 const DATA_VOICE_PROMPT_GUIDE = [
-  "<data_source> 或 @名称 的数据源引用（数说插件）：当用户消息引用了数据源时，插件会在发送给你的上下文里自动附带该源的 <referenced-data-sources> 真实数据快照（含数据类型、表名、字段和真实样本行）。",
-  "- 若上下文中已有 <referenced-data-sources> 真实数据快照，请直接基于其中的数据进行分析回答，不要再调用工具重复拉取同样的样本！",
-  "- 只有当用户需要精确全量统计（样本行数少于全表行数）、跨表复杂 JOIN 明细或特定行筛选时，才调用只读工具 datavoice_query（返回结构固定为 results 数组，每项含 label/columns/rows/rowCount/error）。多维度统计用 queries 数组一次提交多条 SELECT。",
-  "- 禁止使用 bash/find 去搜数据源底层文件路径、禁止运行 --help 摸索 lark-cli 等命令行，禁止为分析小表写 /tmp 脚本。",
+  '<data_source> 或 @名称 的数据源引用与数据档案（数说 Data Profile）：',
+  '- 当用户消息含 <data_source> 引用时，插件会自动附带 <referenced-data-sources> 真实数据快照（表名、字段与真实样本）。已有该快照时直接基于它分析，不要重复拉取同样样本。',
+  '- 若用户想查数据但未指定表，加载 Skill「datavoice-table-matching」按渐进式规范找表：先调 datavoice_profile_overviews 读实时概述，选 2~5 张候选表后用 datavoice_read_profile 读它们的完整数据档案规则，再用 datavoice_query 拉样本反查验证，命中 ask_users 规则先反问用户再算。',
+  '- 取数/样本验证统一用只读工具 datavoice_query（返回 results 数组），禁止用 bash/find 翻数据源底层路径、禁止摸索 --help。',
+  '- 对话中产生值得长期沉淀的稳定口径/公式/枚举场景/连表规范时，遵循 Skill「datavoice-rules-archive」的三分类过滤（只写真正必要的）向用户确认后沉淀进数据档案。',
 ].join("\n");
   const toolDisposer = registerDataVoiceTools(ctx, { store, tenant: plain.activeTenant, sync });
 
@@ -213,6 +220,50 @@ const DATA_VOICE_PROMPT_GUIDE = [
       });
     }
   } catch { }
+
+  // 原生注册两个数据档案 Skill 到宿主 ctx.skills（AI 可通过宿主 skill 工具直接加载，disposer 随插件卸载清理）
+  const skillDisposers: Array<() => void> = [];
+  try {
+    const skillsSvc = (typeof ctx.get === 'function' ? ctx.get('skills') : undefined) || (ctx as any).skills;
+    if (skillsSvc && typeof skillsSvc.register === 'function') {
+      for (const sk of DATA_PROFILE_SKILLS) {
+        try {
+          const off = skillsSvc.register({ name: sk.name, description: sk.description, whenToUse: sk.whenToUse, content: sk.content, source: 'runtime' });
+          if (typeof off === 'function') skillDisposers.push(off);
+        } catch (e) {
+          ctx?.logger?.warn?.('[data-voice] Skill 注册失败 ' + sk.name + ': ' + (e as Error).message);
+        }
+      }
+    }
+  } catch { /* 老宿主无 skills 服务时跳过（工具仍可用） */ }
+
+  // 侧边栏「数据档案」页操作入口：与 AI 工具 datavoice_rule_review 调用完全相同的 store 串行写方法（零重复实现）
+  const handleProfileAction = async (cmd: Record<string, unknown>): Promise<unknown> => {
+    const action = String(cmd.action || '');
+    const sourceId = String(cmd.sourceId || '');
+    const tableId = cmd.tableId ? String(cmd.tableId) : undefined;
+    if (!sourceId) throw new Error('缺少 sourceId');
+    const list = await store.listSources();
+    const cfg = list.find((s) => s.id === sourceId);
+    const kind = cfg ? cfg.kind : String(cmd.sourceKind || 'unknown');
+    if (action === 'approve') {
+      return store.approveRule(plain.activeTenant, { sourceId, ...(tableId ? { tableId } : {}), sourceKind: kind, pendingId: String(cmd.pendingId || '') });
+    }
+    if (action === 'reject') {
+      return { nextProfile: await store.rejectRule(plain.activeTenant, sourceId, tableId, String(cmd.pendingId || '')) };
+    }
+    if (action === 'save_overview') {
+      return store.approveRule(plain.activeTenant, { sourceId, ...(tableId ? { tableId } : {}), sourceKind: kind, direct: { action: 'update_overview', overview: (cmd.overview || {}) as never, rationale: '侧边栏本人编辑保存' } });
+    }
+    if (action === 'add_rule') {
+      return store.approveRule(plain.activeTenant, { sourceId, ...(tableId ? { tableId } : {}), sourceKind: kind, direct: { action: 'add_rule', bucket: String(cmd.bucket || '') as RuleBucket, rules_name: String(cmd.rules_name || ''), content: String(cmd.content || ''), origin: (cmd.origin === 'engineer' ? 'engineer' : 'business'), ...(cmd.sql ? { sql: String(cmd.sql) } : {}), ...(Array.isArray(cmd.cases) ? { cases: cmd.cases as never } : {}), rationale: '侧边栏本人直接新增规则' } });
+    }
+    if (action === 'delete_rule') {
+      return { nextProfile: await store.deleteRule(plain.activeTenant, sourceId, tableId, String(cmd.bucket || '') as RuleBucket, Number(cmd.rulesId)) };
+    }
+    throw new Error('未知的数据档案操作 action: ' + action);
+  };
+  try { (ctx as any).dataVoice = { ...(ctx as any).dataVoice, handleProfileAction }; } catch { /* ignore */ }
 
   void sync().catch(() => {}); // 装配即刷一次快照（best effort）
 
@@ -357,6 +408,7 @@ const DATA_VOICE_PROMPT_GUIDE = [
     },
   });
   let lastCredNonce = Number(readField('credNonce') || 0);
+  let lastProfileNonce = Number(readField('profileNonce') || 0);
   const initCredTimer = later(() => { void credController.handle(JSON.stringify({ action: 'refresh' })).catch(() => {}); }, 2200);
   let lastFsNonce = Number(readField('fsNonce') || 0);
   const initFsTimer = setTimeout(() => { void fsSetup.check().catch(() => {}); }, 1800);
@@ -402,8 +454,6 @@ const DATA_VOICE_PROMPT_GUIDE = [
   };
   const scheduleSync = (withDiscovery = false) => {
     if (syncTimer) clearTimeout(syncTimer);
-    for (const t of pendingTimers) clearTimeout(t);
-    pendingTimers.clear();
     syncTimer = setTimeout(() => { syncTimer = null; void sync().then(() => { if (withDiscovery) return runDiscovery(false); }).catch(() => {}); }, 200);
   };
   // 启动后自动探测一次（含按需启动本地 PG 实例，本机有实例/库即直接可见可选）
@@ -431,6 +481,12 @@ const DATA_VOICE_PROMPT_GUIDE = [
       try {
         const off = ctx.on(ev, (...args: unknown[]) => {
           if (ev === 'settings/document-updated' && args[0] !== undefined && String(args[0]) !== 'data-voice') return;
+          const pNonce2 = Number(readField('profileNonce') || 0);
+          if (pNonce2 !== lastProfileNonce) {
+            lastProfileNonce = pNonce2;
+            const pRaw = String(readField('profileAction') || '');
+            if (pRaw) later(() => { void handleProfileAction(JSON.parse(pRaw)).then(() => sync()).catch((e) => { ctx?.logger?.warn?.('[data-voice] 档案操作失败: ' + (e as Error).message); }); }, 80);
+          }
           const cN = Number(readField('credNonce') || 0);
           if (cN !== lastCredNonce) {
             lastCredNonce = cN;
@@ -484,6 +540,7 @@ const DATA_VOICE_PROMPT_GUIDE = [
     clearTimeout(bootProbeTimer);
     clearTimeout(initCredTimer);
     credController.dispose();
+    for (const off of skillDisposers) { try { off(); } catch { /* ignore */ } }
     toolDisposer();
     if (syncTimer) clearTimeout(syncTimer);
     for (const off of unsubs) { try { off(); } catch { /* ignore */ } }

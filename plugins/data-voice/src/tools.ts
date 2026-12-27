@@ -1,8 +1,9 @@
-// 7 个 agent 工具（名称与参数为对外契约，保持稳定）：datavoice_query + 源/表/档案/刷新/增删工具。
+// agent 工具：datavoice_query + 源/表/数据档案（渐进式概览、读档案、规则提案与审批）/刷新/增删。
 // 工具描述按 dsh-doc tool-design 规范：bounded outputs、参数规则放参数上、描述行为不描述实现、
 // 删除模型可从结果习得的约束（未注册源会直接从错误结果习得）。
-// 一期红线：不做权限判定、不做租户切换（tenant 来自装配，恒 default）、不做审批。
-import { DataVoiceError, type ProfileDoc, type SourceConfig, type TableRef } from './types.js';
+// 数据档案规范：AI 只传参经 store 串行写盘；审批双通道（工具审批与侧边栏审批共用同一 store 方法）。
+import { DataVoiceError, type SourceConfig, type TableRef } from './types.js';
+import { RULE_BUCKETS, RULE_BUCKET_SHORT, RULE_BUCKET_LABEL, buildOverviewCatalog, ruleTargetDescription, type ProposalInput } from './profile.js';
 import type { DataVoiceStore } from './store.js';
 import { getAdapter } from './adapters/contract.js';
 import { probeSource } from './probes.js';
@@ -43,8 +44,6 @@ async function findSource(store: DataVoiceStore, sourceId: string): Promise<Sour
   return cfg;
 }
 
-/** 懒建档：无档案表 → describeSchema + writeProfile + 样本缓存。 */
-
 async function fillPreviewCache(adapter: ReturnType<typeof getAdapter>, cfg: SourceConfig, tableId: string): Promise<void> {
   try {
     const rows = await adapter.sampleRows(cfg, tableId, 5);
@@ -52,62 +51,17 @@ async function fillPreviewCache(adapter: ReturnType<typeof getAdapter>, cfg: Sou
   } catch { /* 样本预览失败不影响 schema 建档 */ }
 }
 
-async function ensureProfile(store: DataVoiceStore, tenant: string, cfg: SourceConfig, tableId: string, displayName?: string): Promise<ProfileDoc> {
-  const existing = await store.readProfile(tenant, cfg.id, tableId);
-  if (existing) return existing;
-  const adapter = getAdapter(cfg.kind);
-  const schema = await adapter.describeSchema(cfg, tableId);
-  const now = new Date().toISOString();
-  const doc: ProfileDoc = {
-    source: cfg.id,
-    table: tableId,
-    ...(displayName && displayName !== tableId ? { displayName } : {}),
-    updatedAt: now,
-    schemaSnapshot: schema,
-    tags: [],
-    access: accessText(cfg.kind),
-    freshness: now,
-    rules: [],
-  };
-  await fillPreviewCache(adapter, cfg, tableId);
-  await store.writeProfile(tenant, doc);
-  return doc;
-}
-
-/** 档案全文渲染：YAML 头键值行 + 正文（「## 标签」小节）。 */
-function renderProfileText(doc: ProfileDoc, body: string): string {
-  const lines: string[] = [];
-  lines.push('# 表档案 ' + doc.source + '.' + doc.table);
-  lines.push('source: ' + doc.source);
-  lines.push('table: ' + doc.table);
-  lines.push('access: ' + doc.access);
-  lines.push('updatedAt: ' + doc.updatedAt);
-  if (doc.freshness) lines.push('freshness: ' + doc.freshness + '（schema 最后探查时间；数据新鲜度以源为准）');
-  lines.push('tags: ' + (doc.tags.length > 0 ? doc.tags.join(', ') : '（无）'));
-  const snap = doc.schemaSnapshot;
-  if (snap) {
-    lines.push('schemaSnapshot:');
-    for (const c of snap.columns) {
-      lines.push('  - ' + c.name + ': ' + c.type + (c.nullable ? '（可空）' : '') + (c.sample !== undefined ? ' 示例="' + c.sample + '"' : ''));
-    }
-    lines.push('  探查时间: ' + snap.probedAt);
-  }
-  if (doc.rules.length > 0) {
-    lines.push('rules:');
-    for (const r of doc.rules) lines.push('  - ' + r.id + ' [' + r.kind + '] ' + r.subject + '（' + r.status + '）');
-  } else {
-    lines.push('rules: （无）');
-  }
-  lines.push('---');
-  lines.push(body.trim() === '' ? '## 标签\n（暂无条目）' : body.trimEnd());
-  return lines.join('\n');
+/** 懒建档：无 schema 快照档案时探查 schema 写入（已有档案只读不重复打源）。 */
+async function ensureProfile(store: DataVoiceStore, tenant: string, cfg: SourceConfig, tableId: string, displayName?: string) {
+  const existing = await store.readProfile(tenant, cfg.id, tableId, cfg.kind);
+  if (existing && existing.schemaSnapshot) return existing;
+  const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
+  await fillPreviewCache(getAdapter(cfg.kind), cfg, tableId);
+  return store.upsertSchemaSnapshot(tenant, { sourceId: cfg.id, tableId, sourceKind: cfg.kind, schema, displayName, access: accessText(cfg.kind) });
 }
 
 function jsonText(_args: unknown, value: unknown): Array<{ type: 'text'; text: string }> {
   return [{ type: 'text', text: JSON.stringify(value, null, 2) }];
-}
-function rawText(_args: unknown, value: unknown): Array<{ type: 'text'; text: string }> {
-  return [{ type: 'text', text: String(value ?? '') }];
 }
 
 export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef[] {
@@ -179,28 +133,246 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
     },
   };
 
-  // ③ 读档案全文（YAML 头键值行 + 正文）；无档案时懒建档
+  // ③ 读数据档案（表级或源级；结构化 JSON 返回，档案懒建档时不改已有规则）
   const readProfile: DataVoiceToolDef = {
     name: 'datavoice_read_profile',
-    description: '读一张表的静态 schema 档案（注意：档案只含字段说明与少量样本，需要真实数据行或统计请直接用 datavoice_query）。读一张表的数据档案全文：schema 快照（列名/类型/可空/示例）+ 标签 + 规则 + 正文小节；档案缺失时先自动建档再返回。分析 @ 源.表 引用前先取上下文用。',
+    description: '读取一张表（或一个数据源）的完整数据档案 Data Profile（第一部分概述 overview + 第二部分全部已批准业务规则 rules + schema 快照）。用于拿到候选表后读取口径、指标公式、枚举场景、连表规则和示例 SQL。样本数据行请用 datavoice_query。',
     parameters: {
       type: 'object',
       properties: {
-        sourceId: { type: 'string', description: '数据源 id，取自 datavoice_list_sources' },
-        tableId: { type: 'string', description: '表的 tableId（datavoice_list_tables 返回值，不是 displayName）' },
+        sourceId: { type: 'string', description: '数据源 id' },
+        tableId: { type: 'string', description: '表的 tableId（传它读表级数据档案；不传则读该源的源级数据档案）' },
       },
-      required: ['sourceId', 'tableId'],
+      required: ['sourceId'],
       additionalProperties: false,
     },
-    output: { schema: { type: 'string' }, render: rawText },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { scope: { type: 'string' }, sourceId: { type: 'string' }, tableId: { type: 'string' }, profile: { type: 'object' }, message: { type: 'string' } },
+        required: ['scope', 'sourceId', 'tableId', 'profile', 'message'],
+      },
+      render: jsonText,
+    },
     async execute(args: any) {
       const sourceId = String(args?.sourceId ?? '').trim();
-      const tableId = String(args?.tableId ?? '').trim();
+      const tableId = args?.tableId ? String(args.tableId).trim() : undefined;
       const cfg = await findSource(store, sourceId);
-      const doc = await ensureProfile(store, tenant, cfg, tableId);
-      const file = await store.readProfileFile(tenant, cfg.id, tableId);
-      await deps.sync?.(); // 懒建档改变了索引快照
-      return renderProfileText(doc, file?.body ?? '');
+      if (tableId) {
+        const doc = await ensureProfile(store, tenant, cfg, tableId);
+        await deps.sync?.();
+        return { scope: 'table', sourceId, tableId, profile: doc, message: '已读取表级数据档案（overview 为适用场景概述，rules 为已批准规则，pending 为尚未批准的提案仅供参考不可当作正式规则）' };
+      }
+      const srcProf = await store.readProfile(tenant, sourceId, undefined, cfg.kind);
+      return {
+        scope: 'source', sourceId, tableId: '',
+        profile: srcProf || {},
+        message: srcProf ? '已读取源级数据档案' : '该数据源暂未建立源级数据档案（overview 可在侧边栏「数据档案」页补全或提规则提案）',
+      };
+    },
+  };
+
+  // ③-b 实时概述清单（datavoice-table-matching 渐进式第 1 步：不维护独立索引文件，现场从各档案 overview 汇总）
+  const profileOverviews: DataVoiceToolDef = {
+    name: 'datavoice_profile_overviews',
+    description: '获取所有数据源与数据表的实时「数据档案概述」清单（每张表仅含一句话介绍、什么时候用、什么时候不用与关键词，轻量）。用于用户未指定表时渐进式找表：先读此清单选出 2~5 张候选表，再用 datavoice_read_profile 读候选表完整规则。数据实时读取，无缓存索引文件。',
+    parameters: {
+      type: 'object',
+      properties: {
+        keyword: { type: 'string', description: '可选检索关键词（空格分隔多个词，按命中匹配排序）。不填则返回全部概述（最多 200 张表）。' },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          generated_at: { type: 'string' }, guide: { type: 'string' }, sourceCount: { type: 'number' },
+          sources: { type: 'array' }, totalMatchingTables: { type: 'number' }, tablesTruncated: { type: 'boolean' }, tables: { type: 'array' },
+        },
+        required: ['generated_at', 'guide', 'sourceCount', 'sources', 'totalMatchingTables', 'tablesTruncated', 'tables'],
+      },
+      render: jsonText,
+    },
+    async execute(args: any) {
+      const keyword = args?.keyword ? String(args.keyword).trim() : undefined;
+      const sources = await store.listSources();
+      const srcNameById = new Map(sources.map((s) => [s.id, s.name]));
+      const srcProfList = await store.listSourceProfiles(tenant);
+      // 未建源级档案的源也纳入概览（用源注册名称做草稿），让 AI 能看到全部已接入源
+      const mergedSources = sources.map((s) => {
+        const hit = srcProfList.find((x) => x.sourceId === s.id);
+        return {
+          profile: hit ? hit.profile : { source_id: s.id, table_source: s.kind, overview_status: 'draft', overview: { summary: s.name, when_to_use: '（尚未编写源级概述）', keywords: [] } },
+          sourceName: s.name,
+        } as never;
+      });
+      const tableProfList = await store.listTableProfiles(tenant);
+      const tables = tableProfList.map(({ tableId, profile }) => ({ tableId, profile, sourceName: srcNameById.get(profile.source_id) || profile.source_id }));
+      return buildOverviewCatalog(mergedSources, tables, keyword);
+    },
+  };
+
+  // 共享规则入参 properties（propose 与 review 复用，避免同一套参数描述写两遍）
+  const rulePropProps: Record<string, unknown> = {
+    sourceId: { type: 'string', description: '数据源 id' },
+    tableId: { type: 'string', description: '表 tableId；处理源级数据档案时不传' },
+    bucket: { type: 'string', enum: RULE_BUCKETS, description: '规则分类桶：' + RULE_BUCKETS.map((b) => b + '=' + RULE_BUCKET_SHORT[b]).join('，') },
+    target_id: { type: 'number', description: '仅 action=update_rule 时必填：要修改的已有规则编号' },
+    rules_name: { type: 'string', description: '规则名称（≤60 字）' },
+    content: { type: 'string', description: '规则正文说明（口径、条件或场景说明）' },
+    origin: { type: 'string', enum: ['engineer', 'business'], description: '来源：engineer=数据工程师规范，business=业务使用经验' },
+    sql: { type: 'string', description: '仅 example_sql 桶必填：只读典型 SQL（须含 WHERE/GROUP BY/JOIN 之一）' },
+    cases: { type: 'array', description: '仅 enum_scenarios 桶必填：[{ scene: "场景", values: ["枚举值1","枚举值2"] }]' },
+    overview: { type: 'object', description: 'action=update_overview 或 save_overview 时使用：{ summary, when_to_use, when_not_to_use?, grain?, keywords? }' },
+    rationale: { type: 'string', description: '写入理由（≥10 字），说明为什么这条属于值得长期沉淀的稳定规则' },
+  };
+
+  const extractProposalInput = (args: any): ProposalInput => ({
+    action: args.action === 'update_rule' || args.action === 'update_overview' ? args.action : 'add_rule',
+    ...(args.bucket !== undefined ? { bucket: String(args.bucket) } : {}),
+    ...(args.target_id !== undefined ? { target_id: Number(args.target_id) } : {}),
+    ...(args.rules_name !== undefined ? { rules_name: args.rules_name } : {}),
+    ...(args.content !== undefined ? { content: args.content } : {}),
+    ...(args.origin !== undefined ? { origin: args.origin } : {}),
+    ...(args.sql !== undefined ? { sql: args.sql } : {}),
+    ...(args.cases !== undefined ? { cases: args.cases } : {}),
+    ...(args.overview !== undefined ? { overview: args.overview } : {}),
+    rationale: args.rationale !== undefined ? String(args.rationale) : '',
+  });
+
+  // ③-c 提交规则/概述提案（经三分类校验写入 pending 待审批区，不直接改正式规则）
+  const rulePropose: DataVoiceToolDef = {
+    name: 'datavoice_rule_propose',
+    description: '提交数据档案规则或概述提案到「待审批」区（默认不会直接写入正式规则）。必须先做三分类判断并用 category_check 申报（只有 must_write 才进待审批；not_allowed/not_now 会被拦截不写入），并填 rationale 说明理由。规则编号在审批通过那一刻才按顺序分配。',
+    parameters: {
+      type: 'object',
+      properties: {
+        ...rulePropProps,
+        action: { type: 'string', enum: ['add_rule', 'update_rule', 'update_overview'], description: 'add_rule 新增规则（默认）/ update_rule 修改已有规则（配 target_id）/ update_overview 补充修改概述（配 overview）' },
+        category_check: { type: 'string', enum: ['must_write', 'not_allowed', 'not_now'], description: '三分类写入判断：must_write=真正必须写；not_allowed=不能写（一次性/具体数值/敏感/猜测）；not_now=暂不需要现在写' },
+      },
+      required: ['sourceId', 'category_check', 'rationale'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { result: { type: 'string' }, pendingId: { type: 'string' }, target: { type: 'string' }, message: { type: 'string' } },
+        required: ['result', 'pendingId', 'target', 'message'],
+      },
+      render: jsonText,
+    },
+    async execute(args: any) {
+      const sourceId = String(args?.sourceId ?? '').trim();
+      const tableId = args?.tableId ? String(args.tableId).trim() : undefined;
+      const cfg = await findSource(store, sourceId);
+      if (tableId) await ensureProfile(store, tenant, cfg, tableId);
+      const input: ProposalInput = { ...extractProposalInput(args), category_check: String(args?.category_check || '') };
+      const res = await store.proposeRule(tenant, { sourceId, ...(tableId ? { tableId } : {}), sourceKind: cfg.kind, displayName: cfg.name, input });
+      await deps.sync?.();
+      if (res.filtered || !res.proposal) {
+        return { result: 'filtered', pendingId: '', target: '', message: res.filtered?.message || '未进入待审批队列' };
+      }
+      const p = res.proposal;
+      return {
+        result: 'pending',
+        pendingId: p.pending_id,
+        target: ruleTargetDescription(p),
+        message: '已提交到「' + (tableId || sourceId) + '」数据档案的待审批区（未写入正式规则，未占用正式编号）。请在侧边栏「数据档案」页提醒用户审批；若用户在对话中已明确表示同意写入，可用 datavoice_rule_review（action="approve", pendingId="' + p.pending_id + '"）直接批准。',
+      };
+    },
+  };
+
+  // ③-d 规则审批与本人直接写入（与侧边栏 UI 走同一个 store 方法，逻辑完全统一）
+  const ruleReview: DataVoiceToolDef = {
+    name: 'datavoice_rule_review',
+    description: '浏览或处理数据档案待审批提案、或在用户明确同意后直接写入规则/概述。action=list 列出待审批（可跨全部表）；approve 批准提案（后端在串行锁内现场分配正式编号）；reject 驳回；approve_direct 用于对话中用户已明确同意后立即写入；save_overview / delete_rule 用于直接维护概述或删除规则。',
+    parameters: {
+      type: 'object',
+      properties: {
+        ...rulePropProps,
+        action: { type: 'string', enum: ['list', 'approve', 'reject', 'approve_direct', 'save_overview', 'delete_rule'], description: 'list=列出待审批；approve=批准待批提案(需 pendingId)；reject=驳回(需 pendingId)；approve_direct=对话中用户已同意时直接写入；save_overview=直接保存概述(需 overview)；delete_rule=删除已有正式规则(需 bucket 和 rulesId)' },
+        pendingId: { type: 'string', description: 'approve 或 reject 时的待审批提案 pendingId' },
+        rulesId: { type: 'number', description: 'delete_rule 时要删除的正式规则 rules_id' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { result: { type: 'string' }, assignedRulesId: { type: 'number' }, items: { type: 'array' }, profile: { type: 'object' }, message: { type: 'string' } },
+        required: ['result', 'assignedRulesId', 'items', 'profile', 'message'],
+      },
+      render: jsonText,
+    },
+    async execute(args: any) {
+      const action = String(args?.action || 'list');
+      const sourceId = args?.sourceId ? String(args.sourceId).trim() : '';
+      const tableId = args?.tableId ? String(args.tableId).trim() : undefined;
+
+      if (action === 'list') {
+        const items: Array<Record<string, unknown>> = [];
+        if (sourceId) {
+          const prof = await store.readProfile(tenant, sourceId, tableId);
+          for (const p of prof?.pending || []) items.push({ ...p, sourceId, ...(tableId ? { tableId } : {}), targetLabel: ruleTargetDescription(p), bucketLabel: p.bucket ? RULE_BUCKET_LABEL[p.bucket] : undefined });
+        } else {
+          for (const { tableId: tid, profile } of await store.listTableProfiles(tenant)) {
+            for (const p of profile.pending) items.push({ ...p, sourceId: profile.source_id, tableId: tid, targetLabel: ruleTargetDescription(p) });
+          }
+          for (const { sourceId: sid, profile } of await store.listSourceProfiles(tenant)) {
+            for (const p of profile.pending) items.push({ ...p, sourceId: sid, targetLabel: ruleTargetDescription(p) });
+          }
+        }
+        return { result: 'list', assignedRulesId: 0, items, profile: {}, message: '共 ' + items.length + ' 条待审批提案' };
+      }
+
+      if (!sourceId) throw new DataVoiceError('bad-rule', '该操作必须提供 sourceId');
+      const cfg = await findSource(store, sourceId);
+      if (tableId) await ensureProfile(store, tenant, cfg, tableId);
+
+      if (action === 'approve') {
+        const pid = String(args?.pendingId || '').trim();
+        if (!pid) throw new DataVoiceError('bad-rule', 'approve 必须提供 pendingId');
+        const res = await store.approveRule(tenant, { sourceId, ...(tableId ? { tableId } : {}), sourceKind: cfg.kind, pendingId: pid });
+        await deps.sync?.();
+        return {
+          result: 'approved', assignedRulesId: res.assignedRulesId || 0, items: [], profile: res.nextProfile,
+          message: res.assignedRulesId ? '已批准并写入正式规则，分配编号 #' + res.assignedRulesId + '（' + RULE_BUCKET_SHORT[res.applied.bucket || 'business_rules'] + ' 桶）' : '已批准并应用（概述已更新为已完善状态）',
+        };
+      }
+      if (action === 'reject') {
+        const pid = String(args?.pendingId || '').trim();
+        if (!pid) throw new DataVoiceError('bad-rule', 'reject 必须提供 pendingId');
+        const next = await store.rejectRule(tenant, sourceId, tableId, pid);
+        await deps.sync?.();
+        return { result: 'rejected', assignedRulesId: 0, items: [], profile: next, message: '已驳回提案 ' + pid + '（未占用任何正式编号）' };
+      }
+      if (action === 'approve_direct') {
+        const d: ProposalInput = { ...extractProposalInput(args), action: (args.action && args.action !== 'approve_direct' ? args.action : (args.overview && !args.bucket ? 'update_overview' : (args.target_id ? 'update_rule' : 'add_rule'))) as ProposalInput['action'] };
+        if (!d.rationale) d.rationale = '用户在对话中明确确认写入数据档案';
+        const res = await store.approveRule(tenant, { sourceId, ...(tableId ? { tableId } : {}), sourceKind: cfg.kind, direct: d });
+        await deps.sync?.();
+        return {
+          result: 'approved', assignedRulesId: res.assignedRulesId || 0, items: [], profile: res.nextProfile,
+          message: res.assignedRulesId ? '已按你的确认直接写入正式数据档案，编号 #' + res.assignedRulesId : '已按你的确认更新概述',
+        };
+      }
+      if (action === 'save_overview') {
+        if (!args.overview || typeof args.overview !== 'object') throw new DataVoiceError('bad-rule', 'save_overview 必须提供 overview 对象');
+        const res = await store.approveRule(tenant, { sourceId, ...(tableId ? { tableId } : {}), sourceKind: cfg.kind, direct: { action: 'update_overview', overview: args.overview, rationale: '本人直接编辑保存概述' } });
+        await deps.sync?.();
+        return { result: 'saved', assignedRulesId: 0, items: [], profile: res.nextProfile, message: '数据档案概述已保存并标记为已完善（ready）' };
+      }
+      if (action === 'delete_rule') {
+        const rulesId = Number(args?.rulesId);
+        if (!Number.isInteger(rulesId) || rulesId <= 0 || typeof args.bucket !== 'string') throw new DataVoiceError('bad-rule', 'delete_rule 必须提供合法 bucket 和 rulesId');
+        const next = await store.deleteRule(tenant, sourceId, tableId, args.bucket as never, rulesId);
+        await deps.sync?.();
+        return { result: 'deleted', assignedRulesId: 0, items: [], profile: next, message: '已删除规则 #' + rulesId + '（其余规则编号保持不变，后续新增从最大号继续递增）' };
+      }
+      throw new DataVoiceError('bad-rule', '不支持的 action: ' + action);
     },
   };
 
@@ -232,30 +404,17 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
       const sourceId = String(args?.sourceId ?? '').trim();
       const tableId = String(args?.tableId ?? '').trim();
       const cfg = await findSource(store, sourceId);
-      const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
-      const now = new Date().toISOString();
-      const existing = await store.readProfile(tenant, cfg.id, tableId);
-      const doc: ProfileDoc = {
-        source: cfg.id,
-        table: tableId,
-        ...(existing?.displayName ? { displayName: existing.displayName } : {}),
-        updatedAt: now,
-        schemaSnapshot: schema,
-        tags: existing?.tags ?? [],
-        access: existing?.access ?? accessText(cfg.kind),
-        freshness: now,
-        rules: existing?.rules ?? [],
-      };
-      await store.writeProfile(tenant, doc);
+      await refreshTableProfile(store, tenant, cfg.id, tableId);
+      const doc = await store.readProfile(tenant, cfg.id, tableId);
       await deps.sync?.(); // 快照更新改变了索引
-      return { sourceId: cfg.id, tableId, probedAt: schema.probedAt, columnCount: schema.columns.length, freshness: now };
+      return { sourceId: cfg.id, tableId, probedAt: doc?.schemaSnapshot?.probedAt || '', columnCount: doc?.schemaSnapshot?.columns.length || 0, freshness: doc?.freshness || '' };
     },
   };
 
   // ⑤ 登记数据源：先执行测试连接探针，通过后才写入注册表（UI 向导与对话均可触发）
   const addSource: DataVoiceToolDef = {
     name: 'datavoice_add_source',
-    description: '登记一个数据源到 data-voice：kind 决定适配器（demo=内置示例/local=本地文件或文件夹/sqlite=本地 SQLite 库/pg=PostgreSQL）；登记后用 datavoice_list_tables 浏览表。local 源 params.rootPath 填文件夹或单文件路径（支持 CSV/TSV/Excel(.xlsx/.xls)/JSON/JSONL，Excel 读首个工作表）；sqlite 源 params.dbPath 填 .db/.sqlite 文件路径；pg 源 params 填 host/port/user/database（可选 password）。',
+    description: '测试连接通过后添加并登记数据源到数说（连接失败不保存）：kind 支持 demo（内置示例）、local（本地文件/文件夹，params.rootPath 支持 CSV/TSV/JSON/JSONL/Excel xlsx,xls/Parquet）、sqlite（params.dbPath）、pg/mysql/clickhouse（params 填 host/port/user/password/database，pg 可选 password）、bq（BigQuery，可用统一 Google 凭据或 projectId/dataset）以及飞书 lark-base/lark-sheet、Google Sheets（gws-sheet，params.url 填链接）。登记后用 datavoice_list_tables 浏览表。',
     parameters: {
       type: 'object',
       properties: {
@@ -331,7 +490,7 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
   };
 
   const queryTool = makeQueryTool(deps) as unknown as DataVoiceToolDef;
-  return [queryTool, listSources, listTables, readProfile, refreshSchema, addSource, removeSource];
+  return [queryTool, listSources, listTables, profileOverviews, readProfile, rulePropose, ruleReview, refreshSchema, addSource, removeSource];
 }
 
 /** 注册 4 工具到宿主工具注册表（ctx.tools）；返回 disposer（宿主 register 的 disposer 逐个转发）。 */
@@ -353,16 +512,8 @@ export async function probeSourceTables(store: DataVoiceStore, tenant: string, s
 export async function refreshTableProfile(store: DataVoiceStore, tenant: string, sourceId: string, tableId: string, displayName?: string): Promise<void> {
   const cfg = await findSource(store, sourceId);
   const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
-  const now = new Date().toISOString();
-  const existing = await store.readProfile(tenant, cfg.id, tableId);
-  const dn = displayName || (existing && existing.displayName);
-  const doc: ProfileDoc = {
-    source: cfg.id, table: tableId, ...(dn && dn !== tableId ? { displayName: dn } : {}), updatedAt: now, schemaSnapshot: schema,
-    tags: existing ? existing.tags : [], access: accessText(cfg.kind),
-    freshness: now, rules: existing ? existing.rules : [],
-  };
   await fillPreviewCache(getAdapter(cfg.kind), cfg, tableId);
-  await store.writeProfile(tenant, doc);
+  await store.upsertSchemaSnapshot(tenant, { sourceId: cfg.id, tableId, sourceKind: cfg.kind, schema, ...(displayName ? { displayName } : {}), access: accessText(cfg.kind) });
 }
 
 /** 刷新一个数据源的全部表：新表懒建档、已有表重探 schema（标签/规则保留）。 */

@@ -1,33 +1,36 @@
-![Multiple data sources connect into DSH; results render as charts and reports](preview.svg)
+![Connect data sources into DSH with structured Data Profiles and clear analysis](preview.svg)
 
 ## What it is
 
-Your data-analysis workspace for DeepSeek Harness: connect local files, databases, Feishu/Google Sheets and BigQuery, reference a source with `@`, and ask questions in plain language. The plugin automatically attaches real schemas and data samples to the model context, and the model can run read-only SQL queries against the source for exact aggregations.
+DataVoice (数说) is your data-analysis workspace for DeepSeek Harness. Configure your data sources up front (**Data-Source**), capture how and when to use each table in its **Data Profile** (数据档案), and move into analysis (**Data-Analyze**) — either by naming a table/source directly or simply asking a question and letting the AI find and validate the right tables.
 
 ## Core features
 
-### 1. Multi-source connectors (10 source kinds)
-- **Works out of the box**: bundled demo dataset (orders, customers, refunds) — no accounts required.
-- **Local files**: folders or single files in CSV, TSV, JSON, JSONL, Excel (.xlsx/.xls), and Parquet. Plain-text files such as `.txt` and `.md` are ignored as tables.
-- **Databases**: SQLite (opened read-only via built-in `node:sqlite`), PostgreSQL, MySQL / MariaDB, and ClickHouse.
-- **Cloud data & spreadsheets**: BigQuery, Lark/Feishu Sheets, Lark/Feishu Base (including wiki links), and Google Sheets.
+### 1. Data sources (Data-Source)
+10 connector types: bundled demo CSVs, local files (CSV, TSV, JSON, JSONL, Excel, Parquet), SQLite, PostgreSQL, MySQL/MariaDB, ClickHouse, BigQuery, Feishu Sheets, Feishu Base, and Google Sheets. Preview before saving; sources are saved only after connection tests pass.
 
-### 2. Guided setup with preview and test connection
-Add sources from the sidebar **Data sources** panel. Preview real tables, columns and sample rows before saving. Each source row shows a status indicator, and the detail view offers **Test connection** (with per-source CLI prerequisite checks and install links) plus manual schema refresh. Dependencies are never installed silently.
+### 2. Data Profiles (数据档案)
+Each source or table has a structured Data Profile visible in the sidebar ("数据档案" tab on a table, or "源数据档案" button at the top):
+- **Part 1 — Overview**: one-line summary, when to use the table, when not to use it, grain and search keywords.
+- **Part 2 — Rules**: six well-defined buckets — ask-users clarifications, business & SQL-formatting rules, metric formulas, enum-value scenarios, join rules, and canonical example SQL templates.
 
-### 3. Unified credential center
-- **Google single sign-on across Sheets & BigQuery**: one OAuth consent can cover both Sheets and BigQuery scopes (incremental scope merging), with loopback browser OAuth, QR/link flow, JSON credential import, or `gcloud auth login` (tokens stay in gcloud ADC). Multiple Google accounts are supported; re-authorizing the same email merges scopes in place rather than creating duplicate files.
-- **Feishu setup**: guided lark-cli setup or direct App ID / App Secret entry with QR authorization.
-- **Security**: credential files are stored with `0600` permissions, and passwords/secrets are masked in UI snapshots.
+Profiles are stored as plain JSON on disk and written **only by plugin code after schema validation** (never hand-edited by the AI into drifting formats). No separate aggregate index file is maintained: overviews are assembled dynamically in real time.
 
-### 4. `@` reference with automatic data context
-Type `@` in the composer, pick a source (or drill down to a table), and ask your question. Before the model runs, the plugin pre-reads column schemas and real sample rows and injects them into context:
-- Straightforward questions are answered directly from the attached data;
-- For exact full-table statistics, cross-table joins or filtered lookups, the model uses the built-in read-only `datavoice_query` tool (native SQL pushdown on SQL engines, isolated in-memory SQLite for non-SQL sources) and receives structured JSON results.
+### 3. Progressive table matching (`datavoice-table-matching` skill)
+When you ask a question without naming a table, the AI:
+1. Reads the live overview list (optionally keyword-filtered);
+2. Picks 2–5 candidate tables and reads only their full rule profiles;
+3. Pulls a few real sample rows via `datavoice_query` to verify fit;
+4. Asks clarifying questions when matching `ask_users` rules, then queries using approved formulas, enum subsets, join rules and example SQL.
 
-### 5. Table profiles
-Each table has a local profile file (schema snapshot, probe timestamp, business tags and notes). Real queries always read from the source; refreshing a schema updates the snapshot without erasing existing profile notes.
+### 4. Experience feedback with approval (`datavoice-rules-archive` skill)
+Useful business rules learned during analysis can flow back into Data Profiles with strict quality control:
+- **Three-way filter**: only stable, must-keep rules become proposals; one-off filters, concrete metric values, secrets and unconfirmed guesses are discarded; unverified single-case notes are deferred.
+- **Two approval paths (personal approval)**:
+  - Approve/reject proposals directly in the sidebar Data Profile view (each card states exactly where it will be written);
+  - Or confirm right in chat when the AI asks — both paths share the same backend logic.
+- **Deterministic numbering**: formal rule IDs are assigned only on approval (first approved gets the next number, concurrent approvals never collide, rejected proposals consume no IDs). Refreshing schema snapshots never overwrites approved rules or overviews.
 
-## Scope and roadmap
+## Roadmap
 
-Data is pulled on demand — no local data warehouse or background sync jobs. Self-evolving business rule approvals, composable workflows, and report/dashboard exports are planned for later phases (tracked in GitHub issues #76–#78).
+Next: deepen **Data-Analyze** internal capabilities (fetching, profiling, verification inside the analysis process) and enrich connectors on demand. Later phases focus on **Data-Report** (standardized reports, charts, Feishu docs and HTML report exports — see issue #78).

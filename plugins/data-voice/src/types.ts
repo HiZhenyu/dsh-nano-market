@@ -35,23 +35,6 @@ export interface ColumnSchema {
   probedAt: string;
 }
 
-/** 表档案（profile.md 的 YAML 头；正文「## 标签」小节另计，§4.1）。 */
-export interface ProfileDoc {
-  source: string;
-  table: string;
-  /** 人类可读表名（如飞书 sheet 中文名、多维表格表名；缺省回退 tableId） */
-  displayName?: string;
-  updatedAt: string;
-  /** 结构快照：可刷新、不人工维护；真实取数以源为准（§15）。 */
-  schemaSnapshot?: ColumnSchema;
-  tags: string[];
-  /** 接入方式：适配器 + 凭据路径（记录「从哪取、怎么取」，不是同步链路）。 */
-  access: string;
-  /** schema 最后探查时间（数据新鲜度由源自身决定，本插件不承诺）。 */
-  freshness?: string;
-  rules: { id: string; kind: string; subject: string; status: string }[];
-}
-
 /** 领域错误：code 区分失败类型（dup-id / bad-id / bad-table / corrupt…），detail 是人类可读上下文。 */
 export class DataVoiceError extends Error {
   readonly code: string;

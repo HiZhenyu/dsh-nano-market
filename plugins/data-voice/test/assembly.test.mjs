@@ -36,11 +36,12 @@ test("probeSource 与 runSourceProbeCheck：本地分支精确返回 ok 与原�
   assert.equal((await checkPrerequisites("demo")).length, 0, "零依赖 demo 源不需要任何外部 prereq");
 });
 
-test("7 个 agent 工具注册契约：名称、output.schema 与 required 声明完整且 additionalProperties=false", () => {
+test("10 个 agent 工具注册契约：名称、output.schema 与 required 声明完整且 additionalProperties=false", () => {
   const defs = createDataVoiceTools({ store: new DataVoiceStore("/tmp/unused-dv-assembly-check"), tenant: "default" });
   assert.deepEqual(defs.map((d) => d.name), [
     "datavoice_query", "datavoice_list_sources", "datavoice_list_tables",
-    "datavoice_read_profile", "datavoice_refresh_schema", "datavoice_add_source", "datavoice_remove_source",
+    "datavoice_profile_overviews", "datavoice_read_profile", "datavoice_rule_propose", "datavoice_rule_review",
+    "datavoice_refresh_schema", "datavoice_add_source", "datavoice_remove_source",
   ]);
   for (const d of defs) {
     assert.ok(d.description.length > 10);
@@ -82,21 +83,23 @@ test("工具全链路：list_tables 懒建档 → read_profile 含 schema 与标
   await store.addSource(srcConfig("demo", {}, { id: "demo" }));
   const registered = [];
   const disposer = registerDataVoiceTools({ tools: { register(def) { registered.push(def); return () => {}; } }, logger: { warn() {} } }, { store, tenant: "default" });
-  assert.equal(registered.length, 7);
+  assert.equal(registered.length, 10);
   disposer();
   assert.equal(typeof disposer, "function");
 
   const byName = Object.fromEntries(registered.map((r) => [r.name, r]));
   const tables = await byName.datavoice_list_tables.execute({ sourceId: "demo" }, {});
   assert.deepEqual(tables.map((x) => x.tableId).sort(), ["customers", "orders", "refunds"]);
-  assert.ok(existsSync(path.join(d, "workspaces", "default", "sources", "demo", "tables", "orders", "profile.md")));
+  assert.ok(existsSync(path.join(d, "workspaces", "default", "sources", "demo", "tables", "orders", "profile.json")));
 
   const prof = await byName.datavoice_read_profile.execute({ sourceId: "demo", tableId: "orders" }, {});
-  assert.ok(prof.includes("schemaSnapshot") && prof.includes("## 标签"));
+  assert.equal(prof.scope, "table");
+  assert.equal(prof.profile.schemaSnapshot.columns.length, 7);
+  assert.ok(prof.profile.overview && typeof prof.profile.overview.summary === "string");
   const fresh = await byName.datavoice_refresh_schema.execute({ sourceId: "demo", tableId: "orders" }, {});
   assert.equal(fresh.columnCount, 7);
   const profAfter = await byName.datavoice_read_profile.execute({ sourceId: "demo", tableId: "orders" }, {});
-  assert.ok(profAfter.includes(fresh.freshness));
+  assert.equal(profAfter.profile.freshness, fresh.freshness);
 
   await assert.rejects(byName.datavoice_list_tables.execute({ sourceId: "nope" }, {}), (e) => e.code === "not-found");
   await assert.rejects(byName.datavoice_add_source.execute({ id: "demo", kind: "demo", name: "重复", visibility: "personal", params: {} }, {}), (e) => e.code === "dup-id" || e.code === "probe-failed");
@@ -142,7 +145,7 @@ test("标准 DSH apply 装配与 disposer 清理：导出契约干净，启用�
   assert.equal(typeof disposer, "function");
   assert.ok(ctx.dataVoice && ctx.dataVoice.store instanceof mod.DataVoiceStore, "ctx.dataVoice.store 必须是真实的 DataVoiceStore 实例");
   assert.equal(ctx.dataVoice.store.dataDir, d);
-  assert.equal(registered.length, 7);
+  assert.equal(registered.length, 10);
 
   // 禁用分支不装配、不注册工具
   const offRegistered = [];

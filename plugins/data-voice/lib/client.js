@@ -51,7 +51,7 @@ async function loadIndex(ctx) {
     const wf = typeof ctx.get === "function" ? ctx.get("remote.workspaceFiles") : (ctx.remote && ctx.remote.workspaceFiles);
     if (!wf || typeof wf.read !== "function") return __dvLastSnapshot || null;
     const parseOk = (res) => {
-      if (res && res.ok && res.value && typeof res.value.text === "string" && res.value.text.trim()) {
+      if (res && res.ok && res.value && res.value.eof !== false && typeof res.value.text === "string" && res.value.text.trim()) {
         try {
           const j = JSON.parse(res.value.text);
           if (j && Array.isArray(j.sources)) return j;
@@ -129,6 +129,9 @@ function createSourcesWriter(ctx) {
     },
     async scan() {
       await settings.update("data-voice", { scanNonce: Date.now() }, undefined);
+    },
+    async profileAction(payload) {
+      await settings.update("data-voice", { profileAction: JSON.stringify(payload), profileNonce: Date.now() }, undefined);
     },
     async probeTest(sourceId) {
       await settings.update("data-voice", { probeSourceId: sourceId, probeTableKey: "probe-test", probeNonce: Date.now() }, undefined);
@@ -244,6 +247,225 @@ function BqSelect(props) {
     ) : null,
   );
 }
+const PROFILE_UI_BUCKETS = [
+  { key: "ask_users", name: "反问规则", full: "反问用户规则", hint: "AI 在跑数前需要先向你确认的问题" },
+  { key: "business_rules", name: "业务规则", full: "业务与书写规则", hint: "每次查询必须遵守的过滤、约束与书写规范" },
+  { key: "metrics", name: "计算公式", full: "指标计算公式", hint: "指标怎么算、分子分母与过滤条件" },
+  { key: "enum_scenarios", name: "枚举场景", full: "枚举值使用场景", hint: "不同场景下应该使用哪一组枚举值子集" },
+  { key: "join_rules", name: "连表规则", full: "连表规则", hint: "关联键、大小写处理与等值/区间比较符" },
+  { key: "example_sql", name: "示例 SQL", full: "典型示例 SQL", hint: "含维度、指标、枚举与谓词条件的经典模板" },
+];
+function profileBucketLabel(b) {
+  const hit = PROFILE_UI_BUCKETS.find((x) => x.key === b);
+  return hit ? hit.name : String(b || "");
+}
+function proposalTargetText(p) {
+  if (!p) return "";
+  if (p.action === "update_overview") return "写入位置：更新「数据档案概述」（第一部分）";
+  const b = profileBucketLabel(p.bucket);
+  if (p.action === "update_rule") return "写入位置：修改「" + b + "」中已有规则 #" + p.target_id + "（保留原编号）";
+  return "写入位置：新增到「" + b + "」（批准后自动分配新编号）";
+}
+function DataProfileView(props) {
+  const h = React.createElement;
+  const profile = props.profile;
+  const [editOv, setEditOv] = React.useState(false);
+  const [ovForm, setOvForm] = React.useState({ summary: "", when_to_use: "", when_not_to_use: "", grain: "", keywordsText: "" });
+  const [showAdd, setShowAdd] = React.useState(false);
+  const [addForm, setAddForm] = React.useState({ bucket: "business_rules", rules_name: "", content: "", sql: "", casesText: "", origin: "business" });
+  const [localErr, setLocalErr] = React.useState("");
+
+  const pKey = profile ? (profile.source_id + ":" + (props.tableId || "") + ":" + profile.updatedAt) : "";
+  React.useEffect(() => {
+    const ov = (profile && profile.overview) || {};
+    setOvForm({
+      summary: ov.summary || "", when_to_use: ov.when_to_use || "",
+      when_not_to_use: ov.when_not_to_use || "", grain: ov.grain || "",
+      keywordsText: Array.isArray(ov.keywords) ? ov.keywords.join("、") : "",
+    });
+    setLocalErr("");
+  }, [pKey]);
+
+  const small = { fontSize: "12px", color: "var(--dsw-alias-label-tertiary, #94a3b8)" };
+  const cardStyle = { border: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.08))", borderRadius: "12px", padding: "14px 16px", marginBottom: "12px", background: "var(--dsw-alias-bg-container, #fff)" };
+  const btnSub = { border: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.14))", background: "transparent", borderRadius: "7px", padding: "4px 10px", fontSize: "12px", cursor: "pointer", color: "var(--dsw-alias-label-primary)" };
+  const btnPri = { border: "1px solid #3b82f6", background: "#3b82f6", color: "#fff", borderRadius: "7px", padding: "5px 12px", fontSize: "12px", cursor: "pointer" };
+  const inputStyle = { width: "100%", boxSizing: "border-box", border: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.15))", borderRadius: "6px", padding: "6px 8px", fontSize: "12.5px", marginBottom: "8px", background: "transparent", color: "var(--dsw-alias-label-primary)" };
+  const pill = (txt, bg) => h("span", { key: txt, style: { display: "inline-block", fontSize: "11px", padding: "1px 7px", borderRadius: "999px", background: bg || "rgba(100,116,139,0.1)", color: "var(--dsw-alias-label-secondary, #475569)", marginRight: "4px" } }, txt);
+
+  if (!profile) {
+    const isTable = props.scope !== "source";
+    return h("div", { style: cardStyle },
+      h("div", { style: { fontWeight: 600, fontSize: "14px", marginBottom: "6px" } }, (isTable ? "该表" : "源") + "数据档案（Data Profile）尚未同步或创建"),
+      h("div", { style: { ...small, marginBottom: "12px" } }, isTable ? "点击下方按钮探查表结构并生成数据档案，随后即可查看和审批规则。" : "创建后可记录该数据源整体的适用场景概述与通用规则，供 AI 找表时使用。"),
+      h("button", { type: "button", disabled: props.busy, style: btnPri, onClick: () => {
+        if (isTable && typeof props.onLoadTableProfile === "function") props.onLoadTableProfile();
+        else props.onAction({ action: "save_overview", overview: { summary: props.sourceName || props.sourceId, when_to_use: "（请补充该数据源适合回答什么业务问题）", keywords: [] } });
+      } }, isTable ? "加载 / 刷新数据档案" : "创建源数据档案"),
+    );
+  }
+
+  const pending = Array.isArray(profile.pending) ? profile.pending : [];
+  const rules = profile.rules || {};
+  const totalRules = PROFILE_UI_BUCKETS.reduce((acc, b) => acc + (Array.isArray(rules[b.key]) ? rules[b.key].length : 0), 0);
+
+  const startEdit = () => {
+    const ov = profile.overview || {};
+    setOvForm({
+      summary: ov.summary || "", when_to_use: ov.when_to_use || "",
+      when_not_to_use: ov.when_not_to_use || "", grain: ov.grain || "",
+      keywordsText: Array.isArray(ov.keywords) ? ov.keywords.join("、") : "",
+    });
+    setEditOv(true); setShowAdd(false); setLocalErr("");
+  };
+  const submitOv = () => {
+    if (!ovForm.summary.trim() || !ovForm.when_to_use.trim()) { setLocalErr("「一句话介绍」和「什么时候使用」为必填项"); return; }
+    setLocalErr("");
+    props.onAction({ action: "save_overview", overview: {
+      summary: ovForm.summary.trim(), when_to_use: ovForm.when_to_use.trim(),
+      ...(ovForm.when_not_to_use.trim() ? { when_not_to_use: ovForm.when_not_to_use.trim() } : {}),
+      ...(ovForm.grain.trim() ? { grain: ovForm.grain.trim() } : {}),
+      keywords: ovForm.keywordsText.split(/[,，、\s]+/).filter(Boolean),
+    } });
+    setEditOv(false);
+  };
+  const submitAdd = () => {
+    if (!addForm.rules_name.trim() || !addForm.content.trim()) { setLocalErr("规则名称与规则说明均不能为空"); return; }
+    const cmd = { action: "add_rule", bucket: addForm.bucket, rules_name: addForm.rules_name.trim(), content: addForm.content.trim(), origin: addForm.origin };
+    if (addForm.bucket === "example_sql") {
+      if (!addForm.sql.trim()) { setLocalErr("示例 SQL 桶必须填写 SQL 代码"); return; }
+      cmd.sql = addForm.sql.trim();
+    }
+    if (addForm.bucket === "enum_scenarios") {
+      const cases = addForm.casesText.split("\n").map((ln) => ln.trim()).filter(Boolean).map((ln) => {
+        const idx = ln.indexOf(":");
+        const idx2 = idx < 0 ? ln.indexOf("：") : idx;
+        if (idx2 < 0) return { scene: ln, values: [] };
+        const scene = ln.slice(0, idx2).trim();
+        const values = ln.slice(idx2 + 1).split(/[,，、]/).map((v) => v.trim()).filter(Boolean);
+        return { scene, values };
+      }).filter((c) => c.scene && c.values.length);
+      if (!cases.length) { setLocalErr("枚举场景请按「场景: 值1, 值2」每行一组填写"); return; }
+      cmd.cases = cases;
+    }
+    setLocalErr("");
+    props.onAction(cmd);
+    setAddForm({ bucket: addForm.bucket, rules_name: "", content: "", sql: "", casesText: "", origin: "business" });
+    setShowAdd(false);
+  };
+
+  return h("div", { style: { minWidth: 0 } },
+    h("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px", flexWrap: "wrap" } },
+      h("span", { style: { fontSize: "15px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, props.scope === "source" ? "源数据档案" : "数据档案"),
+      pill("Data Profile"),
+      profile.overview_status === "ready" ? pill("概述已完善", "rgba(34,197,94,0.12)") : pill("概述草稿·待完善", "rgba(245,158,11,0.14)"),
+      h("span", { style: small }, totalRules + " 条正式规则"),
+      h("div", { style: { marginLeft: "auto", display: "flex", gap: "8px" } },
+        h("button", { type: "button", style: btnSub, onClick: () => (editOv ? setEditOv(false) : startEdit()) }, editOv ? "收起编辑" : "编辑概述"),
+        h("button", { type: "button", style: btnSub, onClick: () => { setShowAdd(!showAdd); setEditOv(false); setLocalErr(""); } }, showAdd ? "收起新增" : "＋ 新增规则"),
+      ),
+    ),
+    localErr ? h("div", { style: { marginBottom: "10px", fontSize: "12px", color: "#dc2626" } }, localErr) : null,
+
+    // 待审批提案（置顶醒目）
+    pending.length > 0
+      ? h("div", { style: { ...cardStyle, borderColor: "rgba(245,158,11,0.45)", background: "rgba(245,158,11,0.04)" } },
+          h("div", { style: { fontWeight: 600, fontSize: "13px", marginBottom: "10px", color: "#b45309" } }, "⏳ 待审批提案（" + pending.length + " 条）— 只有你批准后才写入正式档案并分配编号"),
+          pending.map((item) => h("div", { key: item.pending_id, style: { padding: "10px 12px", borderRadius: "8px", background: "var(--dsw-alias-bg-container, #fff)", border: "1px solid rgba(15,23,42,0.07)", marginBottom: "8px" } },
+            h("div", { style: { display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap", marginBottom: "4px" } },
+              h("strong", { style: { fontSize: "13px" } }, item.rules_name || (item.action === "update_overview" ? "概述更新" : "规则提案")),
+              pill(item.origin === "engineer" ? "工程师规范" : "业务经验"),
+            ),
+            h("div", { style: { fontSize: "12px", color: "#b45309", marginBottom: "4px" } }, proposalTargetText(item)),
+            item.content ? h("div", { style: { fontSize: "12.5px", marginBottom: "4px", lineHeight: 1.5 } }, item.content) : null,
+            item.overview ? h("pre", { style: { fontSize: "11.5px", whiteSpace: "pre-wrap", margin: "4px 0", background: "rgba(0,0,0,0.03)", padding: "6px", borderRadius: "6px" } }, JSON.stringify(item.overview, null, 2)) : null,
+            item.sql ? h("pre", { style: { fontSize: "11.5px", whiteSpace: "pre-wrap", margin: "4px 0", background: "rgba(0,0,0,0.04)", padding: "6px", borderRadius: "6px" } }, item.sql) : null,
+            Array.isArray(item.cases) ? item.cases.map((c, i) => h("div", { key: i, style: { fontSize: "12px", marginBottom: "2px" } }, "· " + c.scene + "：" + (c.values || []).join("、"))) : null,
+            item.rationale ? h("div", { style: { ...small, fontSize: "11px", marginBottom: "8px" } }, "提案理由：" + item.rationale) : null,
+            h("div", { style: { display: "flex", gap: "8px" } },
+              h("button", { type: "button", disabled: props.busy, style: btnPri, onClick: () => props.onAction({ action: "approve", pendingId: item.pending_id }) }, "批准写入"),
+              h("button", { type: "button", disabled: props.busy, style: btnSub, onClick: () => props.onAction({ action: "reject", pendingId: item.pending_id }) }, "驳回"),
+            ),
+          )),
+        )
+      : null,
+
+    // 概述编辑表单
+    editOv
+      ? h("div", { style: cardStyle },
+          h("div", { style: { fontWeight: 600, fontSize: "13px", marginBottom: "8px" } }, "编辑第一部分：概述（AI 找表时的核心依据）"),
+          h("div", { style: small }, "一句话介绍（必填）"), h("input", { value: ovForm.summary, placeholder: "一句话概述（例：线上零售订单主表）", style: inputStyle, onChange: (e) => setOvForm({ ...ovForm, summary: e.target.value }) }),
+          h("div", { style: small }, "什么时候使用这张表/源（必填）"), h("textarea", { rows: 2, placeholder: "什么时候使用（例：查订单成交额、渠道转化时）", value: ovForm.when_to_use, style: inputStyle, onChange: (e) => setOvForm({ ...ovForm, when_to_use: e.target.value }) }),
+          h("div", { style: small }, "什么时候不要使用（选配）"), h("input", { value: ovForm.when_not_to_use, style: inputStyle, onChange: (e) => setOvForm({ ...ovForm, when_not_to_use: e.target.value }) }),
+          h("div", { style: small }, "数据粒度（选配，如「一行=一笔订单」）"), h("input", { value: ovForm.grain, style: inputStyle, onChange: (e) => setOvForm({ ...ovForm, grain: e.target.value }) }),
+          h("div", { style: small }, "检索关键词（选配，用逗号或顿号分隔）"), h("input", { value: ovForm.keywordsText, placeholder: "关键词（用逗号分隔）", style: inputStyle, onChange: (e) => setOvForm({ ...ovForm, keywordsText: e.target.value }) }),
+          h("div", { style: { display: "flex", gap: "8px" } },
+            h("button", { type: "button", disabled: props.busy, style: btnPri, onClick: submitOv }, "保存概述"),
+            h("button", { type: "button", style: btnSub, onClick: () => setEditOv(false) }, "取消"),
+          ),
+        )
+      : null,
+
+    // 新增规则表单
+    showAdd
+      ? h("div", { style: cardStyle },
+          h("div", { style: { fontWeight: 600, fontSize: "13px", marginBottom: "8px" } }, "手动新增正式规则（本人操作直接入库发号）"),
+          h("div", { style: small }, "规则分类桶"), h("select", { value: addForm.bucket, style: inputStyle, onChange: (e) => setAddForm({ ...addForm, bucket: e.target.value }) },
+            PROFILE_UI_BUCKETS.map((b) => h("option", { key: b.key, value: b.key }, b.full)),
+          ),
+          h("div", { style: small }, "规则名称"), h("input", { value: addForm.rules_name, placeholder: "如：剔除测试数据 / 利润口径", style: inputStyle, onChange: (e) => setAddForm({ ...addForm, rules_name: e.target.value }) }),
+          h("div", { style: small }, "规则说明"), h("textarea", { rows: 2, value: addForm.content, placeholder: addForm.bucket === "example_sql" ? "说明这个 SQL 模板适用什么场景" : "写清口径、约束或规则内容", style: inputStyle, onChange: (e) => setAddForm({ ...addForm, content: e.target.value }) }),
+          addForm.bucket === "example_sql" ? h("div", null, h("div", { style: small }, "SQL 代码（须为只读查询，且含 WHERE / GROUP BY / JOIN 之一）"), h("textarea", { rows: 4, value: addForm.sql, style: inputStyle, onChange: (e) => setAddForm({ ...addForm, sql: e.target.value }) })) : null,
+          addForm.bucket === "enum_scenarios" ? h("div", null, h("div", { style: small }, "场景与枚举子集（每行一组：场景: 值1, 值2）"), h("textarea", { rows: 3, value: addForm.casesText, placeholder: "算成交单量: paid, shipped, done" + String.fromCharCode(10) + "算净成交（剔除退款）: shipped, done", style: inputStyle, onChange: (e) => setAddForm({ ...addForm, casesText: e.target.value }) })) : null,
+          h("div", { style: small }, "来源"),
+          h("select", { value: addForm.origin, style: inputStyle, onChange: (e) => setAddForm({ ...addForm, origin: e.target.value }) },
+            h("option", { value: "business" }, "业务使用经验"),
+            h("option", { value: "engineer" }, "数据工程师规范"),
+          ),
+          h("div", { style: { display: "flex", gap: "8px" } },
+            h("button", { type: "button", disabled: props.busy, style: btnPri, onClick: submitAdd }, "确认新增"),
+            h("button", { type: "button", style: btnSub, onClick: () => setShowAdd(false) }, "取消"),
+          ),
+        )
+      : null,
+
+    // 第一部分展示
+    !editOv
+      ? h("div", { style: cardStyle },
+          h("div", { style: { fontWeight: 600, fontSize: "13px", marginBottom: "8px" } }, "第一部分 · 什么时候用这张表（概述）"),
+          h("div", { style: { fontSize: "13px", fontWeight: 500, marginBottom: "6px" } }, (profile.overview && profile.overview.summary) || "—"),
+          h("div", { style: { fontSize: "12.5px", marginBottom: "4px" } }, "适用场景：", (profile.overview && profile.overview.when_to_use) || "—"),
+          profile.overview && profile.overview.when_not_to_use ? h("div", { style: { fontSize: "12.5px", marginBottom: "4px", color: "#b45309" } }, "不适用：", profile.overview.when_not_to_use) : null,
+          profile.overview && profile.overview.grain ? h("div", { style: { ...small, marginBottom: "4px" } }, "数据粒度：" + profile.overview.grain) : null,
+          profile.overview && Array.isArray(profile.overview.keywords) && profile.overview.keywords.length ? h("div", { style: { marginTop: "6px" } }, profile.overview.keywords.map((k) => pill(k))) : null,
+        )
+      : null,
+
+    // 第二部分规则桶展示
+    h("div", { style: cardStyle },
+      h("div", { style: { fontWeight: 600, fontSize: "13px", marginBottom: "10px" } }, "第二部分 · 规则集合（" + totalRules + " 条已批准规则）"),
+      PROFILE_UI_BUCKETS.map((b) => {
+        const list = Array.isArray(rules[b.key]) ? rules[b.key] : [];
+        if (list.length === 0) return h("div", { key: b.key, style: { padding: "6px 0", borderBottom: "1px dashed rgba(15,23,42,0.06)" } }, h("span", { style: small }, b.name + "（暂无）— " + b.hint));
+        return h("div", { key: b.key, style: { marginBottom: "12px" } },
+          h("div", { style: { fontSize: "12.5px", fontWeight: 600, marginBottom: "6px", color: "var(--dsw-alias-label-primary)" } }, b.full + "（" + list.length + "）"),
+          list.map((r) => h("div", { key: r.rules_id, style: { padding: "8px 10px", borderRadius: "8px", background: "rgba(15,23,42,0.025)", marginBottom: "6px" } },
+            h("div", { style: { display: "flex", alignItems: "center", gap: "6px", marginBottom: "3px" } },
+              h("span", { style: { fontSize: "11.5px", fontWeight: 600, color: "#3b82f6" } }, "#" + r.rules_id),
+              h("strong", { style: { fontSize: "12.5px" } }, r.rules_name),
+              pill(r.origin === "engineer" ? "工程师规范" : "业务经验"),
+              h("button", { type: "button", title: "删除该规则", disabled: props.busy, style: { marginLeft: "auto", border: 0, background: "transparent", color: "#ef4444", fontSize: "11px", cursor: "pointer" }, onClick: () => props.onAction({ action: "delete_rule", bucket: b.key, rulesId: r.rules_id }) }, "删除"),
+            ),
+            h("div", { style: { fontSize: "12.5px", lineHeight: 1.5 } }, r.content),
+            r.sql ? h("pre", { style: { fontSize: "11.5px", whiteSpace: "pre-wrap", margin: "6px 0 0", background: "rgba(15,23,42,0.05)", padding: "8px", borderRadius: "6px" } }, r.sql) : null,
+            Array.isArray(r.cases) ? h("div", { style: { marginTop: "4px" } }, r.cases.map((c, i) => h("div", { key: i, style: { fontSize: "12px", marginBottom: "2px" } }, "· " + c.scene + " → " + (c.values || []).join(" / ")))) : null,
+          )),
+        );
+      }),
+    ),
+  );
+}
+
 function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const t = ctx.locale.bind(NS);
   const Btn = (props) => React.createElement("button", { type: "button", className: props.variant === "primary" ? "dv-primary-btn" : ("dv-sub-btn" + (props.size === "sm" ? " dv-sub-sm" : "")), onClick: props.onClick, disabled: props.disabled, style: props.style, title: props.title }, props.children);
@@ -489,6 +711,17 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (!writer || testingSrc || !writer.probeTest) return;
     setTestingSrc(sourceId);
     writer.probeTest(sourceId).then(() => scheduleIndexRefresh([800, 1800, 3500, 6000])).catch(() => {}).finally(() => uiLater(() => setTestingSrc(""), 4500));
+  };
+  const [detailTab, setDetailTab] = React.useState("data");
+  const [viewSrcArchive, setViewSrcArchive] = React.useState(false);
+  const [profileUiBusy, setProfileUiBusy] = React.useState(false);
+  const runProfileUiAction = (cmd) => {
+    if (!writer || !writer.profileAction || profileUiBusy) return;
+    setProfileUiBusy(true);
+    writer.profileAction(cmd)
+      .then(() => scheduleIndexRefresh([700, 1600, 3000, 5200]))
+      .catch((e) => { setFormErr("档案操作失败：" + String((e && e.message) || e)); })
+      .finally(() => uiLater(() => setProfileUiBusy(false), 1500));
   };
   const refreshOneTable = (sourceId, tableId) => {
     if (!writer || refreshingTbl || !writer.refreshTable) return;
@@ -772,7 +1005,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       key: s.id,
       className: "dv-src-row" + (on ? " dv-src-row-on" : ""),
       title: (s.name || s.id) + ((s.tags && s.tags.length) ? " · " + s.tags.join(" / ") : ""),
-      onClick: () => { setSrc(s.id); setTbl(null); setConfirmId(null); },
+      onClick: () => { setSrc(s.id); setTbl(null); setConfirmId(null); setViewSrcArchive(false); },
     },
       (() => {
         const pErr = (index && index.probeErrors && index.probeErrors[s.id]) || null;
@@ -1450,8 +1683,24 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       for (const r of pv) if (r) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
       return keys;
     })();
+    if (detailTab === "profile") {
+      const tProf = wsTable.profile || null;
+      return React.createElement("div", { style: { minWidth: 0 } },
+        React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px" } },
+          React.createElement("button", { type: "button", className: "dv-sub-btn", style: detailTab === "data" ? { fontWeight: 600, borderColor: "#3b82f6" } : {}, onClick: () => setDetailTab("data") }, "数据预览"),
+          React.createElement("button", { type: "button", className: "dv-sub-btn", style: { fontWeight: 600, borderColor: "#3b82f6" }, onClick: () => setDetailTab("profile") }, "数据档案" + (tProf && tProf.pending && tProf.pending.length ? "（待批 " + tProf.pending.length + "）" : "")),
+          React.createElement("span", { style: { ...small, marginLeft: "auto" } }, wsTable.displayName || wsTable.tableId),
+        ),
+        React.createElement(DataProfileView, { profile: tProf, scope: "table", sourceId: wsTable.sourceId, tableId: wsTable.tableId, sourceName: viewSrc ? viewSrc.name : "", busy: profileUiBusy, onLoadTableProfile: () => refreshOneTable(wsTable.sourceId, wsTable.tableId), onAction: (cmd) => runProfileUiAction(Object.assign({}, cmd, { sourceId: wsTable.sourceId, tableId: wsTable.tableId })) }),
+      );
+    }
     return React.createElement("div", { style: { minWidth: 0 } },
       React.createElement("div", { className: "dv-clean-card", style: { padding: "15px 18px", minWidth: 0 } },
+        React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px" } },
+          React.createElement("button", { type: "button", className: "dv-sub-btn", style: { fontWeight: 600, borderColor: "#3b82f6" }, onClick: () => setDetailTab("data") }, "数据预览"),
+          React.createElement("button", { type: "button", className: "dv-sub-btn", onClick: () => setDetailTab("profile") }, "数据档案" + (wsTable.profile && wsTable.profile.pending && wsTable.profile.pending.length ? "（待批 " + wsTable.profile.pending.length + "）" : "")),
+          React.createElement("span", { style: { ...small, marginLeft: "auto" } }, wsTable.displayName || wsTable.tableId),
+        ),
         React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px", flexWrap: "wrap" } },
           React.createElement("span", { style: { fontSize: "14px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)" } }, wsTable.displayName || wsTable.tableId),
           React.createElement("span", { style: small }, cols.length + " 个字段"),
@@ -1602,6 +1851,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                       React.createElement(TagC, { tone: "neutral" }, kindShort(viewSrc.kind)),
                       (viewSrc.tags || []).map((tg) => React.createElement(TagC, { key: tg, tone: "quiet" }, tg)),
                       React.createElement("div", { style: { marginLeft: "auto" } },
+                        React.createElement(Btn, { variant: "ghost", size: "sm", onClick: () => setViewSrcArchive(!viewSrcArchive) }, viewSrcArchive ? "返回表详情" : "源数据档案" + (viewSrc.profile && viewSrc.profile.pending && viewSrc.profile.pending.length ? "（待批 " + viewSrc.profile.pending.length + "）" : "")),
                         React.createElement(Btn, { variant: "ghost", size: "sm", disabled: testingSrc === viewSrc.id, onClick: () => testConnectionNow(viewSrc.id) }, testingSrc === viewSrc.id ? "测试中…" : "测试连接"),
                         React.createElement(Btn, { variant: "ghost", size: "sm", disabled: scanningSrc, onClick: () => refreshSourceNow(viewSrc.id) }, scanningSrc ? "刷新中…" : "↻ 刷新表")),
                     ),
@@ -1611,7 +1861,9 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                           (index.probeChecks[viewSrc.id].prereqs || []).filter((p) => !p.installed).map((p) => React.createElement("div", { key: p.name, style: { fontSize: "11px", marginTop: "3px", color: "var(--dsw-alias-label-secondary)" } }, "CLI 依赖 " + p.name + (p.optional ? "（可选，未安装不影响直连使用）" : "（未安装）") + "：" + p.guide)),
                         )
                       : null,
-                    probeErrCard
+                    viewSrcArchive
+                      ? React.createElement(DataProfileView, { profile: (viewSrc && viewSrc.profile) || null, scope: "source", sourceId: viewSrc.id, tableId: undefined, sourceName: viewSrc.name, busy: profileUiBusy, onAction: (cmd) => runProfileUiAction(Object.assign({}, cmd, { sourceId: viewSrc.id, tableId: undefined })) })
+                      : probeErrCard
                       ? probeErrCard
                       : wsTables.length > 0
                         ? React.createElement("div", { className: "dv-ws-split" },
@@ -1623,10 +1875,11 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                                 return React.createElement("div", {
                                   key: x.tableId, className: "dv-ws-tbl-row" + (on ? " dv-ws-tbl-row-on" : ""),
                                   title: x.displayName || x.tableId,
-                                  onClick: () => setTbl(x.tableId),
+                                  onClick: () => { setTbl(x.tableId); setViewSrcArchive(false); setDetailTab("data"); },
                                 },
                                   React.createElement("span", { style: { color: "var(--dsw-alias-label-tertiary, #94a3b8)", display: "inline-flex", flexShrink: 0 } }, dvKindIcon("sheet", 14)),
                                   React.createElement("span", { className: "dv-ellipsis", style: { flex: 1, minWidth: 0 } }, x.displayName || x.tableId),
+                                  (x.profile && x.profile.pending && x.profile.pending.length ? React.createElement("span", { style: { fontSize: "10px", color: "#b45309", background: "rgba(245,158,11,0.14)", borderRadius: "6px", padding: "1px 5px", flexShrink: 0 }, title: "有待审批的数据档案规则" }, "待批" + x.profile.pending.length) : null),
                                   colN ? React.createElement("span", { style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary, #94a3b8)", flexShrink: 0 } }, colN + " 列") : null,
                                 );
                               }),

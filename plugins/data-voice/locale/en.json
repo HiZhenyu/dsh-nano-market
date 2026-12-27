@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "DataVoice",
-    "description": "DataVoice — data-analysis workspace for DSH: connect local files (CSV/Excel/Parquet), SQLite/PG/MySQL/ClickHouse, Feishu/Google Sheets and BigQuery; @-reference injects live data context and read-only SQL analytics.",
+    "description": "DataVoice — data-analysis workspace with Data Profiles (business rules & usage guides), progressive table matching, sample verification and approved experience feedback.",
     "detail": "docs/DETAIL.md"
   }
 }

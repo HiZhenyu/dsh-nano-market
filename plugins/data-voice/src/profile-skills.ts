@@ -1,0 +1,95 @@
+// 两个数据档案核心 Skill 的指令正文（通过宿主 ctx.skills.register 原生注册为运行时 Skill）。
+// Skill 只承载「规范与操作流程（SOP）」，所有确定性读写、发号、校验都由后端工具与 src/profile.ts 执行，保证逻辑只有一份。
+export interface DataVoiceSkillSpec {
+  name: string;
+  description: string;
+  whenToUse: string;
+  content: string;
+}
+
+export const TABLE_MATCHING_SKILL: DataVoiceSkillSpec = {
+  name: 'datavoice-table-matching',
+  description: '数据档案找表与渐进式上下文加载（当用户想查数据、未指定具体表，或需要判断该用哪些数据源/表时使用）。先读实时概述清单匹配候选表，再读候选表完整数据档案、拉样本反查验证，按需反问用户后再取数分析。',
+  whenToUse: '用户提出数据查询/分析需求但没有明确指定用哪张表，或指定了源/表但需要先了解其口径规则时使用。',
+  content: [
+    '# datavoice-table-matching — 数据档案渐进式找表与加载规范',
+    '',
+    '## 一、概念与铁律',
+    '- 所有数据源的规则与用法信息统称「数据档案（Data Profile）」，它属于数据源层，不是分析流程里的某个环节。',
+    '- 渐进式加载：先读「概述」（轻量、全部表的概要），再读「候选表完整数据档案」（规则详情），最后「示例样本反查验证」，绝不一开始就全量拉所有表的详细规则或全表数据。',
+    '- 禁止为了找表去用 bash/find 翻底层目录文件；找表只用本 Skill 指定的 datavoice_* 工具。',
+    '',
+    '## 二、场景分流',
+    '- **入口 A：用户已明确指定表或数据源**（例如 @ 了某张表）→ 跳过第 1、2 步全局选表，直接进入第 3 步读取指定表完整档案。',
+    '- **入口 B：用户只说了想查什么数据，没有指定具体表** → 严格按下面 1→5 步渐进执行。',
+    '',
+    '## 三、入口 B 标准五步流程',
+    '1. **读取实时概述清单**：调用工具 datavoice_profile_overviews（不传参数返回全部概述；若返回 truncated 或表太多，传入 keyword 参数（如业务关键词）过滤）。',
+    '   - 该工具实时从每份数据档案顶层的 overview 字段动态汇总，永远最新，没有独立的索引文件。',
+    '2. **匹配 2~5 张候选表**：对照用户需求与每张表的 summary（一句话介绍）、when_to_use（什么时候用）、when_not_to_use（什么时候不要用）、keywords：',
+    '   - 选出最相关的 2~5 张候选表（同一主题也可先看 sources 源概述判断去哪个数据源）；',
+    '   - 明确排除 when_not_to_use 命中的表；若 overview_status = draft，说明该表概述还没人工完善，判断时更依赖第 4 步样本验证。',
+    '3. **读候选表完整数据档案**：对每张候选表调用 datavoice_read_profile（传 sourceId 和 tableId），仔细阅读：',
+    '   - rules.ask_users（反问规则）、rules.business_rules（业务与书写硬规则）、rules.metrics（计算公式）、rules.enum_scenarios（枚举场景子集）、rules.join_rules（连表规则）、rules.example_sql（典型示例 SQL）。',
+    '4. **示例样本反查验证**：用 datavoice_query（传 sourceId、tableId、limit=10~20 或一条小范围只读 SELECT）拉真实样本，验证：',
+    '   - 表里是否真的有用户要找的字段值/枚举值/时间范围/业务对象？候选表内容是否与档案描述一致？',
+    '   - 若发现枚举值对不上或数据不符合预期，回到第 2 步换其他候选表，不要硬凑。',
+    '5. **先澄清、再取数分析**：',
+    '   - 检查候选表的 ask_users 规则：如果用户问题命中了其中任何一条（例如「利润」需要问清哪种利润口径、「区域」需要问清省还是市），**在跑最终查询前必须先用中文向用户提出澄清问题**，等用户回答后再执行；',
+    '   - 若未命中反问规则或用户已经给出了答案，则严格按 business_rules（如剔除测试数据、lower() 比较）、metrics 公式、enum_scenarios 的场景枚举子集、join_rules 的关联键与比较符、参考 example_sql 的结构编写只读 SQL 调用 datavoice_query 取数；',
+    '   - 回答用户时简要说明「本次用了哪些表、按哪条口径算的」，便于用户核对。',
+  ].join('\n'),
+};
+
+export const RULES_ARCHIVE_SKILL: DataVoiceSkillSpec = {
+  name: 'datavoice-rules-archive',
+  description: '数据档案规则规范与使用经验反哺（当用户使用表/数据源过程中产生了可沉淀的业务口径、指标公式、枚举场景或踩坑经验，需要判断要不要写入数据档案、提交提案或协助审批时使用）。规定严格的必填/选配格式、三分类写入过滤、个人审批与编号规则。',
+  whenToUse: '用户在分析中纠正了口径、补充了表使用规范、说「记住这个规则 / 写进数据档案」，或询问待审批规则时使用。',
+  content: [
+    '# datavoice-rules-archive — 数据档案写入规范与经验反哺',
+    '',
+    '## 一、定位与铁律',
+    '- 「数据档案（Data Profile）」落盘为纯 JSON（profile.json），只有代码工具能写文件；你（AI）绝不能尝试直接编辑或覆盖底层档案文件。',
+    '- 个人使用、个人审批：你负责发现与提议，用户（本人）决定是否正式写库。',
+    '- 写入两条路径底层完全一样：侧边栏档案页点批准，或对话中用户同意后你调工具批准——未获批准前正式规则里不会出现它。',
+    '',
+    '## 二、三分类写入判断（最重要：不是什么东西都要写进去！）',
+    '每次准备反哺经验前，必须先在心里做三分类，并在工具参数 category_check 中如实申报：',
+    '- must_write（真正、一定、非要写进去的，才选这个）：',
+    '  · 跨会话稳定复用的业务口径/指标公式（下次不知道就会算错）；',
+    '  · 稳定的必加过滤条件（如剔除测试数据、剔除内部账号）、通用的枚举场景选择规则；',
+    '  · 通用且每次都会歧义的澄清点（写入 ask_users）；',
+    '  · 反复踩坑的连表键/大小写/区间比较规范；或用户明确说「记住，以后都按这个口径」。',
+    '- not_allowed（绝对不能写，选它工具会直接丢弃不记录）：',
+    '  · 一次性临时条件（「就今天先不算华南」「这次先排除某单」）；',
+    '  · 具体的数值结果（如「上月销售额是 123 万」——数字是数据，会过时，不是规则！）；',
+    '  · 密码、token、密钥、个人隐私明细等敏感信息；',
+    '  · 用户尚未确认的、你自己猜测的口径。',
+    '- not_now（不需要现在写，选它本次不写入队列）：',
+    '  · 只在这一次场景用过、尚未验证是否通用的经验；',
+    '  · 数据档案 schemaSnapshot 已经包含的全量字段名和类型列表（不要照抄 schema 当规则）；',
+    '  · 与档案已有规则内容完全重复的条目（应先调 datavoice_read_profile 查重，若是补充已有规则用 action=update_rule 而不是重复新增）。',
+    '- rationale 参数必须写清「为什么属于 must_write（≥10 个字）」，不能只写「用户说的」。',
+    '',
+    '## 三、档案规则结构规范（必填与选配、分类桶）',
+    '每条规则核心字段：rules_name（规则名称，≤60 字，必填）、content（规则正文说明，必填）、origin（engineer=数据工程师规范，business=业务使用经验）。',
+    '按内容选正确的 bucket（分类桶），各桶附加格式要求：',
+    '1. ask_users（反问规则）：写清什么触发词/什么场景下必须反问用户什么（只写 content）。',
+    '2. business_rules（业务与书写规则）：写清必须遵守的过滤条件、排除范围或 SQL 书写规范（如 lower(field)=...）（只写 content）。',
+    '3. metrics（指标计算公式）：写清指标怎么算、取哪个字段、聚合方式（sum/count 等）、必须附加的过滤条件与分母口径（只写 content）。',
+    '4. enum_scenarios（枚举值使用场景）：必须额外提供 cases 数组 [{ scene: "场景描述", values: ["枚举A","枚举B"] }]，说明什么场景用哪几个枚举值子集；content 写总体说明。',
+    '5. join_rules（连表规则）：写清 A 表与 B 表用什么键关联、是否需要 lower()/upper() 统一大小写、用等值还是 >= / < 等区间比较符及防翻倍注意事项（只写 content）。',
+    '6. example_sql（典型示例 SQL）：必须额外提供 sql 字段（只读 SELECT，必须包含 WHERE / GROUP BY / JOIN 之一，不能是 SELECT COUNT(*) 这种简单聚合），content 写这个示例适用什么典型问题。',
+    '',
+    '## 四、标准操作步骤',
+    '1. **先读现有档案查重**：调用 datavoice_read_profile（sourceId 必填，表规则传 tableId）看已有 rules 和 pending，避免与已有规则重复或冲突。',
+    '2. **提交提案（默认路径）**：调用 datavoice_rule_propose（传 sourceId、tableId、bucket、rules_name、content、origin、category_check="must_write"、rationale，以及对应桶的 sql 或 cases）。',
+    '   - 若返回 result = filtered，说明三分类判定未通过，**尊重结果，不要换个说法硬塞**，只需把结论告诉用户；',
+    '   - 若返回 result = pending，告知用户提案已进入该表「待审批」区（编号不占正式号），可在侧边栏档案页一键审批。',
+    '3. **对话中即时确认直接入库**：如果在对话中你先问过用户「这条规则要写进 XX 表的数据档案吗？」且用户明确回复了「同意/写进去吧/可以」，调用 datavoice_rule_review，传 action="approve_direct" 及规则字段（bucket、rules_name、content、origin、sql/cases、rationale="用户对话确认写入..."）——后端会立刻在串行锁内分配正式 rules_id 写入档案。',
+    '4. **处理已有待审批提案**：用户问有哪些待审批规则时，调 datavoice_rule_review（action="list"，不带 sourceId 可列出全部）；用户说批准某条时调 action="approve" + pendingId（后端按批准先后现场发正式号，如 ID 4、ID 5，提案阶段的临时 ID 不作数）；用户说驳回时调 action="reject" + pendingId。',
+    '5. **写入位置说明**：新增规则写入对应 bucket 末尾并拿新 rules_id；update_rule 修改指定 target_id 的规则并保留原 ID；update_overview 更新概述的 overview 对象指定字段并把档案概述状态标记为已完善。',
+  ].join('\n'),
+};
+
+export const DATA_PROFILE_SKILLS: readonly DataVoiceSkillSpec[] = [TABLE_MATCHING_SKILL, RULES_ARCHIVE_SKILL];

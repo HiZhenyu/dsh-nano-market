@@ -1,7 +1,9 @@
 // 内部模块聚合导出（仅用于 lib/internal.mjs 供单测导入，不作为插件公开 API 暴露给宿主）。
 export { DataVoiceStore } from "./store.js";
 export { DataVoiceError } from "./types.js";
-export type { SourceConfig, SourceKind, ColumnSchema, ProfileDoc, Visibility } from "./types.js";
+export * from "./profile.js";
+export { DATA_PROFILE_SKILLS, TABLE_MATCHING_SKILL, RULES_ARCHIVE_SKILL } from "./profile-skills.js";
+export type { SourceConfig, SourceKind, ColumnSchema, Visibility } from "./types.js";
 export { getAdapter } from "./adapters/contract.js";
 export type { DataAdapter } from "./adapters/contract.js";
 export { localAdapter } from "./adapters/local.js";
@@ -35,4 +37,4 @@ export type { DataVoiceToolDef, DataVoiceToolsDeps } from "./tools.js";
 export { buildCandidatePreview, candidatePreviewKey, setPreview, getPreview, sanitizePreviewRows } from "./source-preview.js";
 export { assertReadOnlySql, querySourceData, toLossless } from "./query-tool.js";
 export { expandDataSourceInMessages, buildDataSourceContextText, extractDataSourceRefs } from "./ref-context.js";
-export { sanitizeParamsForSnapshot, buildIndexSnapshot } from "./snapshot.js";
+export { sanitizeParamsForSnapshot, buildIndexSnapshot, writeIndexSnapshots } from "./snapshot.js";

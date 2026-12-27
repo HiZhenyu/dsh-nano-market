@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import { chmod, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import crypto, { randomBytes, randomUUID } from "node:crypto";
 import os, { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,7 +8,6 @@ import { DatabaseSync } from "node:sqlite";
 import { execFile, spawn } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { promisify } from "node:util";
-import crypto from "node:crypto";
 import net from "node:net";
 import http from "node:http";
 // src/types.ts
@@ -182,8 +182,538 @@ function assertReadOnlySql(input) {
 	if (FORBIDDEN_SQL.test(code)) throw new DataVoiceError("bad-sql", "SQL 含非只读关键字（仅允许 SELECT/WITH 只读查询，禁止 INTO/写表/文件函数）");
 	return s;
 }
+// src/profile.ts
+const RULE_BUCKETS = [
+	"ask_users",
+	"business_rules",
+	"metrics",
+	"enum_scenarios",
+	"join_rules",
+	"example_sql"
+];
+const RULE_BUCKET_LABEL = {
+	ask_users: "反问用户规则（提问前需要向用户澄清的口径）",
+	business_rules: "业务与书写规则（必须遵守的过滤、业务约束或格式规范）",
+	metrics: "指标计算公式（怎么算、分子分母、需加什么过滤与聚合）",
+	enum_scenarios: "枚举值使用场景（什么场景该用哪一组枚举值子集）",
+	join_rules: "连表规则（用什么关联键、大小写处理、等值或大于小于区间比较符）",
+	example_sql: "典型示例 SQL（含维度、指标、枚举与谓词条件的经典查询，非简单聚合）"
+};
+const RULE_BUCKET_SHORT = {
+	ask_users: "反问规则",
+	business_rules: "业务规则",
+	metrics: "计算公式",
+	enum_scenarios: "枚举场景",
+	join_rules: "连表规则",
+	example_sql: "示例 SQL"
+};
+function isPlainObj(v) {
+	return !!v && typeof v === "object" && !Array.isArray(v);
+}
+function bad(msg) {
+	throw new DataVoiceError("bad-profile", msg);
+}
+function reqStr(v, field, maxLen, label) {
+	if (typeof v !== "string" || v.trim() === "") bad(label + "（" + field + "）必填且为非空字符串");
+	const s = v.trim();
+	if (s.length > maxLen) bad(label + "（" + field + "）过长，上限 " + maxLen + " 字符");
+	return s;
+}
+function optStr(v, field, maxLen, label) {
+	if (v === void 0 || v === null || v === "") return void 0;
+	return reqStr(v, field, maxLen, label);
+}
+function cleanKeywords(v) {
+	if (v === void 0 || v === null) return [];
+	if (!Array.isArray(v)) bad("关键词 keywords 必须是字符串数组");
+	const out = [];
+	for (const x of v) {
+		if (typeof x !== "string") bad("关键词 keywords 每一项都必须是字符串");
+		const s = x.trim();
+		if (!s || s.length > 40) bad("关键词不能为空且单个不超过 40 字符");
+		if (!out.includes(s)) out.push(s);
+	}
+	if (out.length > 16) bad("关键词最多 16 个");
+	return out;
+}
+function isRuleBucket(v) {
+	return typeof v === "string" && RULE_BUCKETS.includes(v);
+}
+function cleanOrigin(v) {
+	if (v === void 0 || v === null || v === "") return "business";
+	if (v !== "engineer" && v !== "business") bad("规则来源 origin 只能是 engineer（数据工程师规范）或 business（业务使用经验）");
+	return v;
+}
+/** 校验并规范化概述字段（patch=true 时允许只传部分字段，合并 current 后校验完整必填）。 */
+function cleanOverview(input, current, patch = false) {
+	if (!isPlainObj(input)) bad("概述 overview 必须是 JSON 对象");
+	const merged = { ...current ? { ...current } : {
+		summary: "",
+		when_to_use: "",
+		keywords: []
+	} };
+	for (const k of [
+		"summary",
+		"when_to_use",
+		"when_not_to_use",
+		"grain",
+		"keywords"
+	]) if (Object.prototype.hasOwnProperty.call(input, k)) merged[k] = input[k];
+	if (patch && !current) bad("概述合并缺少基准值");
+	const out = {
+		summary: reqStr(merged.summary, "summary", 200, "一句话概述 summary"),
+		when_to_use: reqStr(merged.when_to_use, "when_to_use", 500, "什么时候使用 when_to_use"),
+		keywords: cleanKeywords(merged.keywords)
+	};
+	const wnu = optStr(merged.when_not_to_use, "when_not_to_use", 500, "不适用场景 when_not_to_use");
+	const grain = optStr(merged.grain, "grain", 120, "粒度 grain");
+	if (wnu !== void 0) out.when_not_to_use = wnu;
+	if (grain !== void 0) out.grain = grain;
+	return out;
+}
+/** 校验并规范化单条规则载荷；严格按桶裁剪字段（其他桶绝不携带 sql/cases）。 */
+function cleanRulePayload(bucket, input) {
+	if (!isRuleBucket(bucket)) bad("规则分类桶 bucket 非法: " + String(bucket) + "（可选：" + RULE_BUCKETS.join(", ") + "）");
+	if (!isPlainObj(input)) bad("规则内容必须是 JSON 对象");
+	const label = RULE_BUCKET_SHORT[bucket];
+	const rules_name = reqStr(input.rules_name, "rules_name", 60, label + "名称");
+	const content = reqStr(input.content, "content", 3e3, label + "规则说明");
+	const origin = cleanOrigin(input.origin);
+	if (bucket === "example_sql") {
+		const sql = assertReadOnlySql(reqStr(input.sql, "sql", 4e3, "示例 SQL"));
+		if (!/\b(WHERE|GROUP BY|JOIN)\b/i.test(sql)) bad("示例 SQL 不能是简单聚合或裸 SELECT，必须包含典型过滤条件（WHERE）、维度分组（GROUP BY）或关联（JOIN）之一");
+		return {
+			rules_name,
+			content,
+			origin,
+			sql
+		};
+	}
+	if (bucket === "enum_scenarios") {
+		if (!Array.isArray(input.cases) || input.cases.length === 0) bad("枚举值使用场景桶必须提供非空 cases 数组（[{ scene, values }]）");
+		if (input.cases.length > 20) bad("单条枚举场景的 cases 最多 20 组");
+		return {
+			rules_name,
+			content,
+			origin,
+			cases: input.cases.map((c, i) => {
+				if (!isPlainObj(c)) bad("cases[" + i + "] 必须是对象 { scene, values }");
+				const scene = reqStr(c.scene, "scene", 120, "cases[" + i + "].scene 场景");
+				if (!Array.isArray(c.values) || c.values.length === 0) bad("cases[" + i + "].values 枚举子集必须是非空字符串数组");
+				const values = [];
+				for (const v of c.values) {
+					const vs = reqStr(String(v ?? ""), "values", 80, "枚举值");
+					if (!values.includes(vs)) values.push(vs);
+				}
+				return {
+					scene,
+					values
+				};
+			})
+		};
+	}
+	return {
+		rules_name,
+		content,
+		origin
+	};
+}
+function emptyBuckets() {
+	return {
+		ask_users: [],
+		business_rules: [],
+		metrics: [],
+		enum_scenarios: [],
+		join_rules: [],
+		example_sql: []
+	};
+}
+function createDraftProfile(init) {
+	const now = init.now || (/* @__PURE__ */ new Date()).toISOString();
+	const tname = init.scope === "table" ? String(init.tableName || "") : init.sourceId;
+	const overview = {
+		summary: String(init.displayName || tname),
+		when_to_use: "（待完善：自动建档草稿，请补充该表/源适合回答什么业务问题）",
+		keywords: []
+	};
+	const p = {
+		version: 1,
+		scope: init.scope,
+		table_name: tname,
+		table_source: init.sourceKind,
+		source_id: init.sourceId,
+		updatedAt: now,
+		overview,
+		overview_status: "draft",
+		rules: emptyBuckets(),
+		pending: [],
+		tags: Array.isArray(init.tags) ? init.tags.map(String) : []
+	};
+	if (init.schemaSnapshot) p.schemaSnapshot = init.schemaSnapshot;
+	if (init.displayName && init.displayName !== tname) p.displayName = init.displayName;
+	if (init.access) p.access = init.access;
+	if (init.note && init.note.trim()) p.note = init.note.trim();
+	if (init.schemaSnapshot?.probedAt) p.freshness = init.schemaSnapshot.probedAt;
+	return p;
+}
+/** 从磁盘 JSON 解析并规整为合法 DataProfile（结构损坏抛 bad-profile，由 store 层决定是否报错）。 */
+function normalizeLoadedProfile(raw) {
+	if (!isPlainObj(raw) || raw.version !== 1) bad("数据档案 version 必须为 1 且为 JSON 对象");
+	const scope = raw.scope === "source" ? "source" : raw.scope === "table" ? "table" : bad("scope 必须为 source 或 table");
+	const source_id = reqStr(raw.source_id, "source_id", 200, "数据档案");
+	const table_name = reqStr(raw.table_name, "table_name", 200, "数据档案");
+	const table_source = reqStr(raw.table_source, "table_source", 60, "数据档案");
+	const overview = cleanOverview(raw.overview);
+	const rules = emptyBuckets();
+	if (isPlainObj(raw.rules)) for (const b of RULE_BUCKETS) {
+		const arr = raw.rules[b];
+		if (!Array.isArray(arr)) continue;
+		for (const item of arr) {
+			if (!isPlainObj(item) || !Number.isInteger(item.rules_id) || Number(item.rules_id) <= 0) bad("规则 rules_id 必须是正整数");
+			const clean = cleanRulePayload(b, item);
+			rules[b].push({
+				...clean,
+				rules_id: Number(item.rules_id)
+			});
+		}
+	}
+	const p = {
+		version: 1,
+		scope,
+		table_name,
+		table_source,
+		source_id,
+		updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : (/* @__PURE__ */ new Date()).toISOString(),
+		overview,
+		overview_status: raw.overview_status === "ready" ? "ready" : "draft",
+		rules,
+		pending: Array.isArray(raw.pending) ? raw.pending.filter(isPlainObj).map((x) => x) : [],
+		tags: Array.isArray(raw.tags) ? raw.tags.map(String) : []
+	};
+	if (raw.schemaSnapshot && typeof raw.schemaSnapshot === "object") p.schemaSnapshot = raw.schemaSnapshot;
+	if (typeof raw.freshness === "string") p.freshness = raw.freshness;
+	if (typeof raw.access === "string") p.access = raw.access;
+	if (typeof raw.displayName === "string") p.displayName = raw.displayName;
+	if (typeof raw.note === "string") p.note = raw.note;
+	return p;
+}
+function maxRulesId(p) {
+	let m = 0;
+	for (const b of RULE_BUCKETS) for (const r of p.rules[b] || []) if (Number.isInteger(r.rules_id) && r.rules_id > m) m = r.rules_id;
+	return m;
+}
+function ruleTargetDescription(p) {
+	if (p.action === "update_overview") return "更新数据档案「概述」字段（第一部分）";
+	const bLabel = isRuleBucket(p.bucket) ? RULE_BUCKET_SHORT[p.bucket] : String(p.bucket || "");
+	if (p.action === "update_rule") return "修改「" + bLabel + "」桶中已有规则 #" + String(p.target_id) + "（保留原编号）";
+	return "新增到「" + bLabel + "」桶（批准后自动分配新编号）";
+}
+/** 三分类 + Schema 校验后生成纯函数结果：非 must_write 直接分流丢弃/暂缓，不写入档案。 */
+function buildProposal(profile, input, opts) {
+	if (!input || typeof input !== "object" || Array.isArray(input)) throw new DataVoiceError("bad-rule", "提案参数必须是 JSON 对象");
+	if (!opts?.skipCategoryCheck) {
+		if (input.category_check === "not_allowed") return {
+			nextProfile: profile,
+			filtered: {
+				action: "discarded",
+				message: "三分类判断为 not_allowed（不能写：一次性临时条件/具体数值结果/敏感信息/未确认猜测），已按规范丢弃，不写入数据档案。"
+			}
+		};
+		if (input.category_check === "not_now") return {
+			nextProfile: profile,
+			filtered: {
+				action: "deferred",
+				message: "三分类判断为 not_now（暂缓写：尚未验证通用性或档案已覆盖），本次不写入数据档案。"
+			}
+		};
+		if (input.category_check !== "must_write") throw new DataVoiceError("bad-rule", "category_check 必填，且只能是 must_write（必须写）/ not_allowed（不能写）/ not_now（不需要现在写）");
+	}
+	const rationale = reqStr(input.rationale, "rationale", 400, "写入理由 rationale（说明为何属于必须长期沉淀的稳定规则）");
+	const minRationale = opts?.skipCategoryCheck ? 1 : 10;
+	if (rationale.length < minRationale) throw new DataVoiceError("bad-rule", "写入理由 rationale 至少 " + minRationale + " 个字（AI 提案须说明为什么这条经验值得长期写进数据档案）");
+	let action = "add_rule";
+	if (input.action !== void 0) action = input.action;
+	const origin = cleanOrigin(input.origin);
+	const now = opts?.now || (/* @__PURE__ */ new Date()).toISOString();
+	const pending_id = opts?.id || "p_" + randomUUID().replace(/-/g, "").slice(0, 10);
+	let item;
+	if (action === "update_overview") {
+		const cleaned = cleanOverview(input.overview, profile.overview, true);
+		const partial = {};
+		const src = input.overview || {};
+		for (const k of [
+			"summary",
+			"when_to_use",
+			"when_not_to_use",
+			"grain",
+			"keywords"
+		]) if (Object.prototype.hasOwnProperty.call(src, k)) partial[k] = cleaned[k];
+		item = {
+			pending_id,
+			action,
+			origin,
+			overview: partial,
+			rationale,
+			proposedAt: now
+		};
+	} else if (action === "update_rule") {
+		if (!isRuleBucket(input.bucket)) throw new DataVoiceError("bad-rule", "update_rule 必须指定合法的 bucket");
+		const tid = Number(input.target_id);
+		if (!Number.isInteger(tid) || tid <= 0) throw new DataVoiceError("bad-rule", "update_rule 必须提供要修改的已有规则 target_id（正整数）");
+		if (!profile.rules[input.bucket].some((r) => r.rules_id === tid)) throw new DataVoiceError("not-found", "要修改的规则 #" + tid + " 在「" + RULE_BUCKET_SHORT[input.bucket] + "」桶中不存在");
+		const clean = cleanRulePayload(input.bucket, input);
+		item = {
+			pending_id,
+			action,
+			bucket: input.bucket,
+			target_id: tid,
+			...clean,
+			rationale,
+			proposedAt: now
+		};
+	} else if (action === "add_rule") {
+		if (!isRuleBucket(input.bucket)) throw new DataVoiceError("bad-rule", "add_rule 必须指定 bucket，可选值：" + RULE_BUCKETS.join(", "));
+		const clean = cleanRulePayload(input.bucket, input);
+		item = {
+			pending_id,
+			action: "add_rule",
+			bucket: input.bucket,
+			...clean,
+			rationale,
+			proposedAt: now
+		};
+	} else throw new DataVoiceError("bad-rule", "action 只能是 add_rule / update_rule / update_overview");
+	const next = {
+		...profile,
+		pending: profile.pending.slice()
+	};
+	const dupIdx = next.pending.findIndex((x) => x.action === item.action && x.bucket === item.bucket && x.target_id === item.target_id && x.rules_name === item.rules_name);
+	if (dupIdx >= 0) {
+		item = {
+			...next.pending[dupIdx],
+			...item,
+			pending_id: next.pending[dupIdx].pending_id
+		};
+		next.pending[dupIdx] = item;
+	} else next.pending.push(item);
+	next.updatedAt = now;
+	return {
+		nextProfile: next,
+		proposal: item
+	};
+}
+/** 审批通过（在存储层串行锁内对最新档案调用）：pendingId 或 directInput 二选一，原子分配正式 rules_id。 */
+function approveProfileChange(profile, input, now = (/* @__PURE__ */ new Date()).toISOString()) {
+	const next = {
+		...profile,
+		overview: {
+			...profile.overview,
+			keywords: profile.overview.keywords.slice()
+		},
+		rules: {
+			...emptyBuckets(),
+			...Object.fromEntries(RULE_BUCKETS.map((b) => [b, profile.rules[b].slice()]))
+		},
+		pending: profile.pending.slice()
+	};
+	let item;
+	if (input.pendingId) {
+		const idx = next.pending.findIndex((x) => x.pending_id === input.pendingId);
+		if (idx < 0) throw new DataVoiceError("not-found", "待审批提案不存在或已被处理: " + input.pendingId);
+		item = next.pending[idx];
+		next.pending.splice(idx, 1);
+	} else if (input.direct) {
+		const res = buildProposal(profile, {
+			...input.direct,
+			rationale: input.direct.rationale ? String(input.direct.rationale) : "本人在对话/面板中确认直接写入"
+		}, {
+			now,
+			skipCategoryCheck: input.direct.category_check !== void 0 ? false : true
+		});
+		if (!res.proposal) throw new DataVoiceError("bad-rule", "直接入库内容未通过校验");
+		item = res.proposal;
+	} else throw new DataVoiceError("bad-rule", "审批需指定 pendingId 或提供直接入库内容");
+	let assignedRulesId;
+	if (item.action === "update_overview" && item.overview) {
+		next.overview = cleanOverview(item.overview, next.overview, true);
+		next.overview_status = "ready";
+	} else if (item.action === "add_rule" && item.bucket) {
+		assignedRulesId = maxRulesId(next) + 1;
+		const entry = {
+			rules_id: assignedRulesId,
+			rules_name: String(item.rules_name),
+			content: String(item.content),
+			origin: item.origin || "business"
+		};
+		if (item.bucket === "example_sql" && item.sql) entry.sql = item.sql;
+		if (item.bucket === "enum_scenarios" && item.cases) entry.cases = item.cases.map((c) => ({
+			scene: c.scene,
+			values: c.values.slice()
+		}));
+		next.rules[item.bucket].push(entry);
+	} else if (item.action === "update_rule" && item.bucket) {
+		const tid = Number(item.target_id);
+		const idx = next.rules[item.bucket].findIndex((r) => r.rules_id === tid);
+		if (idx < 0) throw new DataVoiceError("not-found", "目标规则 #" + tid + " 已不存在，无法修改（未改动档案）");
+		const entry = {
+			rules_id: tid,
+			rules_name: String(item.rules_name),
+			content: String(item.content),
+			origin: item.origin || "business"
+		};
+		if (item.bucket === "example_sql" && item.sql) entry.sql = item.sql;
+		if (item.bucket === "enum_scenarios" && item.cases) entry.cases = item.cases.map((c) => ({
+			scene: c.scene,
+			values: c.values.slice()
+		}));
+		next.rules[item.bucket][idx] = entry;
+	}
+	next.updatedAt = now;
+	return {
+		nextProfile: next,
+		applied: item,
+		...assignedRulesId !== void 0 ? { assignedRulesId } : {}
+	};
+}
+function rejectProfileChange(profile, pendingId, now = (/* @__PURE__ */ new Date()).toISOString()) {
+	const idx = profile.pending.findIndex((x) => x.pending_id === pendingId);
+	if (idx < 0) throw new DataVoiceError("not-found", "待审批提案不存在或已被处理: " + pendingId);
+	return {
+		...profile,
+		pending: profile.pending.filter((_, i) => i !== idx),
+		updatedAt: now
+	};
+}
+function removeRuleEntry(profile, bucket, rulesId, now = (/* @__PURE__ */ new Date()).toISOString()) {
+	if (!isRuleBucket(bucket)) throw new DataVoiceError("bad-profile", "bucket 非法");
+	if (!profile.rules[bucket].some((r) => r.rules_id === rulesId)) throw new DataVoiceError("not-found", "规则 #" + rulesId + " 不存在");
+	return {
+		...profile,
+		rules: {
+			...profile.rules,
+			[bucket]: profile.rules[bucket].filter((r) => r.rules_id !== rulesId)
+		},
+		updatedAt: now
+	};
+}
+/** schema 探查/刷新只更新 schema 快照与新鲜度，绝不触碰 overview、rules、pending、note。 */
+function withSchemaSnapshot(profile, schema, displayName, access) {
+	const next = {
+		...profile,
+		updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+		schemaSnapshot: schema,
+		freshness: schema.probedAt || (/* @__PURE__ */ new Date()).toISOString()
+	};
+	if (displayName) next.displayName = displayName;
+	if (access) next.access = access;
+	if (next.overview_status === "draft" && displayName && profile.overview.summary === profile.table_name) next.overview = {
+		...profile.overview,
+		summary: displayName
+	};
+	return next;
+}
+/** 实时动态组装概述清单（无独立索引文件，直接从各档案顶层 overview 现场汇总并支持关键词检索打分）。 */
+function buildOverviewCatalog(sources, tables, keyword) {
+	const kw = String(keyword || "").trim().toLowerCase();
+	const terms = kw ? kw.split(/\s+/).filter(Boolean) : [];
+	const scoreOf = (parts) => {
+		if (terms.length === 0) return 1;
+		let s = 0;
+		for (const t of terms) {
+			let hit = false;
+			for (const p of parts) if (p.text.toLowerCase().includes(t)) {
+				s += p.weight;
+				hit = true;
+			}
+			if (!hit) return 0;
+		}
+		return s;
+	};
+	const sItems = sources.map(({ profile, sourceName }) => ({
+		sourceId: profile.source_id,
+		sourceName,
+		table_source: profile.table_source,
+		overview_status: profile.overview_status,
+		summary: profile.overview.summary,
+		when_to_use: profile.overview.when_to_use,
+		...profile.overview.when_not_to_use ? { when_not_to_use: profile.overview.when_not_to_use } : {},
+		keywords: profile.overview.keywords
+	})).filter((item) => scoreOf([
+		{
+			text: item.keywords.join(" "),
+			weight: 5
+		},
+		{
+			text: item.summary,
+			weight: 3
+		},
+		{
+			text: item.when_to_use,
+			weight: 2
+		},
+		{
+			text: item.sourceId + " " + item.sourceName,
+			weight: 2
+		}
+	]) > 0);
+	const tItems = tables.map(({ profile, sourceName, tableId }) => {
+		const ruleCounts = {};
+		for (const b of RULE_BUCKETS) {
+			const n = profile.rules[b].length;
+			if (n > 0) ruleCounts[b] = n;
+		}
+		return {
+			sourceId: profile.source_id,
+			sourceName,
+			tableId,
+			displayName: profile.displayName || tableId,
+			table_source: profile.table_source,
+			overview_status: profile.overview_status,
+			summary: profile.overview.summary,
+			when_to_use: profile.overview.when_to_use,
+			...profile.overview.when_not_to_use ? { when_not_to_use: profile.overview.when_not_to_use } : {},
+			keywords: profile.overview.keywords,
+			ruleCounts,
+			pendingCount: profile.pending.length
+		};
+	}).map((item) => ({
+		item,
+		score: scoreOf([
+			{
+				text: item.keywords.join(" "),
+				weight: 6
+			},
+			{
+				text: item.tableId + " " + item.displayName,
+				weight: 4
+			},
+			{
+				text: item.summary,
+				weight: 4
+			},
+			{
+				text: item.when_to_use,
+				weight: 2
+			},
+			{
+				text: item.sourceName + " " + item.sourceId,
+				weight: 1
+			}
+		])
+	})).filter((x) => x.score > 0).sort((a, b) => b.score - a.score).map((x) => x.item);
+	const maxTables = 200;
+	return {
+		generated_at: (/* @__PURE__ */ new Date()).toISOString(),
+		...kw ? { keyword: kw } : {},
+		guide: "概览清单（实时从各数据档案顶层 overview 现场组装，无独立聚合文件）。先按 summary / when_to_use / keywords 选出 2~5 张候选表，再用 datavoice_read_profile 读候选表完整规则，并用 datavoice_query 拉样本反查验证。overview_status=draft 表示该表概述尚未人工完善，判断时需结合表名与样本谨慎确认。",
+		sourceCount: sItems.length,
+		sources: sItems.slice(0, 50),
+		totalMatchingTables: tItems.length,
+		tablesTruncated: tItems.length > maxTables,
+		tables: tItems.slice(0, maxTables)
+	};
+}
 // src/store.ts
-const BS = String.fromCharCode(92);
 const VISIBILITIES = ["personal", "shared"];
 const ID_WHITELIST = /^[A-Za-z0-9_.-]+$/;
 const TABLE_ID_WHITELIST = /^[\p{L}\p{N}_]([\p{L}\p{N}_. -]*[\p{L}\p{N}_-])?$/u;
@@ -209,209 +739,71 @@ async function writeRegistry(dir, sources) {
 		sources
 	}, null, 2) + "\n", "utf8");
 }
-function emitYaml(doc) {
-	const out = [];
-	out.push("source: " + JSON.stringify(doc.source));
-	out.push("table: " + JSON.stringify(doc.table));
-	if (doc.displayName !== void 0) out.push("displayName: " + JSON.stringify(doc.displayName));
-	out.push("updatedAt: " + JSON.stringify(doc.updatedAt));
-	const snap = doc.schemaSnapshot;
-	if (snap) {
-		out.push("schemaSnapshot:");
-		out.push("  columns:");
-		for (const col of snap.columns) {
-			out.push("    - name: " + JSON.stringify(col.name));
-			out.push("      type: " + JSON.stringify(col.type));
-			out.push("      nullable: " + String(col.nullable));
-			if (col.sample !== void 0) out.push("      sample: " + JSON.stringify(String(col.sample)));
+async function writeJsonAtomic(file, value) {
+	await mkdir(path.dirname(file), { recursive: true });
+	const tmp = file + "." + process.pid + "." + randomBytes(4).toString("hex") + ".tmp";
+	await writeFile(tmp, JSON.stringify(value, null, 2) + "\n", "utf8");
+	await rename(tmp, file);
+}
+/** 把一期旧 profile.md 一次性迁移为 JSON 档案（提取 tags/displayName/正文 note；schema 若未提取成功由下次懒探查补齐）。 */
+function migrateLegacyMarkdown(text, init) {
+	let head = text;
+	let body = "";
+	if (text.startsWith("---\n")) {
+		const end = text.indexOf("\n---\n");
+		if (end !== -1) {
+			head = text.slice(4, end);
+			body = text.slice(end + 5).trim();
 		}
-		out.push("  probedAt: " + JSON.stringify(snap.probedAt));
 	}
-	out.push(doc.tags.length === 0 ? "tags: []" : "tags:");
-	for (const t of doc.tags) out.push("  - " + JSON.stringify(t));
-	out.push("access: " + JSON.stringify(doc.access));
-	if (doc.freshness !== void 0) out.push("freshness: " + JSON.stringify(doc.freshness));
-	out.push(doc.rules.length === 0 ? "rules: []" : "rules:");
-	for (const r of doc.rules) {
-		out.push("  - id: " + JSON.stringify(r.id));
-		out.push("    kind: " + JSON.stringify(r.kind));
-		out.push("    subject: " + JSON.stringify(r.subject));
-		out.push("    status: " + JSON.stringify(r.status));
+	const tags = [];
+	const tagMatch = head.match(/^tags:\s*\[([^\]]*)\]/m);
+	if (tagMatch) {
+		for (const m of tagMatch[1].matchAll(/"([^"]*)"/g)) if (m[1]) tags.push(m[1]);
 	}
-	return out.join("\n");
-}
-function indentOf(line) {
-	let n = 0;
-	while (n < line.length && (line[n] === " " || line[n] === "	")) n++;
-	return n;
-}
-function parseScalar(tok) {
-	const t = tok.trim();
-	if (t === "") return null;
-	if (t === "null" || t === "~") return null;
-	if (t === "true") return true;
-	if (t === "false") return false;
-	if (t.startsWith("\"")) {
-		let s = t.slice(1);
-		if (s.endsWith("\"")) s = s.slice(0, -1);
-		return s.split("\\\"").join("\"").split("\\\\").join(BS);
+	const dmMatch = head.match(/^displayName:\s*"?([^"\n]+)"?\s*$/m);
+	const displayName = dmMatch ? dmMatch[1].trim() : void 0;
+	const cleanBody = body.replace(/^##\s*标签\s*/m, "").trim();
+	const draft = createDraftProfile({
+		scope: "table",
+		sourceId: init.sourceId,
+		sourceKind: init.sourceKind,
+		tableName: init.tableId,
+		...displayName ? { displayName } : {},
+		tags,
+		...cleanBody ? { note: cleanBody } : {}
+	});
+	const cols = [];
+	for (const m of head.matchAll(/- name:\s*"([^"]+)"\s*\n\s+type:\s*"([^"]+)"\s*\n\s+nullable:\s*(true|false)(?:\s*\n\s+sample:\s*"([^"]*)")?/g)) cols.push({
+		name: m[1],
+		type: m[2],
+		nullable: m[3] === "true",
+		...m[4] !== void 0 ? { sample: m[4] } : {}
+	});
+	const probedM = head.match(/probedAt:\s*"([^"]+)"/);
+	if (cols.length > 0) {
+		const probedAt = probedM ? probedM[1] : (/* @__PURE__ */ new Date()).toISOString();
+		draft.schemaSnapshot = {
+			columns: cols,
+			probedAt
+		};
+		draft.freshness = probedAt;
 	}
-	if (/^-?[0-9]+([.][0-9]+)?$/.test(t)) return Number(t);
-	return t;
-}
-function looksLikeMap(text) {
-	const t = text.trim();
-	if (t === "" || t.startsWith("- ")) return false;
-	return t.indexOf(":") > 0;
-}
-function toMiniLines(lines) {
-	const out = [];
-	for (const raw of lines) {
-		const t = raw.trim();
-		if (t === "" || t.startsWith("#")) continue;
-		out.push({
-			indent: indentOf(raw),
-			text: t
-		});
-	}
-	return out;
-}
-/** 从 from 起收集缩进 >= childBase 的连续块，重排成「原缩进 + 内容」的原始行（供递归解析）。 */
-function collectBlock(arr, from, childBase) {
-	let j = from;
-	const child = [];
-	while (j < arr.length && arr[j].indent >= childBase) {
-		child.push(" ".repeat(arr[j].indent) + arr[j].text);
-		j++;
-	}
-	return {
-		child,
-		next: j
-	};
-}
-function parseMiniMapRaw(lines, base) {
-	const arr = toMiniLines(lines);
-	let i = 0;
-	const obj = {};
-	while (i < arr.length && arr[i].indent === base && !arr[i].text.startsWith("- ")) {
-		const line = arr[i].text;
-		const ci = line.indexOf(":");
-		if (ci <= 0) {
-			i++;
-			continue;
-		}
-		const key = String(parseScalar(line.slice(0, ci)));
-		const rest = line.slice(ci + 1).trim();
-		i++;
-		if (rest === "") {
-			if (i < arr.length && arr[i].indent > base) {
-				const childBase = arr[i].indent;
-				const { child, next } = collectBlock(arr, i, childBase);
-				obj[key] = (child[0] ?? "").trim().startsWith("- ") ? parseMiniListRaw(child, childBase) : parseMiniMapRaw(child, childBase);
-				i = next;
-			} else obj[key] = null;
-		} else if (rest === "[]") obj[key] = [];
-		else if (rest === "{}") obj[key] = {};
-		else obj[key] = parseScalar(rest);
-	}
-	return obj;
-}
-function parseMiniListRaw(lines, base) {
-	const sub = toMiniLines(lines);
-	let i = 0;
-	const out = [];
-	while (i < sub.length && sub[i].indent === base && sub[i].text.startsWith("- ")) {
-		const text = sub[i].text;
-		i++;
-		const inline = text.slice(2).trim();
-		if (inline === "" || inline === "-") {
-			if (i < sub.length && sub[i].indent > base) {
-				const childBase = sub[i].indent;
-				const { child, next } = collectBlock(sub, i, childBase);
-				const first = (child[0] ?? "").trim();
-				out.push(first.startsWith("- ") ? parseMiniListRaw(child, childBase) : parseMiniMapRaw(child, childBase));
-				i = next;
-			} else out.push(null);
-			continue;
-		}
-		if (inline.indexOf(":") >= 0 && looksLikeMap(inline)) {
-			const block = [" ".repeat(base + 2) + inline];
-			while (i < sub.length && sub[i].indent === base + 2 && !sub[i].text.startsWith("- ")) {
-				block.push(" ".repeat(sub[i].indent) + sub[i].text);
-				i++;
-			}
-			out.push(parseMiniMapRaw(block, base + 2));
-		} else out.push(parseScalar(inline));
-	}
-	return out;
-}
-function parseMiniYaml(text) {
-	const lines = toMiniLines(text.split("\n"));
-	if (lines.length === 0) return null;
-	const raw = lines.map((l) => " ".repeat(l.indent) + l.text);
-	if (lines[0].text.startsWith("- ")) return parseMiniListRaw(raw, lines[0].indent);
-	return parseMiniMapRaw(raw, lines[0].indent);
-}
-function normalizeSnapshot(v) {
-	if (!v || typeof v !== "object" || Array.isArray(v)) return void 0;
-	const s = v;
-	const colsRaw = Array.isArray(s.columns) ? s.columns : void 0;
-	if (!colsRaw) return void 0;
-	return {
-		columns: colsRaw.map((c) => {
-			const o = c ?? {};
-			return {
-				name: String(o.name ?? ""),
-				type: String(o.type ?? "string"),
-				nullable: o.nullable === void 0 ? true : Boolean(o.nullable),
-				...typeof o.sample === "string" ? { sample: o.sample } : {}
-			};
-		}),
-		probedAt: typeof s.probedAt === "string" ? s.probedAt : String(s.probedAt ?? "")
-	};
-}
-function normalizeDoc(raw) {
-	const o = raw ?? {};
-	const src = typeof o.source === "string" ? o.source : String(o.source ?? "");
-	const tbl = typeof o.table === "string" ? o.table : String(o.table ?? "");
-	if (src === "" || tbl === "") throw new DataVoiceError("corrupt-profile", "档案 YAML 头缺 source/table 字段");
-	const tagsRaw = o.tags;
-	const rulesRaw = o.rules;
-	return {
-		source: src,
-		table: tbl,
-		...typeof o.displayName === "string" && o.displayName !== "" ? { displayName: o.displayName } : {},
-		updatedAt: typeof o.updatedAt === "string" ? o.updatedAt : String(o.updatedAt ?? ""),
-		...normalizeSnapshot(o.schemaSnapshot) ? { schemaSnapshot: normalizeSnapshot(o.schemaSnapshot) } : {},
-		tags: Array.isArray(tagsRaw) ? tagsRaw.map((t) => String(t)) : [],
-		access: typeof o.access === "string" ? o.access : String(o.access ?? ""),
-		...typeof o.freshness === "string" ? { freshness: o.freshness } : {},
-		rules: Array.isArray(rulesRaw) ? rulesRaw.map((r) => {
-			const ro = r ?? {};
-			return {
-				id: String(ro.id ?? ""),
-				kind: String(ro.kind ?? ""),
-				subject: String(ro.subject ?? ""),
-				status: String(ro.status ?? "")
-			};
-		}) : []
-	};
+	return draft;
 }
 const GLOBAL_CHAIN_KEY = "__DATA_VOICE_WRITE_CHAIN__";
 var DataVoiceStore = class {
 	dataDir;
-	/** 全局串行写链：跨 HMR 模块实例唯一（挂在 globalThis，参照 connect-lark globalThis 链注释，防 nested transactions）。 */
 	writeChain;
-	/** config 驱动模式（v2）：注册表 = config.sources（volatile 实时 getter），写操作经 onPersist 回调落到 configEditor。 */
 	getSources;
 	onPersist;
 	constructor(dataDir, options) {
 		this.dataDir = path.resolve(dataDir && dataDir.trim() !== "" ? dataDir : path.join(homedir(), ".datavoice"));
 		this.getSources = typeof options?.getSources === "function" ? options.getSources : null;
 		this.onPersist = typeof options?.onPersist === "function" ? options.onPersist : null;
-		const target = this.dataDir;
 		if (!dataDir || dataDir.trim() === "") {
 			const legacy = path.join(homedir(), ".data-voice");
+			const target = this.dataDir;
 			(async () => {
 				try {
 					await stat(legacy);
@@ -428,16 +820,12 @@ var DataVoiceStore = class {
 		this.writeChain = g[GLOBAL_CHAIN_KEY] ?? Promise.resolve();
 		g[GLOBAL_CHAIN_KEY] = this.writeChain;
 	}
-	/** 把一次写操作接进全局串行链：前序失败不阻塞后续（单条坏档案/坏写不阻塞整库）。 */
 	chain(task) {
 		const run = this.writeChain.then(task);
 		const next = run.then(() => void 0, () => void 0);
 		this.writeChain = next;
 		globalThis[GLOBAL_CHAIN_KEY] = next;
 		return run;
-	}
-	profilePath(tenant, sourceId, tableId) {
-		return path.join(this.dataDir, "workspaces", tenant, "sources", sourceId, "tables", tableId, "profile.md");
 	}
 	async readSourceList() {
 		return this.getSources ? this.getSources().map((s) => ({ ...s })) : readRegistry(this.dataDir);
@@ -449,7 +837,6 @@ var DataVoiceStore = class {
 	listSources() {
 		return this.chain(() => this.readSourceList());
 	}
-	/** 原子「读-改-写」统一入口：无论 config 模式还是文件模式都只过一条串行链，杜绝并发覆盖。 */
 	updateSources(mutator) {
 		return this.chain(async () => {
 			const current = await this.readSourceList();
@@ -495,65 +882,244 @@ var DataVoiceStore = class {
 			return next.length === cur.length ? null : next;
 		}).then(() => void 0);
 	}
-	/** 读档案；档案缺失或 YAML 头损坏 → null（单条坏档案不阻塞整库加载，§10；刷新时重建）。 */
-	async readProfile(tenant, sourceId, tableId) {
-		const file = await this.readProfileFile(tenant, sourceId, tableId);
-		return file ? file.doc : null;
+	profileJsonPath(tenant, sourceId, tableId) {
+		const base = path.join(this.dataDir, "workspaces", checkId(tenant, "tenantId"), "sources", checkId(sourceId, "sourceId"));
+		return tableId !== void 0 ? path.join(base, "tables", checkId(tableId, "tableId"), "profile.json") : path.join(base, "source-profile.json");
 	}
-	/** 读档案（扩展方法，供工具渲染「档案全文 = YAML 头键值行 + 正文」）；缺失/损坏 → null。 */
-	async readProfileFile(tenant, sourceId, tableId) {
-		const t = checkId(tenant, "tenantId");
-		const s = checkId(sourceId, "sourceId");
-		const tb = checkId(tableId, "tableId");
-		const file = this.profilePath(t, s, tb);
-		let text;
+	legacyMdPath(tenant, sourceId, tableId) {
+		return path.join(this.dataDir, "workspaces", checkId(tenant, "tenantId"), "sources", checkId(sourceId, "sourceId"), "tables", checkId(tableId, "tableId"), "profile.md");
+	}
+	async readProfileUnlocked(tenant, sourceId, tableId, sourceKindHint) {
+		const file = this.profileJsonPath(tenant, sourceId, tableId);
 		try {
-			text = await readFile(file, "utf8");
-		} catch {
-			return null;
-		}
-		let head = text;
-		let body = "";
-		if (text.startsWith("---\n")) {
-			const end = text.indexOf("\n---", 4);
-			if (end !== -1) {
-				head = text.slice(4, end);
-				const after = text.slice(end + 5);
-				body = after.startsWith("\n") ? after.slice(1) : after;
+			const raw = await readFile(file, "utf8");
+			try {
+				return normalizeLoadedProfile(JSON.parse(raw));
+			} catch (e) {
+				throw new DataVoiceError("corrupt-profile", "数据档案 JSON 损坏或不合规范（已保留原文件不覆盖）: " + file + "（" + e.message + "）");
 			}
+		} catch (error) {
+			if (error.code !== "ENOENT") throw error;
 		}
-		let raw;
-		try {
-			raw = parseMiniYaml(head);
-		} catch {
-			return null;
+		if (tableId !== void 0) try {
+			const migrated = migrateLegacyMarkdown(await readFile(this.legacyMdPath(tenant, sourceId, tableId), "utf8"), {
+				sourceId,
+				tableId,
+				sourceKind: sourceKindHint || "unknown"
+			});
+			await writeJsonAtomic(file, migrated);
+			return migrated;
+		} catch (error) {
+			if (error.code !== "ENOENT") throw error;
 		}
-		try {
-			return {
-				doc: normalizeDoc(raw),
-				body
-			};
-		} catch {
-			return null;
-		}
+		return null;
 	}
-	/** 写档案：路径 workspaces/<tenant>/sources/<sid>/tables/<tid>/profile.md（YAML 头 + 「## 标签」正文），过全局串行写链。 */
-	async writeProfile(tenant, doc) {
-		if (doc === null || typeof doc !== "object") throw new DataVoiceError("bad-profile", "doc 必须是 ProfileDoc");
-		const t = checkId(tenant, "tenantId");
-		const s = checkId(typeof doc.source === "string" ? doc.source : "", "sourceId");
-		const tb = checkId(typeof doc.table === "string" ? doc.table : "", "tableId");
-		if (typeof doc.updatedAt !== "string") throw new DataVoiceError("bad-profile", "updatedAt 必须是字符串");
-		const file = this.profilePath(t, s, tb);
-		const existing = await this.readProfileFile(t, s, tb).catch(() => null);
-		const body = existing && existing.body.trim() ? existing.body.trimEnd() + "\n" : "## 标签\n";
-		const content = "---\n" + emitYaml(doc) + "\n---\n" + body;
+	async writeProfileUnlocked(tenant, profile) {
+		const clean = normalizeLoadedProfile(profile);
+		await writeJsonAtomic(this.profileJsonPath(tenant, clean.source_id, clean.scope === "table" ? clean.table_name : void 0), clean);
+		return clean;
+	}
+	readProfile(tenant, sourceId, tableId, sourceKindHint) {
+		return this.chain(() => this.readProfileUnlocked(tenant, sourceId, tableId, sourceKindHint));
+	}
+	/** schema 探查/懒建档入口：已有档案只更新 schema 快照，绝不覆盖 overview/rules/pending/note。 */
+	upsertSchemaSnapshot(tenant, opts) {
 		return this.chain(async () => {
-			await mkdir(path.dirname(file), { recursive: true });
-			await writeFile(file, content, "utf8");
+			const existing = await this.readProfileUnlocked(tenant, opts.sourceId, opts.tableId, opts.sourceKind);
+			const next = existing ? withSchemaSnapshot(existing, opts.schema, opts.displayName, opts.access) : createDraftProfile({
+				scope: "table",
+				sourceId: opts.sourceId,
+				sourceKind: opts.sourceKind,
+				tableName: opts.tableId,
+				...opts.displayName ? { displayName: opts.displayName } : {},
+				schemaSnapshot: opts.schema,
+				tags: opts.tags || [],
+				...opts.access ? { access: opts.access } : {}
+			});
+			await this.writeProfileUnlocked(tenant, next);
+			return next;
+		});
+	}
+	proposeRule(tenant, opts) {
+		return this.chain(async () => {
+			const res = buildProposal(await this.readProfileUnlocked(tenant, opts.sourceId, opts.tableId, opts.sourceKind) || createDraftProfile({
+				scope: opts.tableId !== void 0 ? "table" : "source",
+				sourceId: opts.sourceId,
+				sourceKind: opts.sourceKind,
+				...opts.tableId !== void 0 ? { tableName: opts.tableId } : {},
+				...opts.displayName ? { displayName: opts.displayName } : {}
+			}), opts.input, { ...opts.skipCategoryCheck ? { skipCategoryCheck: true } : {} });
+			if (res.proposal) await this.writeProfileUnlocked(tenant, res.nextProfile);
+			return {
+				nextProfile: res.nextProfile,
+				...res.proposal ? { proposal: res.proposal } : {},
+				...res.filtered ? { filtered: res.filtered } : {}
+			};
+		});
+	}
+	approveRule(tenant, opts) {
+		return this.chain(async () => {
+			const res = approveProfileChange(await this.readProfileUnlocked(tenant, opts.sourceId, opts.tableId, opts.sourceKind) || createDraftProfile({
+				scope: opts.tableId !== void 0 ? "table" : "source",
+				sourceId: opts.sourceId,
+				sourceKind: opts.sourceKind,
+				...opts.tableId !== void 0 ? { tableName: opts.tableId } : {},
+				...opts.displayName ? { displayName: opts.displayName } : {}
+			}), {
+				...opts.pendingId ? { pendingId: opts.pendingId } : {},
+				...opts.direct ? { direct: opts.direct } : {}
+			});
+			await this.writeProfileUnlocked(tenant, res.nextProfile);
+			return {
+				nextProfile: res.nextProfile,
+				applied: res.applied,
+				...res.assignedRulesId !== void 0 ? { assignedRulesId: res.assignedRulesId } : {}
+			};
+		});
+	}
+	rejectRule(tenant, sourceId, tableId, pendingId) {
+		return this.chain(async () => {
+			const cur = await this.readProfileUnlocked(tenant, sourceId, tableId);
+			if (!cur) throw new DataVoiceError("not-found", "该数据档案不存在，无待审批提案: " + pendingId);
+			const next = rejectProfileChange(cur, pendingId);
+			await this.writeProfileUnlocked(tenant, next);
+			return next;
+		});
+	}
+	deleteRule(tenant, sourceId, tableId, bucket, rulesId) {
+		return this.chain(async () => {
+			const cur = await this.readProfileUnlocked(tenant, sourceId, tableId);
+			if (!cur) throw new DataVoiceError("not-found", "数据档案不存在");
+			const next = removeRuleEntry(cur, bucket, rulesId);
+			await this.writeProfileUnlocked(tenant, next);
+			return next;
+		});
+	}
+	listTableProfiles(tenant, sourceId) {
+		return this.chain(async () => {
+			const safeTenant = checkId(tenant, "tenantId");
+			const sourcesRoot = path.join(this.dataDir, "workspaces", safeTenant, "sources");
+			const sourceIds = sourceId !== void 0 ? [checkId(sourceId, "sourceId")] : await readdir(sourcesRoot).catch(() => []);
+			const out = [];
+			for (const sid of sourceIds) {
+				const tRoot = path.join(sourcesRoot, sid, "tables");
+				const tids = await readdir(tRoot, { withFileTypes: true }).catch(() => []);
+				for (const d of tids) {
+					if (!d.isDirectory()) continue;
+					try {
+						const p = await this.readProfileUnlocked(tenant, sid, d.name);
+						if (p) out.push({
+							tableId: d.name,
+							profile: p
+						});
+					} catch {}
+				}
+			}
+			return out;
+		});
+	}
+	listSourceProfiles(tenant) {
+		return this.chain(async () => {
+			const safeTenant = checkId(tenant, "tenantId");
+			const sourcesRoot = path.join(this.dataDir, "workspaces", safeTenant, "sources");
+			const sourceIds = await readdir(sourcesRoot).catch(() => []);
+			const out = [];
+			for (const sid of sourceIds) try {
+				const p = await this.readProfileUnlocked(tenant, sid);
+				if (p) out.push({
+					sourceId: sid,
+					profile: p
+				});
+			} catch {}
+			return out;
 		});
 	}
 };
+// src/profile-skills.ts
+const TABLE_MATCHING_SKILL = {
+	name: "datavoice-table-matching",
+	description: "数据档案找表与渐进式上下文加载（当用户想查数据、未指定具体表，或需要判断该用哪些数据源/表时使用）。先读实时概述清单匹配候选表，再读候选表完整数据档案、拉样本反查验证，按需反问用户后再取数分析。",
+	whenToUse: "用户提出数据查询/分析需求但没有明确指定用哪张表，或指定了源/表但需要先了解其口径规则时使用。",
+	content: [
+		"# datavoice-table-matching — 数据档案渐进式找表与加载规范",
+		"",
+		"## 一、概念与铁律",
+		"- 所有数据源的规则与用法信息统称「数据档案（Data Profile）」，它属于数据源层，不是分析流程里的某个环节。",
+		"- 渐进式加载：先读「概述」（轻量、全部表的概要），再读「候选表完整数据档案」（规则详情），最后「示例样本反查验证」，绝不一开始就全量拉所有表的详细规则或全表数据。",
+		"- 禁止为了找表去用 bash/find 翻底层目录文件；找表只用本 Skill 指定的 datavoice_* 工具。",
+		"",
+		"## 二、场景分流",
+		"- **入口 A：用户已明确指定表或数据源**（例如 @ 了某张表）→ 跳过第 1、2 步全局选表，直接进入第 3 步读取指定表完整档案。",
+		"- **入口 B：用户只说了想查什么数据，没有指定具体表** → 严格按下面 1→5 步渐进执行。",
+		"",
+		"## 三、入口 B 标准五步流程",
+		"1. **读取实时概述清单**：调用工具 datavoice_profile_overviews（不传参数返回全部概述；若返回 truncated 或表太多，传入 keyword 参数（如业务关键词）过滤）。",
+		"   - 该工具实时从每份数据档案顶层的 overview 字段动态汇总，永远最新，没有独立的索引文件。",
+		"2. **匹配 2~5 张候选表**：对照用户需求与每张表的 summary（一句话介绍）、when_to_use（什么时候用）、when_not_to_use（什么时候不要用）、keywords：",
+		"   - 选出最相关的 2~5 张候选表（同一主题也可先看 sources 源概述判断去哪个数据源）；",
+		"   - 明确排除 when_not_to_use 命中的表；若 overview_status = draft，说明该表概述还没人工完善，判断时更依赖第 4 步样本验证。",
+		"3. **读候选表完整数据档案**：对每张候选表调用 datavoice_read_profile（传 sourceId 和 tableId），仔细阅读：",
+		"   - rules.ask_users（反问规则）、rules.business_rules（业务与书写硬规则）、rules.metrics（计算公式）、rules.enum_scenarios（枚举场景子集）、rules.join_rules（连表规则）、rules.example_sql（典型示例 SQL）。",
+		"4. **示例样本反查验证**：用 datavoice_query（传 sourceId、tableId、limit=10~20 或一条小范围只读 SELECT）拉真实样本，验证：",
+		"   - 表里是否真的有用户要找的字段值/枚举值/时间范围/业务对象？候选表内容是否与档案描述一致？",
+		"   - 若发现枚举值对不上或数据不符合预期，回到第 2 步换其他候选表，不要硬凑。",
+		"5. **先澄清、再取数分析**：",
+		"   - 检查候选表的 ask_users 规则：如果用户问题命中了其中任何一条（例如「利润」需要问清哪种利润口径、「区域」需要问清省还是市），**在跑最终查询前必须先用中文向用户提出澄清问题**，等用户回答后再执行；",
+		"   - 若未命中反问规则或用户已经给出了答案，则严格按 business_rules（如剔除测试数据、lower() 比较）、metrics 公式、enum_scenarios 的场景枚举子集、join_rules 的关联键与比较符、参考 example_sql 的结构编写只读 SQL 调用 datavoice_query 取数；",
+		"   - 回答用户时简要说明「本次用了哪些表、按哪条口径算的」，便于用户核对。"
+	].join("\n")
+};
+const RULES_ARCHIVE_SKILL = {
+	name: "datavoice-rules-archive",
+	description: "数据档案规则规范与使用经验反哺（当用户使用表/数据源过程中产生了可沉淀的业务口径、指标公式、枚举场景或踩坑经验，需要判断要不要写入数据档案、提交提案或协助审批时使用）。规定严格的必填/选配格式、三分类写入过滤、个人审批与编号规则。",
+	whenToUse: "用户在分析中纠正了口径、补充了表使用规范、说「记住这个规则 / 写进数据档案」，或询问待审批规则时使用。",
+	content: [
+		"# datavoice-rules-archive — 数据档案写入规范与经验反哺",
+		"",
+		"## 一、定位与铁律",
+		"- 「数据档案（Data Profile）」落盘为纯 JSON（profile.json），只有代码工具能写文件；你（AI）绝不能尝试直接编辑或覆盖底层档案文件。",
+		"- 个人使用、个人审批：你负责发现与提议，用户（本人）决定是否正式写库。",
+		"- 写入两条路径底层完全一样：侧边栏档案页点批准，或对话中用户同意后你调工具批准——未获批准前正式规则里不会出现它。",
+		"",
+		"## 二、三分类写入判断（最重要：不是什么东西都要写进去！）",
+		"每次准备反哺经验前，必须先在心里做三分类，并在工具参数 category_check 中如实申报：",
+		"- must_write（真正、一定、非要写进去的，才选这个）：",
+		"  · 跨会话稳定复用的业务口径/指标公式（下次不知道就会算错）；",
+		"  · 稳定的必加过滤条件（如剔除测试数据、剔除内部账号）、通用的枚举场景选择规则；",
+		"  · 通用且每次都会歧义的澄清点（写入 ask_users）；",
+		"  · 反复踩坑的连表键/大小写/区间比较规范；或用户明确说「记住，以后都按这个口径」。",
+		"- not_allowed（绝对不能写，选它工具会直接丢弃不记录）：",
+		"  · 一次性临时条件（「就今天先不算华南」「这次先排除某单」）；",
+		"  · 具体的数值结果（如「上月销售额是 123 万」——数字是数据，会过时，不是规则！）；",
+		"  · 密码、token、密钥、个人隐私明细等敏感信息；",
+		"  · 用户尚未确认的、你自己猜测的口径。",
+		"- not_now（不需要现在写，选它本次不写入队列）：",
+		"  · 只在这一次场景用过、尚未验证是否通用的经验；",
+		"  · 数据档案 schemaSnapshot 已经包含的全量字段名和类型列表（不要照抄 schema 当规则）；",
+		"  · 与档案已有规则内容完全重复的条目（应先调 datavoice_read_profile 查重，若是补充已有规则用 action=update_rule 而不是重复新增）。",
+		"- rationale 参数必须写清「为什么属于 must_write（≥10 个字）」，不能只写「用户说的」。",
+		"",
+		"## 三、档案规则结构规范（必填与选配、分类桶）",
+		"每条规则核心字段：rules_name（规则名称，≤60 字，必填）、content（规则正文说明，必填）、origin（engineer=数据工程师规范，business=业务使用经验）。",
+		"按内容选正确的 bucket（分类桶），各桶附加格式要求：",
+		"1. ask_users（反问规则）：写清什么触发词/什么场景下必须反问用户什么（只写 content）。",
+		"2. business_rules（业务与书写规则）：写清必须遵守的过滤条件、排除范围或 SQL 书写规范（如 lower(field)=...）（只写 content）。",
+		"3. metrics（指标计算公式）：写清指标怎么算、取哪个字段、聚合方式（sum/count 等）、必须附加的过滤条件与分母口径（只写 content）。",
+		"4. enum_scenarios（枚举值使用场景）：必须额外提供 cases 数组 [{ scene: \"场景描述\", values: [\"枚举A\",\"枚举B\"] }]，说明什么场景用哪几个枚举值子集；content 写总体说明。",
+		"5. join_rules（连表规则）：写清 A 表与 B 表用什么键关联、是否需要 lower()/upper() 统一大小写、用等值还是 >= / < 等区间比较符及防翻倍注意事项（只写 content）。",
+		"6. example_sql（典型示例 SQL）：必须额外提供 sql 字段（只读 SELECT，必须包含 WHERE / GROUP BY / JOIN 之一，不能是 SELECT COUNT(*) 这种简单聚合），content 写这个示例适用什么典型问题。",
+		"",
+		"## 四、标准操作步骤",
+		"1. **先读现有档案查重**：调用 datavoice_read_profile（sourceId 必填，表规则传 tableId）看已有 rules 和 pending，避免与已有规则重复或冲突。",
+		"2. **提交提案（默认路径）**：调用 datavoice_rule_propose（传 sourceId、tableId、bucket、rules_name、content、origin、category_check=\"must_write\"、rationale，以及对应桶的 sql 或 cases）。",
+		"   - 若返回 result = filtered，说明三分类判定未通过，**尊重结果，不要换个说法硬塞**，只需把结论告诉用户；",
+		"   - 若返回 result = pending，告知用户提案已进入该表「待审批」区（编号不占正式号），可在侧边栏档案页一键审批。",
+		"3. **对话中即时确认直接入库**：如果在对话中你先问过用户「这条规则要写进 XX 表的数据档案吗？」且用户明确回复了「同意/写进去吧/可以」，调用 datavoice_rule_review，传 action=\"approve_direct\" 及规则字段（bucket、rules_name、content、origin、sql/cases、rationale=\"用户对话确认写入...\"）——后端会立刻在串行锁内分配正式 rules_id 写入档案。",
+		"4. **处理已有待审批提案**：用户问有哪些待审批规则时，调 datavoice_rule_review（action=\"list\"，不带 sourceId 可列出全部）；用户说批准某条时调 action=\"approve\" + pendingId（后端按批准先后现场发正式号，如 ID 4、ID 5，提案阶段的临时 ID 不作数）；用户说驳回时调 action=\"reject\" + pendingId。",
+		"5. **写入位置说明**：新增规则写入对应 bucket 末尾并拿新 rules_id；update_rule 修改指定 target_id 的规则并保留原 ID；update_overview 更新概述的 overview 对象指定字段并把档案概述状态标记为已完善。"
+	].join("\n")
+};
+const DATA_PROFILE_SKILLS = [TABLE_MATCHING_SKILL, RULES_ARCHIVE_SKILL];
 // src/adapters/local.ts
 const nodeRequire = createRequire(import.meta.url);
 function xlsxMod() {
@@ -5726,68 +6292,31 @@ async function findSource(store, sourceId) {
 	if (!cfg) throw new DataVoiceError("not-found", "数据源未注册: " + sourceId + "（先登记，或用 datavoice_list_sources 看现有源）");
 	return cfg;
 }
-/** 懒建档：无档案表 → describeSchema + writeProfile + 样本缓存。 */
 async function fillPreviewCache(adapter, cfg, tableId) {
 	try {
 		const rows = await adapter.sampleRows(cfg, tableId, 5);
 		setPreview(cfg.id, tableId, sanitizePreviewRows(rows, 5));
 	} catch {}
 }
+/** 懒建档：无 schema 快照档案时探查 schema 写入（已有档案只读不重复打源）。 */
 async function ensureProfile(store, tenant, cfg, tableId, displayName) {
-	const existing = await store.readProfile(tenant, cfg.id, tableId);
-	if (existing) return existing;
-	const adapter = getAdapter(cfg.kind);
-	const schema = await adapter.describeSchema(cfg, tableId);
-	const now = (/* @__PURE__ */ new Date()).toISOString();
-	const doc = {
-		source: cfg.id,
-		table: tableId,
-		...displayName && displayName !== tableId ? { displayName } : {},
-		updatedAt: now,
-		schemaSnapshot: schema,
-		tags: [],
-		access: accessText(cfg.kind),
-		freshness: now,
-		rules: []
-	};
-	await fillPreviewCache(adapter, cfg, tableId);
-	await store.writeProfile(tenant, doc);
-	return doc;
-}
-/** 档案全文渲染：YAML 头键值行 + 正文（「## 标签」小节）。 */
-function renderProfileText(doc, body) {
-	const lines = [];
-	lines.push("# 表档案 " + doc.source + "." + doc.table);
-	lines.push("source: " + doc.source);
-	lines.push("table: " + doc.table);
-	lines.push("access: " + doc.access);
-	lines.push("updatedAt: " + doc.updatedAt);
-	if (doc.freshness) lines.push("freshness: " + doc.freshness + "（schema 最后探查时间；数据新鲜度以源为准）");
-	lines.push("tags: " + (doc.tags.length > 0 ? doc.tags.join(", ") : "（无）"));
-	const snap = doc.schemaSnapshot;
-	if (snap) {
-		lines.push("schemaSnapshot:");
-		for (const c of snap.columns) lines.push("  - " + c.name + ": " + c.type + (c.nullable ? "（可空）" : "") + (c.sample !== void 0 ? " 示例=\"" + c.sample + "\"" : ""));
-		lines.push("  探查时间: " + snap.probedAt);
-	}
-	if (doc.rules.length > 0) {
-		lines.push("rules:");
-		for (const r of doc.rules) lines.push("  - " + r.id + " [" + r.kind + "] " + r.subject + "（" + r.status + "）");
-	} else lines.push("rules: （无）");
-	lines.push("---");
-	lines.push(body.trim() === "" ? "## 标签\n（暂无条目）" : body.trimEnd());
-	return lines.join("\n");
+	const existing = await store.readProfile(tenant, cfg.id, tableId, cfg.kind);
+	if (existing && existing.schemaSnapshot) return existing;
+	const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
+	await fillPreviewCache(getAdapter(cfg.kind), cfg, tableId);
+	return store.upsertSchemaSnapshot(tenant, {
+		sourceId: cfg.id,
+		tableId,
+		sourceKind: cfg.kind,
+		schema,
+		displayName,
+		access: accessText(cfg.kind)
+	});
 }
 function jsonText(_args, value) {
 	return [{
 		type: "text",
 		text: JSON.stringify(value, null, 2)
-	}];
-}
-function rawText(_args, value) {
-	return [{
-		type: "text",
-		text: String(value ?? "")
 	}];
 }
 function createDataVoiceTools(deps) {
@@ -5870,34 +6399,449 @@ function createDataVoiceTools(deps) {
 	};
 	const readProfile = {
 		name: "datavoice_read_profile",
-		description: "读一张表的静态 schema 档案（注意：档案只含字段说明与少量样本，需要真实数据行或统计请直接用 datavoice_query）。读一张表的数据档案全文：schema 快照（列名/类型/可空/示例）+ 标签 + 规则 + 正文小节；档案缺失时先自动建档再返回。分析 @ 源.表 引用前先取上下文用。",
+		description: "读取一张表（或一个数据源）的完整数据档案 Data Profile（第一部分概述 overview + 第二部分全部已批准业务规则 rules + schema 快照）。用于拿到候选表后读取口径、指标公式、枚举场景、连表规则和示例 SQL。样本数据行请用 datavoice_query。",
 		parameters: {
 			type: "object",
 			properties: {
 				sourceId: {
 					type: "string",
-					description: "数据源 id，取自 datavoice_list_sources"
+					description: "数据源 id"
 				},
 				tableId: {
 					type: "string",
-					description: "表的 tableId（datavoice_list_tables 返回值，不是 displayName）"
+					description: "表的 tableId（传它读表级数据档案；不传则读该源的源级数据档案）"
 				}
 			},
-			required: ["sourceId", "tableId"],
+			required: ["sourceId"],
 			additionalProperties: false
 		},
 		output: {
-			schema: { type: "string" },
-			render: rawText
+			schema: {
+				type: "object",
+				properties: {
+					scope: { type: "string" },
+					sourceId: { type: "string" },
+					tableId: { type: "string" },
+					profile: { type: "object" },
+					message: { type: "string" }
+				},
+				required: [
+					"scope",
+					"sourceId",
+					"tableId",
+					"profile",
+					"message"
+				]
+			},
+			render: jsonText
 		},
 		async execute(args) {
 			const sourceId = String(args?.sourceId ?? "").trim();
-			const tableId = String(args?.tableId ?? "").trim();
+			const tableId = args?.tableId ? String(args.tableId).trim() : void 0;
 			const cfg = await findSource(store, sourceId);
-			const doc = await ensureProfile(store, tenant, cfg, tableId);
-			const file = await store.readProfileFile(tenant, cfg.id, tableId);
+			if (tableId) {
+				const doc = await ensureProfile(store, tenant, cfg, tableId);
+				await deps.sync?.();
+				return {
+					scope: "table",
+					sourceId,
+					tableId,
+					profile: doc,
+					message: "已读取表级数据档案（overview 为适用场景概述，rules 为已批准规则，pending 为尚未批准的提案仅供参考不可当作正式规则）"
+				};
+			}
+			const srcProf = await store.readProfile(tenant, sourceId, void 0, cfg.kind);
+			return {
+				scope: "source",
+				sourceId,
+				tableId: "",
+				profile: srcProf || {},
+				message: srcProf ? "已读取源级数据档案" : "该数据源暂未建立源级数据档案（overview 可在侧边栏「数据档案」页补全或提规则提案）"
+			};
+		}
+	};
+	const profileOverviews = {
+		name: "datavoice_profile_overviews",
+		description: "获取所有数据源与数据表的实时「数据档案概述」清单（每张表仅含一句话介绍、什么时候用、什么时候不用与关键词，轻量）。用于用户未指定表时渐进式找表：先读此清单选出 2~5 张候选表，再用 datavoice_read_profile 读候选表完整规则。数据实时读取，无缓存索引文件。",
+		parameters: {
+			type: "object",
+			properties: { keyword: {
+				type: "string",
+				description: "可选检索关键词（空格分隔多个词，按命中匹配排序）。不填则返回全部概述（最多 200 张表）。"
+			} },
+			additionalProperties: false
+		},
+		output: {
+			schema: {
+				type: "object",
+				properties: {
+					generated_at: { type: "string" },
+					guide: { type: "string" },
+					sourceCount: { type: "number" },
+					sources: { type: "array" },
+					totalMatchingTables: { type: "number" },
+					tablesTruncated: { type: "boolean" },
+					tables: { type: "array" }
+				},
+				required: [
+					"generated_at",
+					"guide",
+					"sourceCount",
+					"sources",
+					"totalMatchingTables",
+					"tablesTruncated",
+					"tables"
+				]
+			},
+			render: jsonText
+		},
+		async execute(args) {
+			const keyword = args?.keyword ? String(args.keyword).trim() : void 0;
+			const sources = await store.listSources();
+			const srcNameById = new Map(sources.map((s) => [s.id, s.name]));
+			const srcProfList = await store.listSourceProfiles(tenant);
+			return buildOverviewCatalog(sources.map((s) => {
+				const hit = srcProfList.find((x) => x.sourceId === s.id);
+				return {
+					profile: hit ? hit.profile : {
+						source_id: s.id,
+						table_source: s.kind,
+						overview_status: "draft",
+						overview: {
+							summary: s.name,
+							when_to_use: "（尚未编写源级概述）",
+							keywords: []
+						}
+					},
+					sourceName: s.name
+				};
+			}), (await store.listTableProfiles(tenant)).map(({ tableId, profile }) => ({
+				tableId,
+				profile,
+				sourceName: srcNameById.get(profile.source_id) || profile.source_id
+			})), keyword);
+		}
+	};
+	const rulePropProps = {
+		sourceId: {
+			type: "string",
+			description: "数据源 id"
+		},
+		tableId: {
+			type: "string",
+			description: "表 tableId；处理源级数据档案时不传"
+		},
+		bucket: {
+			type: "string",
+			enum: RULE_BUCKETS,
+			description: "规则分类桶：" + RULE_BUCKETS.map((b) => b + "=" + RULE_BUCKET_SHORT[b]).join("，")
+		},
+		target_id: {
+			type: "number",
+			description: "仅 action=update_rule 时必填：要修改的已有规则编号"
+		},
+		rules_name: {
+			type: "string",
+			description: "规则名称（≤60 字）"
+		},
+		content: {
+			type: "string",
+			description: "规则正文说明（口径、条件或场景说明）"
+		},
+		origin: {
+			type: "string",
+			enum: ["engineer", "business"],
+			description: "来源：engineer=数据工程师规范，business=业务使用经验"
+		},
+		sql: {
+			type: "string",
+			description: "仅 example_sql 桶必填：只读典型 SQL（须含 WHERE/GROUP BY/JOIN 之一）"
+		},
+		cases: {
+			type: "array",
+			description: "仅 enum_scenarios 桶必填：[{ scene: \"场景\", values: [\"枚举值1\",\"枚举值2\"] }]"
+		},
+		overview: {
+			type: "object",
+			description: "action=update_overview 或 save_overview 时使用：{ summary, when_to_use, when_not_to_use?, grain?, keywords? }"
+		},
+		rationale: {
+			type: "string",
+			description: "写入理由（≥10 字），说明为什么这条属于值得长期沉淀的稳定规则"
+		}
+	};
+	const extractProposalInput = (args) => ({
+		action: args.action === "update_rule" || args.action === "update_overview" ? args.action : "add_rule",
+		...args.bucket !== void 0 ? { bucket: String(args.bucket) } : {},
+		...args.target_id !== void 0 ? { target_id: Number(args.target_id) } : {},
+		...args.rules_name !== void 0 ? { rules_name: args.rules_name } : {},
+		...args.content !== void 0 ? { content: args.content } : {},
+		...args.origin !== void 0 ? { origin: args.origin } : {},
+		...args.sql !== void 0 ? { sql: args.sql } : {},
+		...args.cases !== void 0 ? { cases: args.cases } : {},
+		...args.overview !== void 0 ? { overview: args.overview } : {},
+		rationale: args.rationale !== void 0 ? String(args.rationale) : ""
+	});
+	const rulePropose = {
+		name: "datavoice_rule_propose",
+		description: "提交数据档案规则或概述提案到「待审批」区（默认不会直接写入正式规则）。必须先做三分类判断并用 category_check 申报（只有 must_write 才进待审批；not_allowed/not_now 会被拦截不写入），并填 rationale 说明理由。规则编号在审批通过那一刻才按顺序分配。",
+		parameters: {
+			type: "object",
+			properties: {
+				...rulePropProps,
+				action: {
+					type: "string",
+					enum: [
+						"add_rule",
+						"update_rule",
+						"update_overview"
+					],
+					description: "add_rule 新增规则（默认）/ update_rule 修改已有规则（配 target_id）/ update_overview 补充修改概述（配 overview）"
+				},
+				category_check: {
+					type: "string",
+					enum: [
+						"must_write",
+						"not_allowed",
+						"not_now"
+					],
+					description: "三分类写入判断：must_write=真正必须写；not_allowed=不能写（一次性/具体数值/敏感/猜测）；not_now=暂不需要现在写"
+				}
+			},
+			required: [
+				"sourceId",
+				"category_check",
+				"rationale"
+			],
+			additionalProperties: false
+		},
+		output: {
+			schema: {
+				type: "object",
+				properties: {
+					result: { type: "string" },
+					pendingId: { type: "string" },
+					target: { type: "string" },
+					message: { type: "string" }
+				},
+				required: [
+					"result",
+					"pendingId",
+					"target",
+					"message"
+				]
+			},
+			render: jsonText
+		},
+		async execute(args) {
+			const sourceId = String(args?.sourceId ?? "").trim();
+			const tableId = args?.tableId ? String(args.tableId).trim() : void 0;
+			const cfg = await findSource(store, sourceId);
+			if (tableId) await ensureProfile(store, tenant, cfg, tableId);
+			const input = {
+				...extractProposalInput(args),
+				category_check: String(args?.category_check || "")
+			};
+			const res = await store.proposeRule(tenant, {
+				sourceId,
+				...tableId ? { tableId } : {},
+				sourceKind: cfg.kind,
+				displayName: cfg.name,
+				input
+			});
 			await deps.sync?.();
-			return renderProfileText(doc, file?.body ?? "");
+			if (res.filtered || !res.proposal) return {
+				result: "filtered",
+				pendingId: "",
+				target: "",
+				message: res.filtered?.message || "未进入待审批队列"
+			};
+			const p = res.proposal;
+			return {
+				result: "pending",
+				pendingId: p.pending_id,
+				target: ruleTargetDescription(p),
+				message: "已提交到「" + (tableId || sourceId) + "」数据档案的待审批区（未写入正式规则，未占用正式编号）。请在侧边栏「数据档案」页提醒用户审批；若用户在对话中已明确表示同意写入，可用 datavoice_rule_review（action=\"approve\", pendingId=\"" + p.pending_id + "\"）直接批准。"
+			};
+		}
+	};
+	const ruleReview = {
+		name: "datavoice_rule_review",
+		description: "浏览或处理数据档案待审批提案、或在用户明确同意后直接写入规则/概述。action=list 列出待审批（可跨全部表）；approve 批准提案（后端在串行锁内现场分配正式编号）；reject 驳回；approve_direct 用于对话中用户已明确同意后立即写入；save_overview / delete_rule 用于直接维护概述或删除规则。",
+		parameters: {
+			type: "object",
+			properties: {
+				...rulePropProps,
+				action: {
+					type: "string",
+					enum: [
+						"list",
+						"approve",
+						"reject",
+						"approve_direct",
+						"save_overview",
+						"delete_rule"
+					],
+					description: "list=列出待审批；approve=批准待批提案(需 pendingId)；reject=驳回(需 pendingId)；approve_direct=对话中用户已同意时直接写入；save_overview=直接保存概述(需 overview)；delete_rule=删除已有正式规则(需 bucket 和 rulesId)"
+				},
+				pendingId: {
+					type: "string",
+					description: "approve 或 reject 时的待审批提案 pendingId"
+				},
+				rulesId: {
+					type: "number",
+					description: "delete_rule 时要删除的正式规则 rules_id"
+				}
+			},
+			required: ["action"],
+			additionalProperties: false
+		},
+		output: {
+			schema: {
+				type: "object",
+				properties: {
+					result: { type: "string" },
+					assignedRulesId: { type: "number" },
+					items: { type: "array" },
+					profile: { type: "object" },
+					message: { type: "string" }
+				},
+				required: [
+					"result",
+					"assignedRulesId",
+					"items",
+					"profile",
+					"message"
+				]
+			},
+			render: jsonText
+		},
+		async execute(args) {
+			const action = String(args?.action || "list");
+			const sourceId = args?.sourceId ? String(args.sourceId).trim() : "";
+			const tableId = args?.tableId ? String(args.tableId).trim() : void 0;
+			if (action === "list") {
+				const items = [];
+				if (sourceId) {
+					const prof = await store.readProfile(tenant, sourceId, tableId);
+					for (const p of prof?.pending || []) items.push({
+						...p,
+						sourceId,
+						...tableId ? { tableId } : {},
+						targetLabel: ruleTargetDescription(p),
+						bucketLabel: p.bucket ? RULE_BUCKET_LABEL[p.bucket] : void 0
+					});
+				} else {
+					for (const { tableId: tid, profile } of await store.listTableProfiles(tenant)) for (const p of profile.pending) items.push({
+						...p,
+						sourceId: profile.source_id,
+						tableId: tid,
+						targetLabel: ruleTargetDescription(p)
+					});
+					for (const { sourceId: sid, profile } of await store.listSourceProfiles(tenant)) for (const p of profile.pending) items.push({
+						...p,
+						sourceId: sid,
+						targetLabel: ruleTargetDescription(p)
+					});
+				}
+				return {
+					result: "list",
+					assignedRulesId: 0,
+					items,
+					profile: {},
+					message: "共 " + items.length + " 条待审批提案"
+				};
+			}
+			if (!sourceId) throw new DataVoiceError("bad-rule", "该操作必须提供 sourceId");
+			const cfg = await findSource(store, sourceId);
+			if (tableId) await ensureProfile(store, tenant, cfg, tableId);
+			if (action === "approve") {
+				const pid = String(args?.pendingId || "").trim();
+				if (!pid) throw new DataVoiceError("bad-rule", "approve 必须提供 pendingId");
+				const res = await store.approveRule(tenant, {
+					sourceId,
+					...tableId ? { tableId } : {},
+					sourceKind: cfg.kind,
+					pendingId: pid
+				});
+				await deps.sync?.();
+				return {
+					result: "approved",
+					assignedRulesId: res.assignedRulesId || 0,
+					items: [],
+					profile: res.nextProfile,
+					message: res.assignedRulesId ? "已批准并写入正式规则，分配编号 #" + res.assignedRulesId + "（" + RULE_BUCKET_SHORT[res.applied.bucket || "business_rules"] + " 桶）" : "已批准并应用（概述已更新为已完善状态）"
+				};
+			}
+			if (action === "reject") {
+				const pid = String(args?.pendingId || "").trim();
+				if (!pid) throw new DataVoiceError("bad-rule", "reject 必须提供 pendingId");
+				const next = await store.rejectRule(tenant, sourceId, tableId, pid);
+				await deps.sync?.();
+				return {
+					result: "rejected",
+					assignedRulesId: 0,
+					items: [],
+					profile: next,
+					message: "已驳回提案 " + pid + "（未占用任何正式编号）"
+				};
+			}
+			if (action === "approve_direct") {
+				const d = {
+					...extractProposalInput(args),
+					action: args.action && args.action !== "approve_direct" ? args.action : args.overview && !args.bucket ? "update_overview" : args.target_id ? "update_rule" : "add_rule"
+				};
+				if (!d.rationale) d.rationale = "用户在对话中明确确认写入数据档案";
+				const res = await store.approveRule(tenant, {
+					sourceId,
+					...tableId ? { tableId } : {},
+					sourceKind: cfg.kind,
+					direct: d
+				});
+				await deps.sync?.();
+				return {
+					result: "approved",
+					assignedRulesId: res.assignedRulesId || 0,
+					items: [],
+					profile: res.nextProfile,
+					message: res.assignedRulesId ? "已按你的确认直接写入正式数据档案，编号 #" + res.assignedRulesId : "已按你的确认更新概述"
+				};
+			}
+			if (action === "save_overview") {
+				if (!args.overview || typeof args.overview !== "object") throw new DataVoiceError("bad-rule", "save_overview 必须提供 overview 对象");
+				const res = await store.approveRule(tenant, {
+					sourceId,
+					...tableId ? { tableId } : {},
+					sourceKind: cfg.kind,
+					direct: {
+						action: "update_overview",
+						overview: args.overview,
+						rationale: "本人直接编辑保存概述"
+					}
+				});
+				await deps.sync?.();
+				return {
+					result: "saved",
+					assignedRulesId: 0,
+					items: [],
+					profile: res.nextProfile,
+					message: "数据档案概述已保存并标记为已完善（ready）"
+				};
+			}
+			if (action === "delete_rule") {
+				const rulesId = Number(args?.rulesId);
+				if (!Number.isInteger(rulesId) || rulesId <= 0 || typeof args.bucket !== "string") throw new DataVoiceError("bad-rule", "delete_rule 必须提供合法 bucket 和 rulesId");
+				const next = await store.deleteRule(tenant, sourceId, tableId, args.bucket, rulesId);
+				await deps.sync?.();
+				return {
+					result: "deleted",
+					assignedRulesId: 0,
+					items: [],
+					profile: next,
+					message: "已删除规则 #" + rulesId + "（其余规则编号保持不变，后续新增从最大号继续递增）"
+				};
+			}
+			throw new DataVoiceError("bad-rule", "不支持的 action: " + action);
 		}
 	};
 	const refreshSchema = {
@@ -5936,34 +6880,21 @@ function createDataVoiceTools(deps) {
 			const sourceId = String(args?.sourceId ?? "").trim();
 			const tableId = String(args?.tableId ?? "").trim();
 			const cfg = await findSource(store, sourceId);
-			const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
-			const now = (/* @__PURE__ */ new Date()).toISOString();
-			const existing = await store.readProfile(tenant, cfg.id, tableId);
-			const doc = {
-				source: cfg.id,
-				table: tableId,
-				...existing?.displayName ? { displayName: existing.displayName } : {},
-				updatedAt: now,
-				schemaSnapshot: schema,
-				tags: existing?.tags ?? [],
-				access: existing?.access ?? accessText(cfg.kind),
-				freshness: now,
-				rules: existing?.rules ?? []
-			};
-			await store.writeProfile(tenant, doc);
+			await refreshTableProfile(store, tenant, cfg.id, tableId);
+			const doc = await store.readProfile(tenant, cfg.id, tableId);
 			await deps.sync?.();
 			return {
 				sourceId: cfg.id,
 				tableId,
-				probedAt: schema.probedAt,
-				columnCount: schema.columns.length,
-				freshness: now
+				probedAt: doc?.schemaSnapshot?.probedAt || "",
+				columnCount: doc?.schemaSnapshot?.columns.length || 0,
+				freshness: doc?.freshness || ""
 			};
 		}
 	};
 	const addSource = {
 		name: "datavoice_add_source",
-		description: "登记一个数据源到 data-voice：kind 决定适配器（demo=内置示例/local=本地文件或文件夹/sqlite=本地 SQLite 库/pg=PostgreSQL）；登记后用 datavoice_list_tables 浏览表。local 源 params.rootPath 填文件夹或单文件路径（支持 CSV/TSV/Excel(.xlsx/.xls)/JSON/JSONL，Excel 读首个工作表）；sqlite 源 params.dbPath 填 .db/.sqlite 文件路径；pg 源 params 填 host/port/user/database（可选 password）。",
+		description: "测试连接通过后添加并登记数据源到数说（连接失败不保存）：kind 支持 demo（内置示例）、local（本地文件/文件夹，params.rootPath 支持 CSV/TSV/JSON/JSONL/Excel xlsx,xls/Parquet）、sqlite（params.dbPath）、pg/mysql/clickhouse（params 填 host/port/user/password/database，pg 可选 password）、bq（BigQuery，可用统一 Google 凭据或 projectId/dataset）以及飞书 lark-base/lark-sheet、Google Sheets（gws-sheet，params.url 填链接）。登记后用 datavoice_list_tables 浏览表。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -6108,7 +7039,10 @@ function createDataVoiceTools(deps) {
 		makeQueryTool(deps),
 		listSources,
 		listTables,
+		profileOverviews,
 		readProfile,
+		rulePropose,
+		ruleReview,
 		refreshSchema,
 		addSource,
 		removeSource
@@ -6132,22 +7066,15 @@ async function probeSourceTables(store, tenant, sourceId, sync) {
 async function refreshTableProfile(store, tenant, sourceId, tableId, displayName) {
 	const cfg = await findSource(store, sourceId);
 	const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
-	const now = (/* @__PURE__ */ new Date()).toISOString();
-	const existing = await store.readProfile(tenant, cfg.id, tableId);
-	const dn = displayName || existing && existing.displayName;
-	const doc = {
-		source: cfg.id,
-		table: tableId,
-		...dn && dn !== tableId ? { displayName: dn } : {},
-		updatedAt: now,
-		schemaSnapshot: schema,
-		tags: existing ? existing.tags : [],
-		access: accessText(cfg.kind),
-		freshness: now,
-		rules: existing ? existing.rules : []
-	};
 	await fillPreviewCache(getAdapter(cfg.kind), cfg, tableId);
-	await store.writeProfile(tenant, doc);
+	await store.upsertSchemaSnapshot(tenant, {
+		sourceId: cfg.id,
+		tableId,
+		sourceKind: cfg.kind,
+		schema,
+		...displayName ? { displayName } : {},
+		access: accessText(cfg.kind)
+	});
 }
 /** 刷新一个数据源的全部表：新表懒建档、已有表重探 schema（标签/规则保留）。 */
 async function refreshSourceTables(store, tenant, sourceId, sync) {
@@ -6361,34 +7288,33 @@ async function expandDataSourceInMessages(messages, store) {
 // src/snapshot.ts
 async function readAllProfiles(store, tenant, sources) {
 	const out = [];
-	const wsRoot = path.join(store.dataDir, "workspaces", tenant, "sources");
-	for (const cfg of sources) {
-		let tableIds = [];
-		try {
-			tableIds = (await readdir(path.join(wsRoot, cfg.id, "tables"), { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
-		} catch {
-			continue;
-		}
-		for (const tableId of tableIds) {
-			const doc = await store.readProfile(tenant, cfg.id, tableId).catch(() => null);
-			if (!doc) continue;
-			const pv = getPreview(cfg.id, tableId);
-			out.push({
-				sourceId: cfg.id,
-				sourceName: cfg.name,
-				kind: cfg.kind,
-				visibility: cfg.visibility,
-				owner: cfg.owner,
-				tableId,
-				displayName: doc.displayName || (doc.table === tableId ? tableId : doc.table),
-				tags: doc.tags,
-				probedAt: doc.schemaSnapshot?.probedAt ?? doc.freshness ?? doc.updatedAt,
-				columns: doc.schemaSnapshot?.columns,
-				...pv && pv.length ? { previewRows: pv } : {}
-			});
-		}
+	const cfgById = new Map(sources.map((s) => [s.id, s]));
+	const profs = await store.listTableProfiles(tenant).catch(() => []);
+	for (const { tableId, profile } of profs) {
+		const cfg = cfgById.get(profile.source_id);
+		if (!cfg) continue;
+		const pv = getPreview(cfg.id, tableId);
+		out.push({
+			sourceId: cfg.id,
+			sourceName: cfg.name,
+			kind: cfg.kind,
+			visibility: cfg.visibility,
+			owner: cfg.owner,
+			tableId,
+			displayName: profile.displayName || tableId,
+			tags: profile.tags,
+			probedAt: profile.schemaSnapshot?.probedAt || profile.freshness || profile.updatedAt,
+			...profile.schemaSnapshot?.columns ? { columns: profile.schemaSnapshot.columns } : {},
+			...pv && pv.length ? { previewRows: pv } : {},
+			profile: compactProfileForSnapshot(profile)
+		});
 	}
 	return out;
+}
+/** 快照中的 profile 去掉与表条目顶层 columns 重复的 schemaSnapshot，避免冗余嵌套膨胀。 */
+function compactProfileForSnapshot(p) {
+	const { schemaSnapshot: _omit, ...rest } = p;
+	return rest;
 }
 function sanitizeParamsForSnapshot(params = {}) {
 	const out = {};
@@ -6401,6 +7327,7 @@ function sanitizeParamsForSnapshot(params = {}) {
 async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResolution = null, feishuSetup = null, probeErrors = {}, candidatePreview = null, credentials = null, probeChecks = {}) {
 	const sources = await store.listSources();
 	const tables = await readAllProfiles(store, tenant, sources);
+	const srcProfMap = new Map((await store.listSourceProfiles(tenant).catch(() => [])).map((x) => [x.sourceId, x.profile]));
 	return {
 		schema: 1,
 		generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -6423,9 +7350,25 @@ async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResoluti
 			params: sanitizeParamsForSnapshot(s.params),
 			createdAt: s.createdAt ?? "",
 			...s.lastProbe !== void 0 ? { lastProbe: s.lastProbe } : {},
-			...s.probeOk !== void 0 ? { probeOk: s.probeOk } : {}
+			...s.probeOk !== void 0 ? { probeOk: s.probeOk } : {},
+			...srcProfMap.has(s.id) ? { profile: compactProfileForSnapshot(srcProfMap.get(s.id)) } : {}
 		})),
 		tables
 	};
 }
-export { DataVoiceError, DataVoiceStore, MAIN_GOOGLE_ID, assertReadOnlySql, bqAdapter, buildCandidatePreview, buildDataSourceContextText, buildIndexSnapshot, candidatePreviewKey, checkPrerequisites, clickhouseAdapter, configureCredentials, createCredentialController, createDataVoiceTools, createFeishuSetup, curlJson, demoAdapter, discoverCredentials, discoverLocalDatabases, ensureLocalPgCluster, expandDataSourceInMessages, extractByKeyPath, extractDataSourceRefs, extractFeishuFromObj, extractGoogleFromObj, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, gwsSheetAdapter, larkBaseAdapter, larkSheetAdapter, localAdapter, maskSecret, matrixToRows, matrixToSchema, mysqlAdapter, normalizeLarkValue, parseDataLink, parseDotenvText, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, querySourceData, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveGoogleAuth, resolveLarkLink, resolveLinkInfo, runMysqlReadOnlyQuery, runPsql, runSourceProbeCheck, runSqliteReadOnlyQuery, sanitizeParamsForSnapshot, sanitizePreviewRows, setPreview, sqliteAdapter, toLossless, upsertGoogleCredentialByEmail };
+/**
+* 写快照：宿主数据目录一份 + 每个已注册工作区根一份（client 经 workspaceFiles.read 按
+* 工作区绝对路径读取；host cwd≠工作区，2026-12-26 真机实测确认）。best effort。
+* 已知局限 v1：新登记工作区在下一次索引变更（工具调用）时才会补写快照。
+*/
+async function writeIndexSnapshots(store, tenant, workspaceRoots = [], dbCandidates = [], linkResolution = null, feishuSetup = null, probeErrors = {}, candidatePreview = null, credentials = null, probeChecks = {}) {
+	const snap = await buildIndexSnapshot(store, tenant, dbCandidates, linkResolution, feishuSetup, probeErrors, candidatePreview, credentials, probeChecks);
+	const body = JSON.stringify(snap) + "\n";
+	const targets = [path.join(store.dataDir, "index.json")].concat(workspaceRoots.map((root) => path.join(root, ".datavoice", "index.json")));
+	for (const target of targets) try {
+		await mkdir(path.dirname(target), { recursive: true });
+		if (await readFile(target, "utf8").catch(() => "") === body) continue;
+		await writeFile(target, body, "utf8");
+	} catch {}
+}
+export { DATA_PROFILE_SKILLS, DataVoiceError, DataVoiceStore, MAIN_GOOGLE_ID, RULES_ARCHIVE_SKILL, RULE_BUCKETS, RULE_BUCKET_LABEL, RULE_BUCKET_SHORT, TABLE_MATCHING_SKILL, approveProfileChange, assertReadOnlySql, bqAdapter, buildCandidatePreview, buildDataSourceContextText, buildIndexSnapshot, buildOverviewCatalog, buildProposal, candidatePreviewKey, checkPrerequisites, cleanOverview, cleanRulePayload, clickhouseAdapter, configureCredentials, createCredentialController, createDataVoiceTools, createDraftProfile, createFeishuSetup, curlJson, demoAdapter, discoverCredentials, discoverLocalDatabases, emptyBuckets, ensureLocalPgCluster, expandDataSourceInMessages, extractByKeyPath, extractDataSourceRefs, extractFeishuFromObj, extractGoogleFromObj, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, gwsSheetAdapter, isRuleBucket, larkBaseAdapter, larkSheetAdapter, localAdapter, maskSecret, matrixToRows, matrixToSchema, maxRulesId, mysqlAdapter, normalizeLarkValue, normalizeLoadedProfile, parseDataLink, parseDotenvText, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, querySourceData, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, rejectProfileChange, removeRuleEntry, resolveGoogleAuth, resolveLarkLink, resolveLinkInfo, ruleTargetDescription, runMysqlReadOnlyQuery, runPsql, runSourceProbeCheck, runSqliteReadOnlyQuery, sanitizeParamsForSnapshot, sanitizePreviewRows, setPreview, sqliteAdapter, toLossless, upsertGoogleCredentialByEmail, withSchemaSnapshot, writeIndexSnapshots };
