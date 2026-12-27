@@ -45,7 +45,7 @@ const zh = {
   formIdHint: "字母数字点连字符，如 local-sales；@引用的前缀",
   formName: "显示名",
   formKind: "类型",
-  formVisibility: "可见范围",
+  formVisibility: "归属",
   visPersonal: "个人（仅本人）",
   visShared: "公共（团队共享）",
   formOwner: "登记人",
@@ -297,6 +297,8 @@ function dvKindTint(kind) {
   if (kind === 'local') return { background: 'rgba(59,130,246,0.10)', color: '#3b82f6' };
   if (kind === 'sqlite') return { background: 'rgba(16,185,129,0.12)', color: '#10b981' };
   if (kind === 'pg') return { background: 'rgba(139,92,246,0.12)', color: '#8b5cf6' };
+  if (kind === 'mysql') return { background: 'rgba(14,165,233,0.12)', color: '#0284c7' };
+  if (kind === 'clickhouse') return { background: 'rgba(234,179,8,0.14)', color: '#a16207' };
   if (kind === 'demo') return { background: 'rgba(245,158,11,0.14)', color: '#d97706' };
   if (kind === 'lark-base' || kind === 'lark-sheet') return { background: 'rgba(14,165,233,0.12)', color: '#0284c7' };
   if (kind === 'gws-sheet') return { background: 'rgba(34,197,94,0.12)', color: '#16a34a' };
@@ -312,7 +314,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const blankDraft = () => ({
     mode: "local", kind: "local", name: "", autoName: "", visibility: "personal", owner: "current-user",
     rootPath: "", dbSubKind: "sqlite", dbPath: "", pgHost: "127.0.0.1", pgPort: "5432", pgUser: "", pgDatabase: "",
-    selectedDbId: "", url: "", bqProject: "", bqDataset: "", tags: [],
+    selectedDbId: "", dbSource: "auto", srvKind: "pg", pgPassword: "", url: "", bqProject: "", bqDataset: "", tags: [],
   });
 
   const [index, setIndex] = React.useState(() => __dvLastSnapshot || null);
@@ -331,6 +333,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const updCf = (patch) => setCf((prev) => Object.assign({}, prev, patch));
   const cs = index && index.credentials ? index.credentials : null;
   const settingsTriedRef = React.useRef(false);
+  const [visMenuOpen, setVisMenuOpen] = React.useState(false);
   React.useEffect(() => {
     const dp = cs && cs.bq && cs.bq.defaultProject ? cs.bq.defaultProject : "";
     if (dp) setDraft((prev) => (prev.bqProject ? prev : Object.assign({}, prev, { bqProject: dp })));
@@ -434,13 +437,15 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (s.kind === "local") return shortenPath(p.rootPath || "");
     if (s.kind === "sqlite") return "SQLite · " + basename(p.dbPath || "");
     if (s.kind === "pg") return "PostgreSQL · " + String(p.host || "127.0.0.1") + ":" + String(p.port || "5432") + (p.database ? " · " + p.database : "");
+    if (s.kind === "mysql") return "MySQL/MariaDB · " + String(p.host || "127.0.0.1") + ":" + String(p.port || "3306") + (p.database ? " · " + p.database : "");
+    if (s.kind === "clickhouse") return "ClickHouse · " + String(p.host || "127.0.0.1") + ":" + String(p.port || "8123") + (p.database ? " · " + p.database : "");
     if (s.kind === "gws-sheet") return "Google 表格";
     if (s.kind === "bq") return "BigQuery · " + (p.projectId || "");
     if (s.kind === "lark-base") return "飞书多维表格";
     if (s.kind === "lark-sheet") return "飞书电子表格";
     return s.kind;
   };
-  const kindShort = (k) => ({ demo: "示例", local: "本地", sqlite: "SQLite", pg: "PG", bq: "BQ", "lark-base": "多维表", "lark-sheet": "飞书表格", "gws-sheet": "Google 表" })[k] || k;
+  const kindShort = (k) => ({ demo: "示例", local: "本地", sqlite: "SQLite", pg: "PG", mysql: "MySQL", clickhouse: "ClickHouse", bq: "BQ", "lark-base": "多维表", "lark-sheet": "飞书表格", "gws-sheet": "Google 表" })[k] || k;
 
   const isDigits = (s) => {
     if (!s) return false;
@@ -460,21 +465,28 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (!rp) return null;
     return sources.find((s) => s.kind === "local" && normPath((s.params || {}).rootPath) === rp) || null;
   };
-  const findDupPg = (host, port, database) => sources.find((s) => {
-    if (s.kind !== "pg") return false;
+  const defPortOf = (k) => (k === "pg" ? "5432" : (k === "mysql" ? "3306" : (k === "clickhouse" ? "8123" : "")));
+  const findDupServer = (kind, host, port, database) => sources.find((s) => {
+    if (s.kind !== kind) return false;
     const p = s.params || {};
-    return String(p.host || "127.0.0.1") === String(host || "127.0.0.1") && String(p.port || "5432") === String(port || "5432") && String(p.database || "") === String(database || "");
+    return String(p.host || "127.0.0.1") === String(host || "127.0.0.1") && String(p.port || defPortOf(kind)) === String(port || defPortOf(kind)) && String(p.database || "") === String(database || "");
   }) || null;
+  const findDupPg = (host, port, database) => findDupServer("pg", host, port, database);
   const findDupSqlite = (dbPath) => {
     const dp = normPath(dbPath);
     if (!dp) return null;
     return sources.find((s) => s.kind === "sqlite" && normPath((s.params || {}).dbPath) === dp) || null;
   };
   const dupForCandidate = (c) => {
-    if (c.kind === "pg") return findDupPg(c.params && c.params.host, c.params && c.params.port, c.params && c.params.database);
+    if (c.kind === "pg" || c.kind === "mysql" || c.kind === "clickhouse") return findDupServer(c.kind, c.params && c.params.host, c.params && c.params.port, c.params && c.params.database);
     return findDupSqlite(c.params && c.params.dbPath);
   };
   const draftDbDup = () => {
+    if (draft.dbSource === "server") {
+      const sk = draft.srvKind || "pg";
+      if (sk === "pg" && !(draft.pgDatabase || "").trim()) return null;
+      return findDupServer(sk, draft.pgHost, draft.pgPort || defPortOf(sk), draft.pgDatabase);
+    }
     if (draft.dbSubKind === "pg") return findDupPg(draft.pgHost, draft.pgPort, draft.pgDatabase);
     return findDupSqlite(draft.dbPath);
   };
@@ -494,10 +506,11 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const pickDbCandidate = (c) => {
     if (dupForCandidate(c)) return; // 已接入的数据库不可重复选
     setFormErr("");
-    if (c.kind === "pg") {
-      setDraft((prev) => ({ ...prev, ...fillName(c.name, prev), mode: "db", dbSubKind: "pg", kind: "pg", pgHost: c.params.host || "127.0.0.1", pgPort: String(c.params.port || "5432"), pgUser: c.params.user || "", pgDatabase: c.params.database || "", dbPath: "", selectedDbId: c.id }));
+    if (c.kind === "pg" || c.kind === "mysql" || c.kind === "clickhouse") {
+      const sk = c.kind;
+      setDraft((prev) => ({ ...prev, ...fillName(c.name.replace(" (MySQL)", "").replace(" (ClickHouse)", ""), prev), mode: "db", dbSource: "auto", dbSubKind: sk, kind: sk, pgHost: c.params.host || "127.0.0.1", pgPort: String(c.params.port || defPortOf(sk)), pgUser: c.params.user || "", pgDatabase: c.params.database || "", dbPath: "", selectedDbId: c.id }));
     } else {
-      setDraft((prev) => ({ ...prev, ...fillName(c.name, prev), mode: "db", dbSubKind: "sqlite", kind: "sqlite", dbPath: c.params.dbPath || "", pgDatabase: "", selectedDbId: c.id }));
+      setDraft((prev) => ({ ...prev, ...fillName(c.name, prev), mode: "db", dbSource: "auto", dbSubKind: "sqlite", kind: "sqlite", dbPath: c.params.dbPath || "", pgDatabase: "", selectedDbId: c.id }));
     }
   };
   const runDbScan = async () => {
@@ -727,7 +740,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     return [
       { key: "all", label: "全部归属", match: () => true, count: sources.length },
       mk("personal", "个人", (s) => s.visibility !== "shared"),
-      mk("shared", "团队共享", (s) => s.visibility === "shared"),
+      mk("shared", "公共", (s) => s.visibility === "shared"),
     ];
   };
   const facetDefs = buildFacets();
@@ -774,6 +787,16 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       return rp ? { kind: "local", params: { rootPath: rp } } : null;
     }
     if (draft.mode === "db") {
+      if (draft.dbSource === "server") {
+        const sk = draft.srvKind || "pg";
+        const dbn = (draft.pgDatabase || "").trim();
+        if (sk === "pg" && !dbn) return null;
+        const p = { host: (draft.pgHost || "127.0.0.1").trim(), port: String(draft.pgPort || defPortOf(sk)).trim() };
+        if (dbn) p.database = dbn;
+        if (draft.pgUser && draft.pgUser.trim()) p.user = draft.pgUser.trim();
+        if (draft.pgPassword) p.password = String(draft.pgPassword);
+        return { kind: sk, params: p };
+      }
       if (draft.dbSubKind === "pg") {
         if (!draft.pgDatabase.trim()) return null;
         const p = { host: (draft.pgHost || "127.0.0.1").trim(), port: String(draft.pgPort || "5432").trim(), database: draft.pgDatabase.trim() };
@@ -805,6 +828,8 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (!curCand) return "尚未选择预览对象";
     if (curCand.kind === "local") return "本地文件 · " + shortenPath(curCand.params.rootPath);
     if (curCand.kind === "sqlite") return "SQLite · " + basename(curCand.params.dbPath);
+    if (curCand.kind === "mysql") return "MySQL · " + curCand.params.host + ":" + curCand.params.port + (curCand.params.database ? " · " + curCand.params.database : "");
+    if (curCand.kind === "clickhouse") return "ClickHouse · " + curCand.params.host + ":" + curCand.params.port + (curCand.params.database ? " · " + curCand.params.database : "");
     if (curCand.kind === "bq") return "BigQuery · " + curCand.params.projectId;
     if (curCand.kind === "pg") return "PostgreSQL · " + curCand.params.database;
     return (curCand.kind === "gws-sheet" ? "Google 表格 · " : "飞书 · ") + draft.name.trim();
@@ -929,33 +954,76 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     dupNotice(findDupLocal(draft.rootPath)),
   );
 
-  const addColDb = React.createElement("div", { className: "dv-clean-card dv-add-card" + (draft.mode === "db" ? " dv-add-card-on" : "") },
-    addCardHead("db", "sqlite", "本地数据库",
-      React.createElement("button", { type: "button", className: "dv-link-btn", disabled: scanning, onClick: runDbScan, style: { fontSize: "12px" } }, scanning ? "扫描中…" : "重新扫描")),
-    React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "6px" } }, "本机检测到 " + dbCandidates.length + " 个，点击未接入的选择（灰色已接入）"),
-    React.createElement("div", { style: { maxHeight: "216px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "6px" } },
-      dbCandidates.length > 0
-        ? dbCandidates.map((c) => {
-            const isAdded = !!dupForCandidate(c);
-            const on = !isAdded && draft.mode === "db" && draft.selectedDbId === c.id;
-            return React.createElement("div", {
-              key: c.id, className: "dv-db-opt" + (on ? " dv-db-opt-on" : "") + (isAdded ? " dv-db-opt-added" : ""),
-              style: { padding: "7px 9px" },
-              onClick: () => { if (!isAdded) pickDbCandidate(c); },
-            },
-              React.createElement("div", { className: "dv-icon-tile", style: { width: "26px", height: "26px", borderRadius: "7px", ...dvKindTint(c.kind === "pg" ? "pg" : "sqlite") } }, dvKindIcon(c.kind === "pg" ? "pg" : "sqlite", 13)),
-              React.createElement("div", { style: { flex: 1, minWidth: 0 } },
-                React.createElement("div", { className: "dv-ellipsis", style: { fontSize: "12.5px", fontWeight: 600 } }, c.name),
-                React.createElement("div", { className: "dv-ellipsis", style: { ...small, fontSize: "11px" } }, c.kind === "pg" ? ("PostgreSQL · " + (c.params && c.params.port)) : shortenPath(c.sub || "")),
-              ),
-              isAdded ? React.createElement(TagC, { tone: "quiet" }, "已接入") : (on ? React.createElement("span", { style: { color: "#3b82f6", fontWeight: 700, fontSize: "13px" } }, "✓") : null),
-            );
-          })
-        : React.createElement("div", { style: { ...small, padding: "12px", textAlign: "center" } }, scanning ? "扫描中…" : "暂未发现数据库，点右上角重新扫描"),
-    ),
+  const srvKinds = [["pg", "PostgreSQL"], ["mysql", "MySQL / MariaDB"], ["clickhouse", "ClickHouse"]];
+  const srvLabelOf = (k) => k === "pg" ? "PostgreSQL" : (k === "mysql" ? "MySQL" : (k === "clickhouse" ? "ClickHouse" : "SQLite"));
+  const setSrvKind = (sk) => setDraft((prev) => Object.assign({}, prev, { mode: "db", dbSource: "server", srvKind: sk, pgPort: (!prev.pgPort || ["5432", "3306", "8123"].includes(String(prev.pgPort))) ? defPortOf(sk) : prev.pgPort, selectedDbId: "" }));
+  const updSrv = (patch) => setDraft((p) => Object.assign({}, p, { mode: "db", dbSource: "server" }, patch));
+  const srvHostRow = React.createElement("div", { style: { display: "flex", gap: "6px", marginBottom: "6px" } },
+    React.createElement("input", { className: "dv-in", value: draft.pgHost || "", placeholder: "服务器地址（IP 或域名）", style: { fontSize: "11.5px", height: "31px", flex: 2, minWidth: 0 }, onChange: (e) => updSrv({ pgHost: e.target.value }) }),
+    React.createElement("input", { className: "dv-in", value: draft.pgPort || "", placeholder: "端口", style: { fontSize: "11.5px", height: "31px", flex: 1, minWidth: 0 }, onChange: (e) => updSrv({ pgPort: String(e.target.value || "").replace(/[^0-9]/g, "") }) })
   );
+  const srvAuthRow = React.createElement("div", { style: { display: "flex", gap: "6px", marginBottom: "6px" } },
+    React.createElement("input", { className: "dv-in", value: draft.pgUser || "", placeholder: draft.srvKind === "clickhouse" ? "用户名（默认 default）" : "用户名（默认 root）", style: { fontSize: "11.5px", height: "31px", flex: 1, minWidth: 0 }, onChange: (e) => updSrv({ pgUser: e.target.value }) }),
+    React.createElement("input", { type: "password", className: "dv-in", value: draft.pgPassword || "", placeholder: "密码（留空则无密码）", style: { fontSize: "11.5px", height: "31px", flex: 1.3, minWidth: 0 }, onChange: (e) => updSrv({ pgPassword: e.target.value }) })
+  );
+  const srvDbInput = React.createElement("input", {
+    className: "dv-in", value: draft.pgDatabase || "",
+    placeholder: draft.srvKind === "pg" ? "数据库名（PostgreSQL 必填）" : "数据库名（可选，留空自动列出非系统库）",
+    style: { fontSize: "11.5px", height: "31px", width: "100%", boxSizing: "border-box", marginBottom: "6px" },
+    onChange: (e) => { const v = e.target.value; updSrv(Object.assign({ pgDatabase: v }, fillName(v.trim(), draft))); },
+  });
+  const srvTabs = srvKinds.map(([k, label]) => React.createElement("button", { key: k, type: "button", className: "dv-cap" + ((draft.srvKind || "pg") === k ? " dv-cap-on" : ""), style: { fontSize: "11.5px", padding: "3px 9px" }, onClick: () => setSrvKind(k) }, label));
+  const srvDbFields = React.createElement("div", { style: { marginTop: "8px" } },
+    React.createElement("div", { style: { ...small, fontSize: "11px", marginBottom: "6px" } }, "服务器类型（支持 PostgreSQL / MySQL / MariaDB / ClickHouse）"),
+    React.createElement("div", { style: { display: "flex", gap: "5px", flexWrap: "wrap", marginBottom: "8px" } }, srvTabs),
+    srvHostRow,
+    srvAuthRow,
+    srvDbInput,
+    React.createElement("div", { style: { ...small, fontSize: "10.5px", lineHeight: 1.5 } }, "只读连接（服务端强制只读），密码只存宿主配置、不写入快照；填好后下方自动预览表与样本"),
+    dupNotice(draftDbDup())
+  );
+  const dbModeTabs = React.createElement("div", { style: { display: "flex", gap: "4px", padding: "2px", borderRadius: "8px", background: "var(--dsw-alias-bg-layer-2, #f1f5f9)", marginBottom: "8px" } }, [["auto", "本机自动发现"], ["server", "连接服务器库"]].map(([k, label]) => { const on = (draft.dbSource || "auto") === k; return React.createElement("button", { key: k, type: "button", style: { flex: 1, height: "25px", border: 0, borderRadius: "6px", font: "inherit", fontSize: "11.5px", cursor: "pointer", background: on ? "#fff" : "transparent", color: on ? "#2563eb" : "var(--dsw-alias-label-secondary)", fontWeight: on ? 600 : 400 }, onClick: () => { updSrv({ dbSource: k, pgHost: draft.pgHost || "127.0.0.1", pgPort: draft.pgPort || defPortOf(draft.srvKind || "pg") }); setFormErr(""); } }, label); })); 
+  const autoDbList = React.createElement("div", { style: { maxHeight: "196px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "5px" } }, dbCandidates.length > 0 ? dbCandidates.map((c) => { const isAdded = !!dupForCandidate(c); const on = !isAdded && draft.mode === "db" && (draft.dbSource || "auto") === "auto" && draft.selectedDbId === c.id; const ck = (c.kind === "pg" || c.kind === "mysql" || c.kind === "clickhouse") ? c.kind : "sqlite"; return React.createElement("div", { key: c.id, className: "dv-db-opt" + (on ? " dv-db-opt-on" : "") + (isAdded ? " dv-db-opt-added" : ""), style: { padding: "7px 9px" }, onClick: () => { if (!isAdded) pickDbCandidate(c); } }, React.createElement("div", { className: "dv-icon-tile", style: { width: "26px", height: "26px", borderRadius: "7px", ...dvKindTint(ck) } }, dvKindIcon(ck, 13)), React.createElement("div", { style: { flex: 1, minWidth: 0 } }, React.createElement("div", { className: "dv-ellipsis", style: { fontSize: "12px", fontWeight: 600 } }, c.name), React.createElement("div", { className: "dv-ellipsis", style: { ...small, fontSize: "10.5px" } }, ck === "sqlite" ? shortenPath(c.sub || "") : (srvLabelOf(ck) + " · " + (c.params && c.params.port)))), isAdded ? React.createElement(TagC, { tone: "quiet" }, "已接入") : (on ? React.createElement("span", { style: { color: "#3b82f6", fontWeight: 700, fontSize: "13px" } }, "✓") : null)); }) : React.createElement("div", { style: { ...small, padding: "12px", textAlign: "center", fontSize: "11.5px" } }, scanning ? "扫描中…" : "暂未发现本机库，切「连接服务器库」填写服务器地址")); 
+  const autoDbView = React.createElement("div", null, React.createElement("div", { style: { ...small, fontSize: "11px", marginBottom: "6px" } }, "本机检测到 " + dbCandidates.length + " 个库（SQLite / PG / MySQL / ClickHouse）"), autoDbList); 
+  const addColDb = React.createElement("div", { className: "dv-clean-card dv-add-card" + (draft.mode === "db" ? " dv-add-card-on" : "") },
+    addCardHead("db", "sqlite", "数据库（本地 / 服务器）", (draft.dbSource || "auto") === "auto" ? React.createElement("button", { type: "button", className: "dv-link-btn", disabled: scanning, onClick: runDbScan, style: { fontSize: "11.5px" } }, scanning ? "扫描中…" : "重新扫描") : null),
+    dbModeTabs,
+    (draft.dbSource || "auto") === "server" ? srvDbFields : autoDbView); 
 
   const gsAuthorizing = !!(cs && cs.oauthFlow && cs.oauthFlow.status === "authorizing" && cs.oauthFlow.verificationUrl && cs.oauthFlow.purpose !== "bigquery");
+  const googleAuthInline = isGoogleLink && (googleLinkFailed || gsAuthorizing) ? React.createElement("div", { className: "dv-clean-card", style: { marginTop: "10px", padding: "12px 13px", background: "var(--dsw-alias-bg-layer-2, #f8fafc)", borderRadius: "10px", border: "1px solid rgba(59,130,246,0.2)" } },
+    gsAuthorizing
+      ? React.createElement("div", null,
+          React.createElement("div", { style: { display: "flex", gap: "12px", alignItems: "center" } },
+            renderQr(cs.oauthFlow.qrDataUrl),
+            React.createElement("div", { style: { minWidth: 0 } },
+              React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "请在刚打开的 Google 页面里登录授权"),
+              React.createElement("div", { style: { marginTop: "8px" } },
+                React.createElement("a", { className: "dv-primary-btn", href: cs.oauthFlow.verificationUrl, target: "_blank", rel: "noreferrer", style: { display: "inline-block", textDecoration: "none", fontSize: "12px", padding: "6px 12px" } }, "在浏览器中授权 Google Sheets")),
+              React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "也可扫码；授权成功后这里自动填入标题"))
+          ),
+          React.createElement("div", { style: { marginTop: "8px", fontSize: "10.5px", color: "var(--dsw-alias-label-tertiary)", display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" } },
+            React.createElement("span", null, "回调地址：" + oauthRedirectUri),
+            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "10.5px", padding: "1px 4px" }, onClick: () => { try { navigator.clipboard.writeText(oauthRedirectUri); } catch { } } }, "复制"))
+        )
+      : React.createElement("div", null,
+          React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "这个 Google 表格需要账号授权才能读取"),
+          React.createElement("div", { style: { ...small, fontSize: "11.5px", marginTop: "4px" } }, "点一下自动打开 Google 登录页，授权后这里自动拉出所有 sheet"),
+          React.createElement("div", { style: { display: "flex", gap: "8px", alignItems: "center", marginTop: "10px", flexWrap: "wrap" } },
+            React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => startInlineGoogleAuth(draft.url) }, "一键授权 Google Sheets"),
+            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)" }, onClick: () => setShowSettings(true) }, "手动粘贴 Token")),
+          React.createElement("div", { style: { display: "flex", gap: "12px", marginTop: "6px", flexWrap: "wrap" } },
+            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11.5px", padding: "1px 0", color: noGoogleOAuthClient ? "#2563eb" : undefined, fontWeight: noGoogleOAuthClient ? 600 : 400 }, onClick: () => updCf({ gWizardOpen: !(cf.gWizardOpen !== undefined ? cf.gWizardOpen : noGoogleOAuthClient) }) },
+              ((cf.gWizardOpen !== undefined ? cf.gWizardOpen : noGoogleOAuthClient) ? "收起客户端创建指引 ▲" : (noGoogleOAuthClient ? "当前环境无 OAuth 客户端？查看 3 步创建指引 ▼" : "没有 OAuth 客户端？查看 3 步创建指引 ▼"))),
+            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11.5px", padding: "1px 0", color: "var(--dsw-alias-label-secondary)" }, onClick: () => updCf({ saOpen: !cf.saOpen }) }, "服务账号 JSON？")),
+          (cf.gWizardOpen !== undefined ? cf.gWizardOpen : noGoogleOAuthClient) ? googleWizardBlock : null,
+          cf.saOpen ? googleSaBlock : null,
+          cs && cs.oauthFlow && cs.oauthFlow.status === "error" && cs.oauthFlow.message ? React.createElement("div", { style: { marginTop: "6px", fontSize: "11.5px", color: "#d97706" } }, cs.oauthFlow.message) : null
+        )
+  ) : null;
+
+
+
   const googleLinkFailed = !!(isGoogleLink && linkMeta && linkMeta.url === draft.url.trim() && !linkMeta.ok);
   const noGoogleOAuthClient = !!(cs && cs.google && cs.google.hasClientForOAuth === false);
   const oauthRedirectUri = (() => {
@@ -1009,36 +1077,6 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     ),
   );
 
-  const googleAuthInline = isGoogleLink && (googleLinkFailed || gsAuthorizing) ? React.createElement("div", { className: "dv-clean-card", style: { marginTop: "10px", padding: "12px 13px", background: "var(--dsw-alias-bg-layer-2, #f8fafc)", borderRadius: "10px", border: "1px solid rgba(59,130,246,0.2)" } },
-    gsAuthorizing
-      ? React.createElement("div", null,
-          React.createElement("div", { style: { display: "flex", gap: "12px", alignItems: "center" } },
-            renderQr(cs.oauthFlow.qrDataUrl),
-            React.createElement("div", { style: { minWidth: 0 } },
-              React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "请在刚打开的 Google 页面里登录授权"),
-              React.createElement("div", { style: { marginTop: "8px" } },
-                React.createElement("a", { className: "dv-primary-btn", href: cs.oauthFlow.verificationUrl, target: "_blank", rel: "noreferrer", style: { display: "inline-block", textDecoration: "none", fontSize: "12px", padding: "6px 12px" } }, "在浏览器中授权 Google Sheets")),
-              React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "也可扫码；授权成功后这里自动填入标题"))
-          ),
-          React.createElement("div", { style: { marginTop: "8px", fontSize: "10.5px", color: "var(--dsw-alias-label-tertiary)", display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" } },
-            React.createElement("span", null, "回调地址：" + oauthRedirectUri),
-            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "10.5px", padding: "1px 4px" }, onClick: () => { try { navigator.clipboard.writeText(oauthRedirectUri); } catch { } } }, "复制"))
-        )
-      : React.createElement("div", null,
-          React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "这个 Google 表格需要账号授权才能读取"),
-          React.createElement("div", { style: { ...small, fontSize: "11.5px", marginTop: "4px" } }, "点一下自动打开 Google 登录页，授权后这里自动拉出所有 sheet"),
-          React.createElement("div", { style: { display: "flex", gap: "8px", alignItems: "center", marginTop: "10px", flexWrap: "wrap" } },
-            React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => startInlineGoogleAuth(draft.url) }, "一键授权 Google Sheets"),
-            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)" }, onClick: () => setShowSettings(true) }, "手动粘贴 Token")),
-          React.createElement("div", { style: { display: "flex", gap: "12px", marginTop: "6px", flexWrap: "wrap" } },
-            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11.5px", padding: "1px 0", color: noGoogleOAuthClient ? "#2563eb" : undefined, fontWeight: noGoogleOAuthClient ? 600 : 400 }, onClick: () => updCf({ gWizardOpen: !(cf.gWizardOpen !== undefined ? cf.gWizardOpen : noGoogleOAuthClient) }) },
-              ((cf.gWizardOpen !== undefined ? cf.gWizardOpen : noGoogleOAuthClient) ? "收起客户端创建指引 ▲" : (noGoogleOAuthClient ? "当前环境无 OAuth 客户端？查看 3 步创建指引 ▼" : "没有 OAuth 客户端？查看 3 步创建指引 ▼"))),
-            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11.5px", padding: "1px 0", color: "var(--dsw-alias-label-secondary)" }, onClick: () => updCf({ saOpen: !cf.saOpen }) }, "服务账号 JSON？")),
-          (cf.gWizardOpen !== undefined ? cf.gWizardOpen : noGoogleOAuthClient) ? googleWizardBlock : null,
-          cf.saOpen ? googleSaBlock : null,
-          cs && cs.oauthFlow && cs.oauthFlow.status === "error" && cs.oauthFlow.message ? React.createElement("div", { style: { marginTop: "6px", fontSize: "11.5px", color: "#d97706" } }, cs.oauthFlow.message) : null
-        )
-  ) : null;
   const addColLink = React.createElement("div", { className: "dv-clean-card dv-add-card" + (draft.mode === "link" ? " dv-add-card-on" : "") },
     addCardHead("link", "sheet", "在线表格链接", null),
     React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "5px" } }, "粘贴飞书 wiki / base / sheets 或 Google Sheets 链接"),
@@ -1382,7 +1420,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
         React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "12px", marginBottom: "14px" } },
           React.createElement("button", { type: "button", className: "dv-back-btn", style: { marginLeft: "-10px" }, onClick: () => { setShowForm(false); setFormErr(""); } }, "← 返回数据源"),
           React.createElement("span", { style: { fontSize: "17px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)" } }, "添加数据源"),
-          React.createElement("span", { style: { ...small, fontSize: "12px" } }, "四种方式并列展示（本地文件 / 本地数据库 / 在线表格 / BigQuery），在任意一栏操作即选中该类型"),
+          React.createElement("span", { style: { ...small, fontSize: "12px" } }, "四种方式并列（本地文件 / 数据库（本地或服务器） / 在线表格 / BigQuery），在任意一栏操作即选中"),
         ),
         React.createElement("div", { className: "dv-add-cols" }, addColLocal, addColDb, addColLink, addColBq),
         // 公共设置横排带
@@ -1393,7 +1431,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
               React.createElement("input", { className: "dv-in", value: draft.name, placeholder: "自动使用名称，可修改", style: { height: "32px", fontSize: "12.5px" }, onChange: (e) => setDraft((prev) => ({ ...prev, name: e.target.value })) }),
             ),
             React.createElement("div", null,
-              React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "5px" } }, "可见范围"),
+              React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "5px" } }, "归属"),
               React.createElement("div", { style: { display: "flex", gap: "6px", height: "32px", alignItems: "center" } },
                 [["personal", "个人（仅自己）"], ["shared", "公共（共享）"]].map(([v, label]) => React.createElement(PillC, { key: v, active: draft.visibility === v, onClick: () => setDraft((prev) => ({ ...prev, visibility: v })) }, label))),
             ),
@@ -1605,29 +1643,42 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                     React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "7px", marginBottom: "12px", flexWrap: "wrap" } },
                       React.createElement("span", { style: { fontSize: "15px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, viewSrc.name || viewSrc.id),
                       React.createElement(TagC, { tone: "neutral" }, kindShort(viewSrc.kind)),
-                      React.createElement("span", { style: { display: "inline-flex", alignItems: "center", gap: "4px", marginLeft: "4px", paddingLeft: "10px", borderLeft: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.1))" }, title: "可见范围规则：个人改公共所有人都可以；公共改个人只有添加者本人可以" },
-                        React.createElement("span", { style: { ...small, fontSize: "11.5px", marginRight: "2px" } }, "范围"),
-                        (() => {
-                          const isPersonal = viewSrc.visibility !== "shared";
-                          const canToPersonal = isPersonal || canChangeVisibility(viewSrc, "personal");
-                          return React.createElement("button", {
-                            type: "button",
-                            className: "dv-vis-pill" + (isPersonal ? " dv-vis-pill-on" : "") + (!isPersonal && !canToPersonal ? " dv-vis-pill-lock" : ""),
-                            title: isPersonal ? "当前为个人（仅自己可见）" : (canToPersonal ? "点击改为个人（仅自己可见）" : "仅添加者可把公共改为个人（非你添加的公共源不可改为个人）"),
-                            disabled: isPersonal || !canToPersonal,
-                            onClick: () => { if (!isPersonal && canToPersonal) changeSourceVisibility(viewSrc, "personal"); },
-                          }, isPersonal ? "个人 ✓" : "个人");
-                        })(),
-                        (() => {
-                          const isShared = viewSrc.visibility === "shared";
-                          return React.createElement("button", {
-                            type: "button",
-                            className: "dv-vis-pill" + (isShared ? " dv-vis-pill-on" : ""),
-                            title: isShared ? "当前为公共（团队共享，所有人可见）" : "点击改为公共（团队共享，所有人都可以把个人改为公共）",
-                            disabled: isShared,
-                            onClick: () => { if (!isShared) changeSourceVisibility(viewSrc, "shared"); },
-                          }, isShared ? "公共 ✓" : "公共");
-                        })(),
+                      React.createElement("span", { style: { position: "relative", display: "inline-flex", marginLeft: "2px" } },
+                        React.createElement("button", {
+                          type: "button",
+                          className: "dv-vis-badge",
+                          title: "归属表示谁能看到这个数据源（个人=仅自己可见；公共=团队共享可见）。点击切换归属。"
+                          ,
+                          onClick: () => setVisMenuOpen(!visMenuOpen),
+                        }, "归属：" + (viewSrc.visibility === "shared" ? "公共" : "个人") + " ▾"),
+                        visMenuOpen ? React.createElement("div", { className: "dv-vis-pop", onClick: (e) => e.stopPropagation() },
+                          React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, marginBottom: "4px", color: "var(--dsw-alias-label-primary)" } }, "设置归属"),
+                          React.createElement("div", { style: { fontSize: "11.5px", lineHeight: 1.6, color: "var(--dsw-alias-label-secondary)", marginBottom: "10px" } }, "个人：仅你自己在列表和 @ 引用里可见。公共：团队内所有人都能查看和使用（不公开你的源密码）。"),
+                          React.createElement("div", { style: { display: "flex", gap: "8px" } },
+                            (() => {
+                              const isPersonal = viewSrc.visibility !== "shared";
+                              const canToPersonal = isPersonal || canChangeVisibility(viewSrc, "personal");
+                              return React.createElement("button", {
+                                type: "button",
+                                className: "dv-vis-pill" + (isPersonal ? " dv-vis-pill-on" : "") + (!isPersonal && !canToPersonal ? " dv-vis-pill-lock" : ""),
+                                title: canToPersonal ? "改为仅自己可见" : "仅添加者本人可将公共改为个人",
+                                disabled: isPersonal || !canToPersonal,
+                                onClick: () => { if (!isPersonal && canToPersonal) { changeSourceVisibility(viewSrc, "personal"); setVisMenuOpen(false); } },
+                              }, isPersonal ? "个人 ✓" : "个人");
+                            })(),
+                            (() => {
+                              const isShared = viewSrc.visibility === "shared";
+                              return React.createElement("button", {
+                                type: "button",
+                                className: "dv-vis-pill" + (isShared ? " dv-vis-pill-on" : ""),
+                                title: isShared ? "当前为公共（所有人可见）" : "点击改为公共，所有人都可以把个人改为公共",
+                                disabled: isShared,
+                                onClick: () => { if (!isShared) { changeSourceVisibility(viewSrc, "shared"); setVisMenuOpen(false); } },
+                              }, isShared ? "公共 ✓" : "公共");
+                            })(),
+                          ),
+                          (!isSelfOwner(viewSrc) && viewSrc.visibility === "shared" ? React.createElement("div", { style: { fontSize: "11px", color: "#d97706", marginTop: "8px" } }, "🔒 这是他人添加的公共源，仅添加者本人可改回个人") : React.createElement("div", { style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)", marginTop: "8px" } }, "个人 → 公共任何人可改；公共 → 个人仅添加者可改")),
+                        ) : null,
                       ),
                       (viewSrc.tags || []).map((tg) => React.createElement(TagC, { key: tg, tone: "quiet" }, tg)),
                       React.createElement("div", { style: { marginLeft: "auto" } },
@@ -1801,7 +1852,6 @@ function createDataVoiceSource(ctx) {
 function apply(ctx) {
   try { window.__DV_APPLY__ = (window.__DV_APPLY__ || 0) + 1; } catch { }
   try {
-  const t = ctx.locale.bind(NS);
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), "data-voice: dictionaries");
 
   // 面板写通道（configForms）+ 组件样式（hover/按钮/输入框；主题继承 currentColor）
@@ -1897,6 +1947,9 @@ function apply(ctx) {
       '.dv-cred-row{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.08));background:var(--dsw-alias-bg-base,#fff);cursor:pointer;transition:border-color .14s,background .14s}',
       '.dv-cred-row:hover{background:var(--dsw-alias-bg-layer-2,#f8fafc)}',
       '.dv-cred-row-on,.dv-cred-row-on:hover{border-color:#4f8cff;background:rgba(79,140,255,0.05)}',
+      '.dv-vis-badge{padding:3px 10px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.1));background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-secondary,#64748b);font:inherit;font-size:11.5px;line-height:18px;cursor:pointer;white-space:nowrap}',
+      '.dv-vis-badge:hover{border-color:rgba(59,130,246,0.4);color:#2563eb}',
+      '.dv-vis-pop{position:absolute;top:30px;left:0;width:256px;padding:12px 14px;border-radius:12px;border:1px solid var(--dsw-alias-border-l2,rgba(15,23,42,0.1));background:var(--dsw-alias-bg-base,#fff);box-shadow:0 8px 28px rgba(15,23,42,0.14);z-index:60}',
       '.dv-primary-btn{padding:7px 16px;border-radius:9px;border:0;background:#3b82f6;color:#ffffff;font:inherit;font-size:13px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(59,130,246,0.25);transition:background .15s,opacity .15s;white-space:nowrap}',
       '.dv-primary-btn:hover{background:#2563eb}',
       '.dv-primary-btn:disabled{opacity:0.55;cursor:default}',
@@ -1932,7 +1985,7 @@ function apply(ctx) {
 
   // 左侧栏入口（sidebar.panellist：id + order + label → 图标组件）
   safeSlots("sidebar.panellist", () => ({
-    name: "sidebar.panellist", id: PANEL_ID, order: 100, label: () => t("panel"), locale: NS,
+    name: "sidebar.panellist", id: PANEL_ID, order: 100, label: () => { try { const v = ctx.locale && typeof ctx.locale.bind === "function" ? ctx.locale.bind(NS)("panel") : ""; return v || "数据源"; } catch { return "数据源"; } }, locale: NS,
   }), DataVoiceIcon);
 
   // 面板内容（main 槽 keyed = PANEL_ID；无 Session 绑定）

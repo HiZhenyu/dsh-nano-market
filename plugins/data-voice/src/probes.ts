@@ -5,6 +5,9 @@ import { stat } from 'node:fs/promises';
 import type { SourceConfig } from './types.js';
 import { pgAdapter } from './adapters/pg.js';
 import { larkBaseAdapter, larkSheetAdapter, gwsSheetAdapter } from './adapters/remote-links.js';
+import { mysqlAdapter } from './adapters/mysql.js';
+import { bqAdapter } from './adapters/bq.js';
+import { clickhouseAdapter } from './adapters/clickhouse.js';
 
 export interface ProbeResult {
   ok: boolean;
@@ -45,6 +48,23 @@ export async function probeSource(cfg: SourceConfig): Promise<ProbeResult> {
       try {
         const tables = await pgAdapter.listTables(cfg);
         return { ok: true, detail: 'PostgreSQL 连接成功，共 ' + tables.length + ' 张表' };
+      } catch (error) {
+        return { ok: false, detail: (error as Error).message };
+      }
+    }
+    case 'mysql': case 'clickhouse': {
+      try {
+        const ad = cfg.kind === 'mysql' ? mysqlAdapter : clickhouseAdapter;
+        const ts = await ad.listTables(cfg);
+        return { ok: true, detail: (cfg.kind === 'mysql' ? 'MySQL/MariaDB' : 'ClickHouse') + ' 连接成功，共 ' + ts.length + ' 张表' };
+      } catch (error) {
+        return { ok: false, detail: (error as Error).message };
+      }
+    }
+    case 'bq': {
+      try {
+        const ts = await bqAdapter.listTables(cfg);
+        return { ok: true, detail: 'BigQuery 连接成功，共 ' + ts.length + ' 张表' };
       } catch (error) {
         return { ok: false, detail: (error as Error).message };
       }

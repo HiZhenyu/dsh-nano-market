@@ -40,6 +40,8 @@ const SOURCE_KINDS = [
 	"local",
 	"sqlite",
 	"pg",
+	"mysql",
+	"clickhouse",
 	"bq",
 	"lark-base",
 	"lark-sheet",
@@ -421,7 +423,7 @@ var DataVoiceStore = class {
 };
 // src/adapters/pg.ts
 const execFileP$6 = promisify(execFile);
-const MAX_ROWS = 2e3;
+const MAX_ROWS$2 = 2e3;
 const TABLE_ID$1 = /^[A-Za-z0-9_.-]+$/;
 function findPsql() {
 	const candidates = [];
@@ -556,7 +558,7 @@ async function queryPg(conn, sql, mode, readOnly, timeoutMs = 3e4) {
 			mode,
 			...readOnly ? ["--readonly"] : [],
 			"--max-rows",
-			String(MAX_ROWS)
+			String(MAX_ROWS$2)
 		], sql, env, timeoutMs);
 		return mode === "csv" && !stdout.trim() ? " " : stdout;
 	} catch (error) {
@@ -686,7 +688,7 @@ const pgAdapter = {
 	},
 	async sampleRows(cfg, tableId, n) {
 		if (!Number.isFinite(n) || n <= 0) return [];
-		const limit = Math.min(Math.trunc(n), MAX_ROWS);
+		const limit = Math.min(Math.trunc(n), MAX_ROWS$2);
 		return parseCsv(await runPsql(pgConnOf(cfg), "SELECT * FROM " + fullIdent(tableId) + " LIMIT " + limit)).map((r) => r);
 	}
 };
@@ -2404,6 +2406,725 @@ async function resolveLinkInfo(rawUrl) {
 		};
 	}
 }
+// src/adapters/mysql.ts
+const require = createRequire(import.meta.url);
+const MAX_ROWS$1 = 2e3;
+const SYSTEM_DBS = [
+	"information_schema",
+	"mysql",
+	"performance_schema",
+	"sys"
+];
+function mysqlConnOf(cfg) {
+	const p = cfg.params || {};
+	const host = String(p.host || "127.0.0.1").trim();
+	const port = Number(String(p.port || "3306").trim());
+	if (!Number.isFinite(port) || port <= 0 || port > 65535) throw new DataVoiceError("bad-params", "MySQL 端口不合法: " + String(p.port));
+	return {
+		host,
+		port,
+		user: String(p.user || "root").trim() || "root",
+		password: String(p.password || ""),
+		database: String(p.database || "").trim() || void 0,
+		connectTimeout: 8e3
+	};
+}
+function loadMysql2() {
+	try {
+		return require("mysql2/promise");
+	} catch {
+		try {
+			return createRequire(process.cwd() + "/package.json")("mysql2/promise");
+		} catch {
+			throw new DataVoiceError("mysql-driver-missing", "MySQL 适配器需要 mysql2 驱动（插件目录执行 npm install mysql2）");
+		}
+	}
+}
+function qPart(name, label) {
+	const s = String(name || "");
+	if (!s || s.length > 120 || s === "." || s === ".." || /[\u0000-\u001f;]/.test(s)) throw new DataVoiceError("bad-table", label + " 不合法: " + JSON.stringify(s));
+	return "`" + s.split("`").join("``") + "`";
+}
+function mysqlTableIdent(tableId, defaultDb) {
+	const raw = String(tableId || "").trim();
+	if (!raw) throw new DataVoiceError("bad-table", "空表名");
+	let db = defaultDb || "";
+	let tbl = raw;
+	if (raw.includes(".")) {
+		const parts = raw.split(".");
+		if (parts.length !== 2 || !parts[0] || !parts[1]) throw new DataVoiceError("bad-table", "tableId 应为 table 或 db.table 格式: " + raw);
+		db = parts[0];
+		tbl = parts[1];
+	}
+	if (!db) db = "";
+	return {
+		db,
+		tbl,
+		sql: (db ? qPart(db, "库名") + "." : "") + qPart(tbl, "表名")
+	};
+}
+function mapMysqlType(dataType, columnType) {
+	const dt = String(dataType || "").toLowerCase();
+	const ct = String(columnType || "").toLowerCase();
+	if (dt === "tinyint" && ct.indexOf("tinyint(1)") === 0) return "bool";
+	if ([
+		"tinyint",
+		"smallint",
+		"mediumint",
+		"int",
+		"integer",
+		"bigint",
+		"year"
+	].includes(dt)) return "int";
+	if ([
+		"decimal",
+		"numeric",
+		"float",
+		"double",
+		"real"
+	].includes(dt)) return "float";
+	if ([
+		"date",
+		"datetime",
+		"timestamp",
+		"time"
+	].includes(dt)) return "date";
+	if (dt === "boolean" || dt === "bool") return "bool";
+	return "string";
+}
+async function withMysqlConn(cfg, fn, timeoutMs = 18e3) {
+	const mysql = loadMysql2();
+	const cc = mysqlConnOf(cfg);
+	const conn = await mysql.createConnection({
+		host: cc.host,
+		port: cc.port,
+		user: cc.user,
+		password: cc.password,
+		database: cc.database,
+		connectTimeout: cc.connectTimeout,
+		charset: "utf8mb4",
+		dateStrings: true,
+		supportBigNumbers: true,
+		bigNumberStrings: true,
+		decimalNumbers: false,
+		multipleStatements: false
+	});
+	const timer = setTimeout(() => {
+		try {
+			conn.destroy();
+		} catch {}
+	}, timeoutMs);
+	try {
+		try {
+			await conn.query("SET SESSION TRANSACTION READ ONLY");
+		} catch {}
+		return await fn(conn);
+	} catch (e) {
+		const ex = e;
+		const msg = ex?.sqlMessage || ex?.message || String(e);
+		if (ex?.code === "ECONNREFUSED" || ex?.code === "ETIMEDOUT" || ex?.code === "ENOTFOUND" || String(ex?.code || "").startsWith("PROTOCOL")) throw new DataVoiceError("bad-path", "MySQL 服务器连接失败（" + cc.host + ":" + cc.port + "）：" + msg.slice(0, 120));
+		if (ex?.code === "ER_ACCESS_DENIED_ERROR" || ex?.code === "ER_ACCESS_DENIED_NO_PASSWORD_ERROR" || ex?.code === "ER_DBACCESS_DENIED_ERROR") throw new DataVoiceError("bad-params", "MySQL 用户名/密码认证失败（用户 " + cc.user + "@" + cc.host + "）：" + msg.slice(0, 100));
+		throw new DataVoiceError("bad-params", "MySQL 查询失败：" + msg.slice(0, 160));
+	} finally {
+		clearTimeout(timer);
+		try {
+			await conn.end();
+		} catch {
+			try {
+				conn.destroy();
+			} catch {}
+		}
+	}
+}
+const mysqlAdapter = {
+	kind: "mysql",
+	auth: "connection-params",
+	prerequisites: [],
+	async listTables(cfg) {
+		const db = cfg.params && cfg.params.database ? String(cfg.params.database).trim() : "";
+		return withMysqlConn(cfg, async (conn) => {
+			const sql = db ? "SELECT table_schema, table_name FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND table_schema = ? ORDER BY table_name LIMIT 500" : "SELECT table_schema, table_name FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY table_schema, table_name LIMIT 500";
+			const [rows] = await conn.query(sql, db ? [db] : []);
+			return (Array.isArray(rows) ? rows : []).filter((r) => !SYSTEM_DBS.includes(String(r.TABLE_SCHEMA || r.table_schema || ""))).map((r) => {
+				const sch = String(r.TABLE_SCHEMA || r.table_schema || "");
+				const tn = String(r.TABLE_NAME || r.table_name || "");
+				const tid = db ? tn : sch + "." + tn;
+				return {
+					sourceId: cfg.id,
+					tableId: tid,
+					displayName: tid,
+					tags: db ? [] : [sch]
+				};
+			});
+		});
+	},
+	async describeSchema(cfg, tableId) {
+		const probedAt = (/* @__PURE__ */ new Date()).toISOString();
+		const ident = mysqlTableIdent(tableId, cfg.params && cfg.params.database ? String(cfg.params.database) : "");
+		if (!ident.db) throw new DataVoiceError("bad-table", "查询表需指定 database 参数");
+		return withMysqlConn(cfg, async (conn) => {
+			const [colsRaw] = await conn.query("SELECT column_name, data_type, column_type, is_nullable FROM information_schema.columns WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position", [ident.db, ident.tbl]);
+			const cols = Array.isArray(colsRaw) ? colsRaw : [];
+			let sampleRows = [];
+			try {
+				const [sr] = await conn.query("SELECT * FROM " + ident.sql + " LIMIT 5");
+				sampleRows = Array.isArray(sr) ? sr : [];
+			} catch {
+				sampleRows = [];
+			}
+			return {
+				columns: cols.map((c) => {
+					const name = String(c.COLUMN_NAME || c.column_name || "");
+					const sample = sampleRows.map((r) => r[name]).find((v) => v !== null && v !== void 0);
+					return {
+						name,
+						type: mapMysqlType(String(c.DATA_TYPE || c.data_type || ""), String(c.COLUMN_TYPE || c.column_type || "")),
+						nullable: String(c.IS_NULLABLE || c.is_nullable || "YES") === "YES",
+						...sample !== void 0 ? { sample: String(sample).slice(0, 80) } : {}
+					};
+				}),
+				probedAt
+			};
+		});
+	},
+	async sampleRows(cfg, tableId, n) {
+		if (!Number.isFinite(n) || n <= 0) return [];
+		const limit = Math.min(Math.trunc(n), MAX_ROWS$1);
+		const ident = mysqlTableIdent(tableId, cfg.params && cfg.params.database ? String(cfg.params.database) : "");
+		if (!ident.db) throw new DataVoiceError("bad-table", "查询表需指定 database 参数");
+		return withMysqlConn(cfg, async (conn) => {
+			const [rows] = await conn.query("SELECT * FROM " + ident.sql + " LIMIT " + limit);
+			return Array.isArray(rows) ? rows.map((r) => {
+				const o = {};
+				for (const [k, v] of Object.entries(r)) o[k] = v instanceof Date ? v.toISOString().slice(0, 19).replace("T", " ") : v;
+				return o;
+			}) : [];
+		});
+	}
+};
+// src/adapters/bq.ts
+const execFileP$3 = promisify(execFile);
+function safeIdent(s, label) {
+	const v = String(s || "").trim();
+	if (!/^[A-Za-z0-9_]+$/.test(v)) throw new DataVoiceError("bad-table", label + " 标识符不合法: " + v.slice(0, 60));
+	return v;
+}
+function parseBqTableId(tableId) {
+	const parts = String(tableId || "").split(".");
+	if (parts.length !== 2) throw new DataVoiceError("bad-table", "BigQuery 表 ID 应为 dataset.table 格式: " + String(tableId).slice(0, 80));
+	return {
+		ds: safeIdent(parts[0], "dataset"),
+		tbl: safeIdent(parts[1], "table")
+	};
+}
+function findBqCli() {
+	const cands = [];
+	if (process.env.DATAVOICE_BQ_CLI) cands.push(process.env.DATAVOICE_BQ_CLI);
+	for (const d of String(process.env.PATH || "").split(path.delimiter).filter(Boolean)) cands.push(path.join(d, "bq"));
+	cands.push("/usr/local/bin/bq", path.join(homedir(), ".local/bin/bq"), "/opt/homebrew/bin/bq");
+	for (const c of cands) try {
+		accessSync(c, constants.X_OK);
+		return c;
+	} catch {}
+	return null;
+}
+let gcloudProjectCache = null;
+async function gcloudDefaultProject() {
+	if (gcloudProjectCache && Date.now() - gcloudProjectCache.at < 6e4) return gcloudProjectCache.val;
+	try {
+		const { stdout } = await execFileP$3("gcloud", [
+			"config",
+			"get-value",
+			"project"
+		], { timeout: 8e3 });
+		const v = String(stdout || "").trim();
+		if (v && v !== "(unset)") {
+			gcloudProjectCache = {
+				at: Date.now(),
+				val: v
+			};
+			return v;
+		}
+	} catch {}
+	return "";
+}
+async function defaultProjectId() {
+	const env = readShellEnv();
+	const fromEnv = String(env.vars.GOOGLE_CLOUD_PROJECT || env.vars.GCLOUD_PROJECT || "").trim();
+	if (fromEnv) return fromEnv;
+	return gcloudDefaultProject();
+}
+async function getBqTokenCandidates() {
+	const out = [];
+	const dataDir = getCredentialsDataDir();
+	const [tk, ad] = await Promise.all([getGoogleAccessToken(dataDir).catch(() => null), getGoogleAccessToken(dataDir, "gcloud-adc:default").catch(() => null)]);
+	const sc1 = tokenScopeText(tk && tk.scope);
+	if (tk && tk.accessToken && (!sc1 || scopeHasBq(sc1))) out.push({
+		accessToken: tk.accessToken,
+		sourceLabel: "Google 统一授权",
+		scope: sc1
+	});
+	const sc2 = tokenScopeText(ad && ad.scope) || "https://www.googleapis.com/auth/cloud-platform";
+	if (ad && ad.accessToken && scopeHasBq(sc2) && !out.some((x) => x.accessToken === ad.accessToken)) out.push({
+		accessToken: ad.accessToken,
+		sourceLabel: "gcloud ADC 登录态（免重复认证）",
+		scope: sc2
+	});
+	return out;
+}
+let lastGoodCandIdx = 0;
+async function bqRestRequest(method, pathAndQuery, body) {
+	const cands = await getBqTokenCandidates();
+	let lastErr = null;
+	const order = cands.length > 1 && lastGoodCandIdx === 1 ? [1, 0] : cands.map((_, i) => i);
+	for (const idx of order) {
+		const c = cands[idx];
+		if (!c) continue;
+		try {
+			const r = await curlJson(method, "https://bigquery.googleapis.com/bigquery/v2" + pathAndQuery, {
+				headers: { Authorization: "Bearer " + c.accessToken },
+				...body !== void 0 ? { body } : {},
+				timeoutSec: 25
+			});
+			if (r.status >= 200 && r.status < 300) {
+				lastGoodCandIdx = idx === 1 ? 1 : 0;
+				return r.data;
+			}
+			const msg = String(r.data && r.data.error && r.data.error.message || "").slice(0, 160);
+			lastErr = new DataVoiceError(r.status === 401 || r.status === 403 ? "bq-auth" : "bq-api", "BigQuery 接口返回 HTTP " + r.status + (msg ? ": " + msg : ""));
+			if (r.status !== 401 && r.status !== 403) throw lastErr;
+		} catch (e) {
+			lastErr = e;
+			if (!(e instanceof DataVoiceError && e.code === "http-transport")) throw e;
+		}
+	}
+	if (lastErr) throw lastErr;
+	throw new DataVoiceError("bq-auth", "BigQuery 暂无可用访问令牌（可复用 gcloud 登录态或点击一键授权 BigQuery）");
+}
+async function resolveProjectId(cfg) {
+	const p = String(cfg.params?.projectId || cfg.params?.project || "").trim();
+	if (p) return safeIdentProject(p);
+	const dp = await defaultProjectId();
+	if (dp) return dp;
+	throw new DataVoiceError("bad-params", "请填写 BigQuery 项目 ID（projectId）");
+}
+function safeIdentProject(p) {
+	if (!/^[A-Za-z0-9:-]+$/.test(p)) throw new DataVoiceError("bad-params", "项目 ID 格式不正确: " + p.slice(0, 60));
+	return p;
+}
+let bqProjectsCache = {
+	at: 0,
+	list: []
+};
+async function inspectBqAccess() {
+	const dp = await defaultProjectId();
+	let readyNow = false;
+	let authModeLabel = "";
+	const cands = await getBqTokenCandidates();
+	for (const idx of [0, 1]) {
+		const c = cands[idx === 0 ? 0 : 1] || cands[0];
+		if (!c || !c.accessToken) continue;
+		try {
+			const r = await curlJson("GET", "https://bigquery.googleapis.com/bigquery/v2" + (dp ? "/projects/" + encodeURIComponent(dp) + "/datasets?maxResults=1" : "/projects/sjsj-385106/datasets?maxResults=1"), {
+				headers: { Authorization: "Bearer " + c.accessToken },
+				timeoutSec: 8
+			});
+			if (r.status >= 200 && r.status < 300) {
+				readyNow = true;
+				authModeLabel = c.sourceLabel;
+				break;
+			}
+			if (!dp) continue;
+		} catch {}
+	}
+	if (!readyNow && findBqCli()) try {
+		const { stdout } = await execFileP$3("gcloud", [
+			"auth",
+			"list",
+			"--filter=status:ACTIVE",
+			"--format=value(account)"
+		], { timeout: 8e3 });
+		if (String(stdout || "").trim()) {
+			readyNow = true;
+			authModeLabel = "gcloud 已登录账号（bq CLI）";
+		}
+	} catch {}
+	if (Date.now() - bqProjectsCache.at > 6e4) for (const c of cands) try {
+		const r = await curlJson("GET", "https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE&pageSize=50", {
+			headers: { Authorization: "Bearer " + c.accessToken },
+			timeoutSec: 6
+		});
+		if (r.status >= 200 && r.status < 300 && r.data && Array.isArray(r.data.projects)) {
+			bqProjectsCache = {
+				at: Date.now(),
+				list: r.data.projects.map((p) => String(p.projectId || "")).filter(Boolean)
+			};
+			break;
+		}
+	} catch {}
+	const projects = Array.from(new Set([dp, ...bqProjectsCache.list].filter(Boolean)));
+	return {
+		readyNow,
+		authModeLabel: authModeLabel || "需授权 BigQuery 读取权限",
+		defaultProject: dp,
+		projects
+	};
+}
+function clearBqCache() {
+	lastGoodCandIdx = 0;
+}
+function mapBqType(t) {
+	const u = String(t || "").toUpperCase();
+	if (u === "INT64" || u === "INTEGER") return "int";
+	if (u === "FLOAT64" || u === "FLOAT" || u === "NUMERIC" || u === "BIGNUMERIC") return "float";
+	if (u === "BOOL" || u === "BOOLEAN") return "bool";
+	if (u === "DATE" || u === "DATETIME" || u === "TIMESTAMP" || u === "TIME") return "date";
+	return "string";
+}
+function unwrapCell(v) {
+	if (v === null || v === void 0) return null;
+	if (typeof v === "object") {
+		const o = v;
+		if (Array.isArray(o.f)) return JSON.stringify(o.f.map((x) => x && typeof x === "object" && "v" in x ? unwrapCell(x.v) : x));
+		return JSON.stringify(v);
+	}
+	return v;
+}
+const tableMetaCache = /* @__PURE__ */ new Map();
+const dataSampleCache = /* @__PURE__ */ new Map();
+async function getTableMetaCached(p, ds, tbl) {
+	const ck = p + ":" + ds + "." + tbl;
+	const hit = tableMetaCache.get(ck);
+	if (hit && Date.now() - hit.at < 6e4) return hit.info;
+	const info = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets/" + ds + "/tables/" + tbl);
+	tableMetaCache.set(ck, {
+		at: Date.now(),
+		info
+	});
+	return info;
+}
+async function restSample(cfg, ds, tbl, limit) {
+	const p = await resolveProjectId(cfg);
+	const ck = p + ":" + ds + "." + tbl + ":" + limit;
+	const hit = dataSampleCache.get(ck);
+	if (hit && Date.now() - hit.at < 1e4) return {
+		rows: hit.rows,
+		fields: hit.fields
+	};
+	const info = await getTableMetaCached(p, ds, tbl);
+	const fields = (info.schema && Array.isArray(info.schema.fields) ? info.schema.fields : []).map((f) => ({
+		name: String(f.name),
+		type: String(f.type || "STRING"),
+		mode: f.mode
+	}));
+	const d = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets/" + ds + "/tables/" + tbl + "/data?maxResults=" + limit);
+	const rows = (Array.isArray(d.rows) ? d.rows : []).map((r) => {
+		const o = {};
+		fields.forEach((f) => {
+			const idx = fields.indexOf(f);
+			o[f.name] = r && Array.isArray(r.f) && r.f[idx] ? unwrapCell(r.f[idx].v) : null;
+		});
+		return o;
+	});
+	dataSampleCache.set(ck, {
+		at: Date.now(),
+		rows,
+		fields
+	});
+	return {
+		rows,
+		fields
+	};
+}
+async function describeOnlySchema(cfg, ds, tbl) {
+	const info = await getTableMetaCached(await resolveProjectId(cfg), ds, tbl);
+	return (info.schema && Array.isArray(info.schema.fields) ? info.schema.fields : []).map((f) => ({
+		name: String(f.name),
+		type: String(f.type || "STRING"),
+		mode: f.mode
+	}));
+}
+async function cliSample(cfg, ds, tbl, limit) {
+	const cli = findBqCli();
+	if (!cli) throw new DataVoiceError("bq-missing", "未找到 bq CLI，且当前 Google 凭据无 BigQuery 权限——请点「一键授权 BigQuery」");
+	const p = await resolveProjectId(cfg);
+	const n = Math.max(1, Math.min(500, limit));
+	const sql = "SELECT * FROM `" + p + "." + ds + "." + tbl + "` LIMIT " + n;
+	const r = await execFileP$3(cli, [
+		"query",
+		"--project_id=" + p,
+		"--nouse_legacy_sql",
+		"--format=json",
+		"--max_rows=" + n,
+		"--maximum_bytes_billed=10737418240",
+		sql
+	], {
+		timeout: 6e4,
+		maxBuffer: 33554432
+	});
+	const arr = JSON.parse(r.stdout || "[]");
+	return Array.isArray(arr) ? arr : [];
+}
+const bqAdapter = {
+	kind: "bq",
+	auth: "cli-login",
+	prerequisites: [],
+	async listTables(cfg) {
+		const p = await resolveProjectId(cfg);
+		const dsFilter = cfg.params && cfg.params.dataset ? safeIdent(cfg.params.dataset, "dataset") : "";
+		try {
+			const dsResp = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets?maxResults=200");
+			const dss = (Array.isArray(dsResp.datasets) ? dsResp.datasets : []).map((d) => safeIdent(d.datasetReference.datasetId, "dataset"));
+			const targets = (dsFilter ? dss.filter((d) => d === dsFilter) : dss).slice(0, 40);
+			const out = [];
+			let cursor = 0;
+			const worker = async () => {
+				while (cursor < targets.length && out.length < 300) {
+					const ds = targets[cursor++];
+					try {
+						const tr = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets/" + ds + "/tables?maxResults=1000");
+						for (const t of Array.isArray(tr.tables) ? tr.tables : []) {
+							const type = String(t.type || "TABLE");
+							if (type !== "TABLE" && type !== "VIEW" && type !== "MATERIALIZED_VIEW") continue;
+							const tid = safeIdent(t.tableReference.tableId, "table");
+							out.push({
+								sourceId: cfg.id,
+								tableId: ds + "." + tid,
+								displayName: ds + "." + tid,
+								tags: dsFilter ? [] : [ds]
+							});
+						}
+					} catch {}
+				}
+			};
+			await Promise.all([
+				worker(),
+				worker(),
+				worker(),
+				worker(),
+				worker(),
+				worker()
+			]);
+			if (out.length) return out;
+		} catch (e) {
+			if (e instanceof DataVoiceError && e.code === "bq-auth") {} else if (!(e instanceof DataVoiceError && e.code === "http-transport")) throw e;
+		}
+		const cli = findBqCli();
+		if (!cli) throw new DataVoiceError("bq-auth", "BigQuery 暂无可用读取权限。请在右侧点击「一键授权 BigQuery」完成一次 Google 授权，或先执行 gcloud auth application-default login 登录。");
+		const dsOut = await execFileP$3(cli, [
+			"ls",
+			"--project_id=" + p,
+			"--format=json",
+			"--max_results=40"
+		], {
+			timeout: 6e4,
+			maxBuffer: 16777216
+		});
+		const dsList = JSON.parse(dsOut.stdout || "[]");
+		const out = [];
+		for (const d of Array.isArray(dsList) ? dsList.slice(0, 20) : []) {
+			const ds = safeIdent(d.datasetReference && d.datasetReference.datasetId, "dataset");
+			if (dsFilter && ds !== dsFilter) continue;
+			try {
+				const tOut = await execFileP$3(cli, [
+					"ls",
+					"--project_id=" + p,
+					"--format=json",
+					"--max_results=200",
+					ds
+				], {
+					timeout: 6e4,
+					maxBuffer: 16777216
+				});
+				const tList = JSON.parse(tOut.stdout || "[]");
+				for (const t of Array.isArray(tList) ? tList : []) {
+					const tid = safeIdent(t.tableReference && t.tableReference.tableId, "table");
+					out.push({
+						sourceId: cfg.id,
+						tableId: ds + "." + tid,
+						displayName: ds + "." + tid,
+						tags: dsFilter ? [] : [ds]
+					});
+				}
+			} catch {}
+			if (out.length >= 300) break;
+		}
+		if (!out.length && dsFilter) return [];
+		return out;
+	},
+	async describeSchema(cfg, tableId) {
+		const { ds, tbl } = parseBqTableId(tableId);
+		const probedAt = (/* @__PURE__ */ new Date()).toISOString();
+		try {
+			const fields = await describeOnlySchema(cfg, ds, tbl);
+			const rows = [];
+			return {
+				columns: fields.map((f) => {
+					const vals = rows.map((r) => r[f.name]).filter((v) => v !== null && v !== void 0 && v !== "");
+					return {
+						name: f.name,
+						type: mapBqType(f.type),
+						nullable: f.mode !== "REQUIRED" || vals.length < rows.length,
+						...vals.length ? { sample: String(vals[0]).slice(0, 80) } : {}
+					};
+				}),
+				probedAt
+			};
+		} catch {}
+		const cli = findBqCli();
+		if (!cli) return {
+			columns: [],
+			probedAt
+		};
+		const p = await resolveProjectId(cfg);
+		const { stdout } = await execFileP$3(cli, [
+			"show",
+			"--format=json",
+			p + ":" + ds + "." + tbl
+		], {
+			timeout: 6e4,
+			maxBuffer: 16777216
+		});
+		const info = JSON.parse(stdout || "{}");
+		const rows = await cliSample(cfg, ds, tbl, 5).catch(() => []);
+		return {
+			columns: (info.schema && Array.isArray(info.schema.fields) ? info.schema.fields : []).map((f) => {
+				const vals = rows.map((r) => r[f.name]).filter((v) => v !== null && v !== void 0 && v !== "");
+				return {
+					name: f.name,
+					type: mapBqType(f.type),
+					nullable: f.mode !== "REQUIRED" || vals.length < rows.length,
+					...vals.length ? { sample: String(vals[0]).slice(0, 80) } : {}
+				};
+			}),
+			probedAt
+		};
+	},
+	async sampleRows(cfg, tableId, n) {
+		if (!Number.isFinite(n) || n <= 0) return [];
+		const { ds, tbl } = parseBqTableId(tableId);
+		const limit = Math.min(500, Math.trunc(n));
+		try {
+			const { rows } = await restSample(cfg, ds, tbl, limit);
+			if (rows.length) return rows;
+		} catch {}
+		return cliSample(cfg, ds, tbl, limit);
+	}
+};
+// src/adapters/clickhouse.ts
+const MAX_ROWS = 2e3;
+function chEndpoint(cfg) {
+	const p = cfg.params || {};
+	const host = String(p.host || "127.0.0.1").trim();
+	const port = Number(String(p.port || "8123").trim());
+	if (!Number.isFinite(port) || port <= 0 || port > 65535) throw new DataVoiceError("bad-params", "ClickHouse 端口不合法: " + String(p.port));
+	return {
+		baseUrl: (String(p.protocol || (port === 8443 ? "https" : "http")).replace(":", "") === "https" ? "https" : "http") + "://" + host + ":" + port + "/",
+		user: String(p.user || "default").trim(),
+		password: String(p.password || "")
+	};
+}
+function sqlStr(s) {
+	return "'" + String(s || "").replace(/'/g, "''") + "'";
+}
+async function chQuery(cfg, sql, maxRows = 1e4) {
+	const ep = chEndpoint(cfg);
+	const fullSql = sql.trim().replace(/;+$/, "") + " FORMAT JSON";
+	const url = ep.baseUrl + "?readonly=1&max_result_rows=" + Math.min(2e5, maxRows) + "&result_overflow_mode=break&max_execution_time=25";
+	let resp;
+	try {
+		resp = await fetch(url, {
+			method: "POST",
+			headers: {
+				"X-ClickHouse-User": ep.user,
+				"X-ClickHouse-Key": ep.password
+			},
+			body: fullSql,
+			signal: AbortSignal.timeout(3e4)
+		});
+	} catch (e) {
+		throw new DataVoiceError("bad-path", "ClickHouse 服务器连接失败（" + ep.baseUrl + "）：" + String(e?.message || e).slice(0, 120));
+	}
+	const text = await resp.text();
+	if (!resp.ok) {
+		const msg = text.replace(/\s+/g, " ").trim().slice(0, 200);
+		if (resp.status === 401 || resp.status === 403 || msg.indexOf("AUTHENTICATION_FAILED") >= 0) throw new DataVoiceError("bad-params", "ClickHouse 认证失败：" + msg);
+		throw new DataVoiceError("bad-params", "ClickHouse 查询失败（HTTP " + resp.status + "）：" + msg);
+	}
+	const j = JSON.parse(text);
+	return Array.isArray(j.data) ? j.data : [];
+}
+function qIdent(s) {
+	const v = String(s || "");
+	if (!/^[A-Za-z0-9_-]{1,128}$/.test(v)) throw new DataVoiceError("bad-table", "ClickHouse 标识符不合法: " + JSON.stringify(v));
+	return "`" + v.split("`").join("``") + "`";
+}
+function mapChType(t) {
+	const u = String(t || "").replace(/^Nullable\(|\)$/g, "").replace(/^LowCardinality\(|\)$/g, "");
+	if (u === "Bool") return "bool";
+	if (/^(U?Int(8|16|32|64|128|256))$/.test(u)) return "int";
+	if (/^(Float(32|64)|Decimal)/.test(u)) return "float";
+	if (/^Date(Time|32)?/.test(u)) return "date";
+	return "string";
+}
+const clickhouseAdapter = {
+	kind: "clickhouse",
+	auth: "connection-params",
+	prerequisites: [],
+	async listTables(cfg) {
+		const db = cfg.params && cfg.params.database ? String(cfg.params.database).trim() : "";
+		return (await chQuery(cfg, db ? "SELECT database, name FROM system.tables WHERE database = " + sqlStr(db) + " ORDER BY name LIMIT 1000" : "SELECT database, name FROM system.tables WHERE database NOT IN ('system') ORDER BY database, name LIMIT 2000")).map((r) => {
+			const sch = String(r.database || "");
+			const tn = String(r.name || "");
+			const tid = db ? tn : sch + "." + tn;
+			return {
+				sourceId: cfg.id,
+				tableId: tid,
+				displayName: tid,
+				tags: db ? [] : [sch]
+			};
+		});
+	},
+	async describeSchema(cfg, tableId) {
+		const probedAt = (/* @__PURE__ */ new Date()).toISOString();
+		let db = cfg.params && cfg.params.database ? String(cfg.params.database) : "", tbl = String(tableId || "");
+		if (tbl.includes(".")) {
+			const parts = tbl.split(".");
+			if (parts.length !== 2) throw new DataVoiceError("bad-table", "tableId 格式错误: " + tbl);
+			db = parts[0];
+			tbl = parts[1];
+		}
+		if (!db || !tbl) throw new DataVoiceError("bad-table", "ClickHouse 表查询需指定 database 参数");
+		const rows = await chQuery(cfg, "SELECT name, type FROM system.columns WHERE database = " + sqlStr(db) + " AND table = " + sqlStr(tbl) + " ORDER BY position");
+		const sample = await chQuery(cfg, "SELECT * FROM " + qIdent(db) + "." + qIdent(tbl) + " LIMIT 5", 10).catch(() => []);
+		return {
+			columns: rows.map((x) => {
+				const name = String(x.name);
+				const vals = sample.map((row) => row[name]).filter((v) => v !== null && v !== void 0);
+				return {
+					name,
+					type: mapChType(String(x.type)),
+					nullable: String(x.type).indexOf("Nullable") === 0,
+					...vals.length ? { sample: String(vals[0]).slice(0, 80) } : {}
+				};
+			}),
+			probedAt
+		};
+	},
+	async sampleRows(cfg, tableId, n) {
+		if (!Number.isFinite(n) || n <= 0) return [];
+		const limit = Math.min(Math.trunc(n), MAX_ROWS);
+		let db = cfg.params && cfg.params.database ? String(cfg.params.database) : "", tbl = String(tableId || "");
+		if (tbl.includes(".")) {
+			const parts = tbl.split(".");
+			if (parts.length !== 2) throw new DataVoiceError("bad-table", "tableId 格式错误: " + tbl);
+			db = parts[0];
+			tbl = parts[1];
+		}
+		if (!db || !tbl) throw new DataVoiceError("bad-table", "ClickHouse 表查询需指定 database 参数");
+		return chQuery(cfg, "SELECT * FROM " + qIdent(db) + "." + qIdent(tbl) + " LIMIT " + limit, limit);
+	}
+};
 // src/probes.ts
 async function probeSource(cfg) {
 	switch (cfg?.kind) {
@@ -2460,6 +3181,30 @@ async function probeSource(cfg) {
 			return {
 				ok: true,
 				detail: "PostgreSQL 连接成功，共 " + (await pgAdapter.listTables(cfg)).length + " 张表"
+			};
+		} catch (error) {
+			return {
+				ok: false,
+				detail: error.message
+			};
+		}
+		case "mysql":
+		case "clickhouse": try {
+			const ts = await (cfg.kind === "mysql" ? mysqlAdapter : clickhouseAdapter).listTables(cfg);
+			return {
+				ok: true,
+				detail: (cfg.kind === "mysql" ? "MySQL/MariaDB" : "ClickHouse") + " 连接成功，共 " + ts.length + " 张表"
+			};
+		} catch (error) {
+			return {
+				ok: false,
+				detail: error.message
+			};
+		}
+		case "bq": try {
+			return {
+				ok: true,
+				detail: "BigQuery 连接成功，共 " + (await bqAdapter.listTables(cfg)).length + " 张表"
 			};
 		} catch (error) {
 			return {
@@ -2859,428 +3604,22 @@ const sqliteAdapter = {
 		});
 	}
 };
-// src/adapters/bq.ts
-const execFileP$3 = promisify(execFile);
-function safeIdent(s, label) {
-	const v = String(s || "").trim();
-	if (!/^[A-Za-z0-9_]+$/.test(v)) throw new DataVoiceError("bad-table", label + " 标识符不合法: " + v.slice(0, 60));
-	return v;
-}
-function parseBqTableId(tableId) {
-	const parts = String(tableId || "").split(".");
-	if (parts.length !== 2) throw new DataVoiceError("bad-table", "BigQuery 表 ID 应为 dataset.table 格式: " + String(tableId).slice(0, 80));
-	return {
-		ds: safeIdent(parts[0], "dataset"),
-		tbl: safeIdent(parts[1], "table")
-	};
-}
-function findBqCli() {
-	const cands = [];
-	if (process.env.DATAVOICE_BQ_CLI) cands.push(process.env.DATAVOICE_BQ_CLI);
-	for (const d of String(process.env.PATH || "").split(path.delimiter).filter(Boolean)) cands.push(path.join(d, "bq"));
-	cands.push("/usr/local/bin/bq", path.join(homedir(), ".local/bin/bq"), "/opt/homebrew/bin/bq");
-	for (const c of cands) try {
-		accessSync(c, constants.X_OK);
-		return c;
-	} catch {}
-	return null;
-}
-let gcloudProjectCache = null;
-async function gcloudDefaultProject() {
-	if (gcloudProjectCache && Date.now() - gcloudProjectCache.at < 6e4) return gcloudProjectCache.val;
-	try {
-		const { stdout } = await execFileP$3("gcloud", [
-			"config",
-			"get-value",
-			"project"
-		], { timeout: 8e3 });
-		const v = String(stdout || "").trim();
-		if (v && v !== "(unset)") {
-			gcloudProjectCache = {
-				at: Date.now(),
-				val: v
-			};
-			return v;
-		}
-	} catch {}
-	return "";
-}
-async function defaultProjectId() {
-	const env = readShellEnv();
-	const fromEnv = String(env.vars.GOOGLE_CLOUD_PROJECT || env.vars.GCLOUD_PROJECT || "").trim();
-	if (fromEnv) return fromEnv;
-	return gcloudDefaultProject();
-}
-async function getBqTokenCandidates() {
-	const out = [];
-	const dataDir = getCredentialsDataDir();
-	const [tk, ad] = await Promise.all([getGoogleAccessToken(dataDir).catch(() => null), getGoogleAccessToken(dataDir, "gcloud-adc:default").catch(() => null)]);
-	const sc1 = tokenScopeText(tk && tk.scope);
-	if (tk && tk.accessToken && (!sc1 || scopeHasBq(sc1))) out.push({
-		accessToken: tk.accessToken,
-		sourceLabel: "Google 统一授权",
-		scope: sc1
-	});
-	const sc2 = tokenScopeText(ad && ad.scope) || "https://www.googleapis.com/auth/cloud-platform";
-	if (ad && ad.accessToken && scopeHasBq(sc2) && !out.some((x) => x.accessToken === ad.accessToken)) out.push({
-		accessToken: ad.accessToken,
-		sourceLabel: "gcloud ADC 登录态（免重复认证）",
-		scope: sc2
-	});
-	return out;
-}
-let lastGoodCandIdx = 0;
-async function bqRestRequest(method, pathAndQuery, body) {
-	const cands = await getBqTokenCandidates();
-	let lastErr = null;
-	const order = cands.length > 1 && lastGoodCandIdx === 1 ? [1, 0] : cands.map((_, i) => i);
-	for (const idx of order) {
-		const c = cands[idx];
-		if (!c) continue;
-		try {
-			const r = await curlJson(method, "https://bigquery.googleapis.com/bigquery/v2" + pathAndQuery, {
-				headers: { Authorization: "Bearer " + c.accessToken },
-				...body !== void 0 ? { body } : {},
-				timeoutSec: 25
-			});
-			if (r.status >= 200 && r.status < 300) {
-				lastGoodCandIdx = idx === 1 ? 1 : 0;
-				return r.data;
-			}
-			const msg = String(r.data && r.data.error && r.data.error.message || "").slice(0, 160);
-			lastErr = new DataVoiceError(r.status === 401 || r.status === 403 ? "bq-auth" : "bq-api", "BigQuery 接口返回 HTTP " + r.status + (msg ? ": " + msg : ""));
-			if (r.status !== 401 && r.status !== 403) throw lastErr;
-		} catch (e) {
-			lastErr = e;
-			if (!(e instanceof DataVoiceError && e.code === "http-transport")) throw e;
-		}
-	}
-	if (lastErr) throw lastErr;
-	throw new DataVoiceError("bq-auth", "BigQuery 暂无可用访问令牌（可复用 gcloud 登录态或点击一键授权 BigQuery）");
-}
-async function resolveProjectId(cfg) {
-	const p = String(cfg.params?.projectId || cfg.params?.project || "").trim();
-	if (p) return safeIdentProject(p);
-	const dp = await defaultProjectId();
-	if (dp) return dp;
-	throw new DataVoiceError("bad-params", "请填写 BigQuery 项目 ID（projectId）");
-}
-function safeIdentProject(p) {
-	if (!/^[A-Za-z0-9:-]+$/.test(p)) throw new DataVoiceError("bad-params", "项目 ID 格式不正确: " + p.slice(0, 60));
-	return p;
-}
-let bqProjectsCache = {
-	at: 0,
-	list: []
-};
-async function inspectBqAccess() {
-	const dp = await defaultProjectId();
-	let readyNow = false;
-	let authModeLabel = "";
-	const cands = await getBqTokenCandidates();
-	for (const idx of [0, 1]) {
-		const c = cands[idx === 0 ? 0 : 1] || cands[0];
-		if (!c || !c.accessToken) continue;
-		try {
-			const r = await curlJson("GET", "https://bigquery.googleapis.com/bigquery/v2" + (dp ? "/projects/" + encodeURIComponent(dp) + "/datasets?maxResults=1" : "/projects/sjsj-385106/datasets?maxResults=1"), {
-				headers: { Authorization: "Bearer " + c.accessToken },
-				timeoutSec: 8
-			});
-			if (r.status >= 200 && r.status < 300) {
-				readyNow = true;
-				authModeLabel = c.sourceLabel;
-				break;
-			}
-			if (!dp) continue;
-		} catch {}
-	}
-	if (!readyNow && findBqCli()) try {
-		const { stdout } = await execFileP$3("gcloud", [
-			"auth",
-			"list",
-			"--filter=status:ACTIVE",
-			"--format=value(account)"
-		], { timeout: 8e3 });
-		if (String(stdout || "").trim()) {
-			readyNow = true;
-			authModeLabel = "gcloud 已登录账号（bq CLI）";
-		}
-	} catch {}
-	if (Date.now() - bqProjectsCache.at > 6e4) for (const c of cands) try {
-		const r = await curlJson("GET", "https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE&pageSize=50", {
-			headers: { Authorization: "Bearer " + c.accessToken },
-			timeoutSec: 6
-		});
-		if (r.status >= 200 && r.status < 300 && r.data && Array.isArray(r.data.projects)) {
-			bqProjectsCache = {
-				at: Date.now(),
-				list: r.data.projects.map((p) => String(p.projectId || "")).filter(Boolean)
-			};
-			break;
-		}
-	} catch {}
-	const projects = Array.from(new Set([dp, ...bqProjectsCache.list].filter(Boolean)));
-	return {
-		readyNow,
-		authModeLabel: authModeLabel || "需授权 BigQuery 读取权限",
-		defaultProject: dp,
-		projects
-	};
-}
-function clearBqCache() {
-	lastGoodCandIdx = 0;
-}
-function mapBqType(t) {
-	const u = String(t || "").toUpperCase();
-	if (u === "INT64" || u === "INTEGER") return "int";
-	if (u === "FLOAT64" || u === "FLOAT" || u === "NUMERIC" || u === "BIGNUMERIC") return "float";
-	if (u === "BOOL" || u === "BOOLEAN") return "bool";
-	if (u === "DATE" || u === "DATETIME" || u === "TIMESTAMP" || u === "TIME") return "date";
-	return "string";
-}
-function unwrapCell(v) {
-	if (v === null || v === void 0) return null;
-	if (typeof v === "object") {
-		const o = v;
-		if (Array.isArray(o.f)) return JSON.stringify(o.f.map((x) => x && typeof x === "object" && "v" in x ? unwrapCell(x.v) : x));
-		return JSON.stringify(v);
-	}
-	return v;
-}
-const tableMetaCache = /* @__PURE__ */ new Map();
-const dataSampleCache = /* @__PURE__ */ new Map();
-async function getTableMetaCached(p, ds, tbl) {
-	const ck = p + ":" + ds + "." + tbl;
-	const hit = tableMetaCache.get(ck);
-	if (hit && Date.now() - hit.at < 6e4) return hit.info;
-	const info = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets/" + ds + "/tables/" + tbl);
-	tableMetaCache.set(ck, {
-		at: Date.now(),
-		info
-	});
-	return info;
-}
-async function restSample(cfg, ds, tbl, limit) {
-	const p = await resolveProjectId(cfg);
-	const ck = p + ":" + ds + "." + tbl + ":" + limit;
-	const hit = dataSampleCache.get(ck);
-	if (hit && Date.now() - hit.at < 1e4) return {
-		rows: hit.rows,
-		fields: hit.fields
-	};
-	const info = await getTableMetaCached(p, ds, tbl);
-	const fields = (info.schema && Array.isArray(info.schema.fields) ? info.schema.fields : []).map((f) => ({
-		name: String(f.name),
-		type: String(f.type || "STRING"),
-		mode: f.mode
-	}));
-	const d = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets/" + ds + "/tables/" + tbl + "/data?maxResults=" + limit);
-	const rows = (Array.isArray(d.rows) ? d.rows : []).map((r) => {
-		const o = {};
-		fields.forEach((f) => {
-			const idx = fields.indexOf(f);
-			o[f.name] = r && Array.isArray(r.f) && r.f[idx] ? unwrapCell(r.f[idx].v) : null;
-		});
-		return o;
-	});
-	dataSampleCache.set(ck, {
-		at: Date.now(),
-		rows,
-		fields
-	});
-	return {
-		rows,
-		fields
-	};
-}
-async function describeOnlySchema(cfg, ds, tbl) {
-	const info = await getTableMetaCached(await resolveProjectId(cfg), ds, tbl);
-	return (info.schema && Array.isArray(info.schema.fields) ? info.schema.fields : []).map((f) => ({
-		name: String(f.name),
-		type: String(f.type || "STRING"),
-		mode: f.mode
-	}));
-}
-async function cliSample(cfg, ds, tbl, limit) {
-	const cli = findBqCli();
-	if (!cli) throw new DataVoiceError("bq-missing", "未找到 bq CLI，且当前 Google 凭据无 BigQuery 权限——请点「一键授权 BigQuery」");
-	const p = await resolveProjectId(cfg);
-	const n = Math.max(1, Math.min(500, limit));
-	const sql = "SELECT * FROM `" + p + "." + ds + "." + tbl + "` LIMIT " + n;
-	const r = await execFileP$3(cli, [
-		"query",
-		"--project_id=" + p,
-		"--nouse_legacy_sql",
-		"--format=json",
-		"--max_rows=" + n,
-		"--maximum_bytes_billed=10737418240",
-		sql
-	], {
-		timeout: 6e4,
-		maxBuffer: 33554432
-	});
-	const arr = JSON.parse(r.stdout || "[]");
-	return Array.isArray(arr) ? arr : [];
-}
 // src/adapters/contract.ts
 const REGISTRY = {
 	demo: demoAdapter,
 	local: localAdapter,
 	sqlite: sqliteAdapter,
 	pg: pgAdapter,
-	bq: {
-		kind: "bq",
-		auth: "cli-login",
-		prerequisites: [],
-		async listTables(cfg) {
-			const p = await resolveProjectId(cfg);
-			const dsFilter = cfg.params && cfg.params.dataset ? safeIdent(cfg.params.dataset, "dataset") : "";
-			try {
-				const dsResp = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets?maxResults=200");
-				const dss = (Array.isArray(dsResp.datasets) ? dsResp.datasets : []).map((d) => safeIdent(d.datasetReference.datasetId, "dataset"));
-				const targets = (dsFilter ? dss.filter((d) => d === dsFilter) : dss).slice(0, 40);
-				const out = [];
-				let cursor = 0;
-				const worker = async () => {
-					while (cursor < targets.length && out.length < 300) {
-						const ds = targets[cursor++];
-						try {
-							const tr = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/datasets/" + ds + "/tables?maxResults=1000");
-							for (const t of Array.isArray(tr.tables) ? tr.tables : []) {
-								const type = String(t.type || "TABLE");
-								if (type !== "TABLE" && type !== "VIEW" && type !== "MATERIALIZED_VIEW") continue;
-								const tid = safeIdent(t.tableReference.tableId, "table");
-								out.push({
-									sourceId: cfg.id,
-									tableId: ds + "." + tid,
-									displayName: ds + "." + tid,
-									tags: dsFilter ? [] : [ds]
-								});
-							}
-						} catch {}
-					}
-				};
-				await Promise.all([
-					worker(),
-					worker(),
-					worker(),
-					worker(),
-					worker(),
-					worker()
-				]);
-				if (out.length) return out;
-			} catch (e) {
-				if (e instanceof DataVoiceError && e.code === "bq-auth") {} else if (!(e instanceof DataVoiceError && e.code === "http-transport")) throw e;
-			}
-			const cli = findBqCli();
-			if (!cli) throw new DataVoiceError("bq-auth", "BigQuery 暂无可用读取权限。请在右侧点击「一键授权 BigQuery」完成一次 Google 授权，或先执行 gcloud auth application-default login 登录。");
-			const dsOut = await execFileP$3(cli, [
-				"ls",
-				"--project_id=" + p,
-				"--format=json",
-				"--max_results=40"
-			], {
-				timeout: 6e4,
-				maxBuffer: 16777216
-			});
-			const dsList = JSON.parse(dsOut.stdout || "[]");
-			const out = [];
-			for (const d of Array.isArray(dsList) ? dsList.slice(0, 20) : []) {
-				const ds = safeIdent(d.datasetReference && d.datasetReference.datasetId, "dataset");
-				if (dsFilter && ds !== dsFilter) continue;
-				try {
-					const tOut = await execFileP$3(cli, [
-						"ls",
-						"--project_id=" + p,
-						"--format=json",
-						"--max_results=200",
-						ds
-					], {
-						timeout: 6e4,
-						maxBuffer: 16777216
-					});
-					const tList = JSON.parse(tOut.stdout || "[]");
-					for (const t of Array.isArray(tList) ? tList : []) {
-						const tid = safeIdent(t.tableReference && t.tableReference.tableId, "table");
-						out.push({
-							sourceId: cfg.id,
-							tableId: ds + "." + tid,
-							displayName: ds + "." + tid,
-							tags: dsFilter ? [] : [ds]
-						});
-					}
-				} catch {}
-				if (out.length >= 300) break;
-			}
-			if (!out.length && dsFilter) return [];
-			return out;
-		},
-		async describeSchema(cfg, tableId) {
-			const { ds, tbl } = parseBqTableId(tableId);
-			const probedAt = (/* @__PURE__ */ new Date()).toISOString();
-			try {
-				const fields = await describeOnlySchema(cfg, ds, tbl);
-				const rows = [];
-				return {
-					columns: fields.map((f) => {
-						const vals = rows.map((r) => r[f.name]).filter((v) => v !== null && v !== void 0 && v !== "");
-						return {
-							name: f.name,
-							type: mapBqType(f.type),
-							nullable: f.mode !== "REQUIRED" || vals.length < rows.length,
-							...vals.length ? { sample: String(vals[0]).slice(0, 80) } : {}
-						};
-					}),
-					probedAt
-				};
-			} catch {}
-			const cli = findBqCli();
-			if (!cli) return {
-				columns: [],
-				probedAt
-			};
-			const p = await resolveProjectId(cfg);
-			const { stdout } = await execFileP$3(cli, [
-				"show",
-				"--format=json",
-				p + ":" + ds + "." + tbl
-			], {
-				timeout: 6e4,
-				maxBuffer: 16777216
-			});
-			const info = JSON.parse(stdout || "{}");
-			const rows = await cliSample(cfg, ds, tbl, 5).catch(() => []);
-			return {
-				columns: (info.schema && Array.isArray(info.schema.fields) ? info.schema.fields : []).map((f) => {
-					const vals = rows.map((r) => r[f.name]).filter((v) => v !== null && v !== void 0 && v !== "");
-					return {
-						name: f.name,
-						type: mapBqType(f.type),
-						nullable: f.mode !== "REQUIRED" || vals.length < rows.length,
-						...vals.length ? { sample: String(vals[0]).slice(0, 80) } : {}
-					};
-				}),
-				probedAt
-			};
-		},
-		async sampleRows(cfg, tableId, n) {
-			if (!Number.isFinite(n) || n <= 0) return [];
-			const { ds, tbl } = parseBqTableId(tableId);
-			const limit = Math.min(500, Math.trunc(n));
-			try {
-				const { rows } = await restSample(cfg, ds, tbl, limit);
-				if (rows.length) return rows;
-			} catch {}
-			return cliSample(cfg, ds, tbl, limit);
-		}
-	},
+	bq: bqAdapter,
+	mysql: mysqlAdapter,
+	clickhouse: clickhouseAdapter,
 	"lark-base": larkBaseAdapter,
 	"lark-sheet": larkSheetAdapter,
 	"gws-sheet": gwsSheetAdapter
 };
 function getAdapter(kind) {
 	const a = REGISTRY[kind];
-	if (!a) throw new DataVoiceError("not-supported", "源类型 " + kind + " 暂未实现（支持 demo/local/sqlite/pg/bq/lark-base/lark-sheet/gws-sheet）");
+	if (!a) throw new DataVoiceError("not-supported", "源类型 " + kind + " 暂未实现（支持 demo/local/sqlite/pg/mysql/clickhouse/bq/lark-base/lark-sheet/gws-sheet）");
 	return a;
 }
 // src/preview-cache.ts
@@ -3319,6 +3658,9 @@ function accessText(kind) {
 		case "local": return "adapter:local（本地文件/文件夹）";
 		case "sqlite": return "adapter:sqlite（本地文件库，只读）";
 		case "pg": return "adapter:pg（PostgreSQL，只读）";
+		case "mysql": return "adapter:mysql（MySQL/MariaDB，只读）";
+		case "clickhouse": return "adapter:clickhouse（ClickHouse，只读）";
+		case "bq": return "adapter:bq（BigQuery，只读）";
 		case "lark-base": return "adapter:lark-base（飞书多维表格，lark-cli 只读）";
 		case "lark-sheet": return "adapter:lark-sheet（飞书电子表格，lark-cli 只读）";
 		case "gws-sheet": return "adapter:gws-sheet（Google Sheets，gws/公开只读）";
@@ -3582,11 +3924,14 @@ function createDataVoiceTools(deps) {
 							"local",
 							"sqlite",
 							"pg",
+							"mysql",
+							"clickhouse",
+							"bq",
 							"lark-base",
 							"lark-sheet",
 							"gws-sheet"
 						],
-						description: "数据源类型；lark-base=飞书多维表格(含wiki包装链接)，lark-sheet=飞书电子表格，gws-sheet=Google Sheets"
+						description: "数据源类型；mysql=MySQL/MariaDB，pg=PostgreSQL，clickhouse=ClickHouse，bq=BigQuery，lark-base=飞书多维表格，lark-sheet=飞书电子表格，gws-sheet=Google Sheets"
 					},
 					name: {
 						type: "string",
@@ -3603,7 +3948,7 @@ function createDataVoiceTools(deps) {
 					},
 					params: {
 						type: "object",
-						description: "连接参数键值对：local→{rootPath}；sqlite→{dbPath}；pg→{host,port,user,database}；lark-base/lark-sheet/gws-sheet→{url}；demo→{}",
+						description: "连接参数键值对：local→{rootPath}；sqlite→{dbPath}；pg/mysql/clickhouse→{host,port,user,database,password(可选)}；bq→{projectId,dataset?}；lark-base/lark-sheet/gws-sheet→{url}；demo→{}",
 						properties: {},
 						additionalProperties: { type: "string" }
 					},
@@ -3800,13 +4145,24 @@ async function readAllProfiles(store, tenant, sources) {
 	}
 	return out;
 }
+function sanitizeParamsForSnapshot(params = {}) {
+	const out = {};
+	for (const [k, v] of Object.entries(params || {})) {
+		if (/^(password|passwd|pwd|client_secret|secret|token_secret)$/i.test(k)) continue;
+		out[k] = String(v);
+	}
+	return out;
+}
 async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResolution = null, feishuSetup = null, probeErrors = {}, candidatePreview = null, credentials = null) {
 	const sources = await store.listSources();
 	const tables = await readAllProfiles(store, tenant, sources);
 	return {
 		schema: 1,
 		generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
-		dbCandidates,
+		dbCandidates: (dbCandidates || []).map((c) => ({
+			...c,
+			params: sanitizeParamsForSnapshot(c.params)
+		})),
 		linkResolution,
 		feishuSetup,
 		probeErrors,
@@ -3818,7 +4174,7 @@ async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResoluti
 			kind: s.kind,
 			visibility: s.visibility,
 			owner: s.owner,
-			params: s.params ?? {},
+			params: sanitizeParamsForSnapshot(s.params),
 			createdAt: s.createdAt ?? "",
 			...s.lastProbe !== void 0 ? { lastProbe: s.lastProbe } : {},
 			...s.probeOk !== void 0 ? { probeOk: s.probeOk } : {}
@@ -4520,6 +4876,8 @@ const TYPE_LABEL = {
 	"lark-base": "飞书多维表格",
 	"gws-sheet": "Google 表格",
 	bq: "BigQuery 数据仓库",
+	mysql: "MySQL / MariaDB 数据库",
+	clickhouse: "ClickHouse 数据库",
 	demo: "示例数据"
 };
 async function buildCandidatePreview(kind, params) {
@@ -5196,6 +5554,8 @@ const Config = z.object({
 			"local",
 			"sqlite",
 			"pg",
+			"mysql",
+			"clickhouse",
 			"bq",
 			"lark-base",
 			"lark-sheet",
@@ -5623,4 +5983,4 @@ function apply(ctx, config = {}) {
 		} catch {}
 	};
 }
-export { Config, DataVoiceError, DataVoiceStore, apply, buildCandidatePreview, candidatePreviewKey, configureCredentials, createCredentialController, createDataVoiceTools, createFeishuSetup, curlJson, demoAdapter, discoverCredentials, discoverLocalDatabases, ensureLocalPgCluster, extractByKeyPath, extractFeishuFromObj, extractGoogleFromObj, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseDotenvText, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveGoogleAuth, resolveLarkLink, resolveLinkInfo, sanitizePreviewRows, setPreview, sqliteAdapter };
+export { Config, DataVoiceError, DataVoiceStore, apply, buildCandidatePreview, buildIndexSnapshot, candidatePreviewKey, configureCredentials, createCredentialController, createDataVoiceTools, createFeishuSetup, curlJson, demoAdapter, discoverCredentials, discoverLocalDatabases, ensureLocalPgCluster, extractByKeyPath, extractFeishuFromObj, extractGoogleFromObj, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseDotenvText, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveGoogleAuth, resolveLarkLink, resolveLinkInfo, sanitizeParamsForSnapshot, sanitizePreviewRows, setPreview, sqliteAdapter };

@@ -33,7 +33,7 @@ export const Config = z.object({
   // 源注册表（v2 单一事实源）：面板 configForms 与 agent 工具都写这里
   sources: z.array(z.object({
     id: z.string(),
-    kind: z.union(["demo", "local", "sqlite", "pg", "bq", "lark-base", "lark-sheet", "gws-sheet"]),
+    kind: z.union(["demo", "local", "sqlite", "pg", "mysql", "clickhouse", "bq", "lark-base", "lark-sheet", "gws-sheet"]),
     name: z.string(),
     visibility: z.union(["personal", "shared"]),
     owner: z.string(),
@@ -102,6 +102,7 @@ export { pgAdapter, parseCsv as parsePgCsv } from "./adapters/pg.js";
 export { discoverLocalDatabases, ensureLocalPgCluster } from "./db-discovery.js";
 export { curlJson } from "./http-curl.js";
 export { getGoogleAccessToken, resolveGoogleAuth } from "./credentials.js";
+export { sanitizeParamsForSnapshot, buildIndexSnapshot } from "./snapshot.js";
 export { configureCredentials, getHiddenCredDir, discoverCredentials, readShellEnv, parseDotenvText, extractByKeyPath, maskSecret, extractFeishuFromObj, extractGoogleFromObj } from "./credentials.js";
 export { createCredentialController } from "./credential-controller.js";
 export type { CredentialSnapshot } from "./credential-controller.js";

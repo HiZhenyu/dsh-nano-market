@@ -8,6 +8,8 @@ import { sqliteAdapter } from './sqlite.js';
 import { pgAdapter } from './pg.js';
 import { larkBaseAdapter, larkSheetAdapter, gwsSheetAdapter } from './remote-links.js';
 import { bqAdapter } from './bq.js';
+import { mysqlAdapter } from './mysql.js';
+import { clickhouseAdapter } from './clickhouse.js';
 
 /** 按需装配声明（CLI 名 / 检查命令 / 安装引导）——零依赖源 = []（设计 §8：未装项只给命令与链接，绝不静默安装）。 */
 export interface Prereq {
@@ -31,6 +33,8 @@ const REGISTRY: Partial<Record<SourceKind, DataAdapter>> = {
   sqlite: sqliteAdapter,
   pg: pgAdapter,
   bq: bqAdapter,
+  mysql: mysqlAdapter,
+  clickhouse: clickhouseAdapter,
   'lark-base': larkBaseAdapter,
   'lark-sheet': larkSheetAdapter,
   'gws-sheet': gwsSheetAdapter,
@@ -39,7 +43,7 @@ const REGISTRY: Partial<Record<SourceKind, DataAdapter>> = {
 export function getAdapter(kind: SourceKind): DataAdapter {
   const a = REGISTRY[kind];
   if (!a) {
-    throw new DataVoiceError('not-supported', '源类型 ' + kind + ' 暂未实现（支持 demo/local/sqlite/pg/bq/lark-base/lark-sheet/gws-sheet）');
+    throw new DataVoiceError('not-supported', '源类型 ' + kind + ' 暂未实现（支持 demo/local/sqlite/pg/mysql/clickhouse/bq/lark-base/lark-sheet/gws-sheet）');
   }
   return a;
 }

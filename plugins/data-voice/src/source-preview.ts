@@ -31,7 +31,7 @@ export function candidatePreviewKey(kind: string, params: Record<string, unknown
 
 const TYPE_LABEL: Record<string, string> = {
   local: "本地文件 / 文件夹", sqlite: "SQLite 数据库", pg: "PostgreSQL 数据库",
-  "lark-sheet": "飞书电子表格", "lark-base": "飞书多维表格", "gws-sheet": "Google 表格", bq: "BigQuery 数据仓库", demo: "示例数据",
+  "lark-sheet": "飞书电子表格", "lark-base": "飞书多维表格", "gws-sheet": "Google 表格", bq: "BigQuery 数据仓库", mysql: "MySQL / MariaDB 数据库", clickhouse: "ClickHouse 数据库", demo: "示例数据",
 };
 
 export async function buildCandidatePreview(kind: SourceKind, params: Record<string, string>): Promise<CandidatePreview> {

@@ -73,13 +73,22 @@ async function readAllProfiles(store: DataVoiceStore, tenant: string, sources: S
   return out;
 }
 
+export function sanitizeParamsForSnapshot(params: Record<string, unknown> = {}): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(params || {})) {
+    if (/^(password|passwd|pwd|client_secret|secret|token_secret)$/i.test(k)) continue;
+    out[k] = String(v);
+  }
+  return out;
+}
+
 export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, dbCandidates: DbCandidate[] = [], linkResolution: LinkResolution | null = null, feishuSetup: FeishuSetupState | null = null, probeErrors: Record<string, { message: string; code?: string; at: string }> = {}, candidatePreview: CandidatePreview | null = null, credentials: CredentialSnapshot | null = null): Promise<DataVoiceIndexSnapshot> {
   const sources = await store.listSources();
   const tables = await readAllProfiles(store, tenant, sources);
   return {
     schema: 1,
     generatedAt: new Date().toISOString(),
-    dbCandidates,
+    dbCandidates: (dbCandidates || []).map((c) => ({ ...c, params: sanitizeParamsForSnapshot(c.params as Record<string, unknown>) })),
     linkResolution,
     feishuSetup,
     probeErrors,
@@ -87,7 +96,7 @@ export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, 
     credentials,
     sources: sources.map((s) => ({
       id: s.id, name: s.name, kind: s.kind, visibility: s.visibility, owner: s.owner,
-      params: s.params ?? {},
+      params: sanitizeParamsForSnapshot(s.params as Record<string, unknown>),
       // 面板首次保存自然迁移需要完整 SourceConfig 字段（合并进 config.sources）
       createdAt: s.createdAt ?? "",
       ...(s.lastProbe !== undefined ? { lastProbe: s.lastProbe } : {}),

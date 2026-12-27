@@ -10,12 +10,14 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { queryPg } from './adapters/pg.js';
+import { mysqlAdapter } from './adapters/mysql.js';
+import { clickhouseAdapter } from './adapters/clickhouse.js';
 
 const execFileP = promisify(execFile);
 
 export interface DbCandidate {
   id: string;
-  kind: 'sqlite' | 'pg';
+  kind: 'sqlite' | 'pg' | 'mysql' | 'clickhouse';
   name: string;
   sub: string;
   params: Record<string, string>;

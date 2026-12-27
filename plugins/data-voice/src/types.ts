@@ -4,7 +4,7 @@
 // schema 快照只是上下文缓存（不做自动监听/刷新）。
 
 export type Visibility = 'personal' | 'shared';
-export type SourceKind = 'demo' | 'local' | 'sqlite' | 'pg' | 'bq' | 'lark-base' | 'lark-sheet' | 'gws-sheet';
+export type SourceKind = 'demo' | 'local' | 'sqlite' | 'pg' | 'mysql' | 'clickhouse' | 'bq' | 'lark-base' | 'lark-sheet' | 'gws-sheet';
 
 /** 表标签（一期 = 登记值字符串；key=value 结构化形式后续版本，设计 §16.3）。 */
 export type TableTag = string;

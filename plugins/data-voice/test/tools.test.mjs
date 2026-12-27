@@ -108,8 +108,8 @@ test("probes: demo/local/sqlite 探针（存在可读 → ok；缺失 → !ok + 
     assert.equal(p3.ok, true);
     const p4 = await probeSource(cfg("sql", "sqlite", { dbPath: path.join(d, "gone.sqlite") }));
     assert.equal(p4.ok, false);
-    // 云源一期未实现
-    const p5 = await probeSource(cfg("bq", "bq", {}));
+    // 不可达服务器端口探针应快速返回失败
+    const p5 = await probeSource(cfg("my-bad", "mysql", { host: "127.0.0.1", port: "1", database: "none" }));
     assert.equal(p5.ok, false);
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
