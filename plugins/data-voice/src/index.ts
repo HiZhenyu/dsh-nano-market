@@ -20,6 +20,7 @@ import { createFeishuSetup, type FeishuSetupState } from "./feishu-setup.js";
 import { buildCandidatePreview, type CandidatePreview } from "./source-preview.js";
 import { createCredentialController, type CredentialSnapshot } from "./credential-controller.js";
 import { configureCredentials } from "./credentials.js";
+import { expandDataSourceInMessages } from "./ref-context.js";
 
 // configEditor：源注册表写回宿主配置的必经服务（未声明 inject 则 ctx.configEditor 为 undefined）
 export const inject = ["tools", "workspaceRegistry", "configEditor"];
@@ -191,12 +192,10 @@ export function apply(ctx: any, config: any = {}) {
     return next;
   };
 const DATA_VOICE_PROMPT_GUIDE = [
-  "<data_source> 标签是用户通过「数说」数据源插件 @ 引用的结构化数据对象（不是文件路径，不要用 read/bash 去读取 ref 属性字符串）。",
-  "- 标签正文中已经直接给出了该数据对象的数据类型（kind）、连接目标、表清单/列名与取数建议，请直接使用这些信息，无需再调 list_sources 反查、无需 find/ls 满盘找文件、无需运行 --help 探索 CLI。",
-  "- 首选查询工具是 datavoice_query（只读安全、自动处理底层连接与密码）：",
-  "  · 看真实数据样本：datavoice_query({ sourceId, limit }) —— 一次调用即返回该源全部相关表的真实行样本；已拿过一次整源样本后不要再按 tableId 逐表重复拉样本；",
-  "  · 统计/筛选/跨表 JOIN（多个维度时首选批量 queries 一次提交，避免拆成十几次查询刷屏）：datavoice_query({ sourceId, queries: [{ name: '维度名', sql: 'SELECT ...' }] }) —— 一次工具调用返回全部统计结果表；单条统计也可用 datavoice_query({ sourceId, sql: 'SELECT ...' })；均在插件隔离内存库执行，不修改源数据，表名含点号或特殊字符时用双引号包裹，表名以返回的 sqlNames 为准。",
-  "- 只有极少数 datavoice_query 报错的情况，才考虑标签中给出的底层命令行建议（如 lark-cli、bq）；且同一问题不要反复写临时脚本到 /tmp。",
+  "<data_source> 或 @名称 的数据源引用（数说插件）：当用户消息引用了数据源时，插件会在发送给你的上下文里自动附带该源的 <referenced-data-sources> 真实数据快照（含数据类型、表名、字段和真实样本行）。",
+  "- 若上下文中已有 <referenced-data-sources> 真实数据快照，请直接基于其中的数据进行分析回答，不要再调用工具重复拉取同样的样本！",
+  "- 只有当用户需要精确全量统计（样本行数少于全表行数）、跨表复杂 JOIN 明细或特定行筛选时，才调用只读工具 datavoice_query（返回结构固定为 results 数组，每项含 label/columns/rows/rowCount/error）。多维度统计用 queries 数组一次提交多条 SELECT。",
+  "- 禁止使用 bash/find 去搜数据源底层文件路径、禁止运行 --help 摸索 lark-cli 等命令行，禁止为分析小表写 /tmp 脚本。",
 ].join("\n");
   const toolDisposer = registerDataVoiceTools(ctx, { store, tenant: plain.activeTenant, sync });
 
@@ -397,6 +396,22 @@ const DATA_VOICE_PROMPT_GUIDE = [
   const initTimer = setTimeout(() => { void runDiscovery(true); }, 1000);
   const bootProbeTimer = setTimeout(() => { void runAutoProbe(); }, 2400);
   const unsubs: Array<() => void> = [];
+  // 对齐官方 @session 的 agent/pre-step 机制：模型每一步前由插件后端自动展开用户消息中的 <data_source> 引用并预读真实数据上下文
+  try {
+    if (typeof ctx.on === "function") {
+      const offPre = ctx.on("agent/pre-step", async (_payload: any, next: any) => {
+        const decision = await next();
+        if (!decision || decision.kind === "reject" || !Array.isArray(decision.messages)) return decision;
+        try {
+          const expanded = await expandDataSourceInMessages(decision.messages, store);
+          return { ...decision, messages: expanded };
+        } catch {
+          return decision;
+        }
+      }, { prepend: true });
+      if (typeof offPre === "function") unsubs.push(offPre as () => void);
+    }
+  } catch { }
   if (typeof ctx.on === 'function') {
     for (const ev of ['settings/document-updated', 'internal/commit']) {
       try {
@@ -463,3 +478,6 @@ const DATA_VOICE_PROMPT_GUIDE = [
 }
 
 export { assertReadOnlySql, querySourceData } from "./query-tool.js";
+
+export { expandDataSourceInMessages, buildDataSourceContextText, extractDataSourceRefs } from "./ref-context.js";
+export { toLossless } from "./query-tool.js";

@@ -34,6 +34,21 @@ function ident(name: string): string {
   return '"' + name.split('"').join('""') + '"';
 }
 
+/** 原生下推只读 SQL 查询（readOnly: true 原库连接，不采样截断，结果全部转为 lossless JSON 值）。 */
+export function runSqliteReadOnlyQuery(cfg: SourceConfig, sql: string, maxRows = 500): Array<Record<string, unknown>> {
+  const clean = String(sql || '').trim().replace(/;+$/, '');
+  return withDb(cfg, (db) => {
+    const rows = db.prepare(clean).all() as Array<Record<string, unknown>>;
+    return rows.slice(0, maxRows).map((r) => {
+      const o: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(r)) {
+        o[k] = typeof v === 'bigint' ? Number(v) : (v === undefined ? null : v);
+      }
+      return o;
+    });
+  });
+}
+
 /** 每次调用开→关一个只读连接（无共享状态；只读打开绝不建库/写库）。 */
 function withDb<T>(cfg: SourceConfig, fn: (db: DatabaseSync) => T): T {
   let db: DatabaseSync;

@@ -2659,6 +2659,18 @@ const mysqlAdapter = {
 		});
 	}
 };
+/** 原生下推只读 SQL（会话强制 READ ONLY，结果转 lossless JSON）。 */
+async function runMysqlReadOnlyQuery(cfg, sql, maxRows = 500) {
+	const clean = String(sql || "").trim().replace(/;+$/, "");
+	return withMysqlConn(cfg, async (conn) => {
+		const [rows] = await conn.query(clean);
+		return (Array.isArray(rows) ? rows.slice(0, maxRows) : []).map((r) => {
+			const o = {};
+			for (const [k, v] of Object.entries(r)) o[k] = v instanceof Date ? v.toISOString().slice(0, 19).replace("T", " ") : v === void 0 || typeof v === "bigint" ? v === void 0 ? null : Number(v) : v;
+			return o;
+		});
+	});
+}
 // src/adapters/bq.ts
 const execFileP$3 = promisify(execFile);
 function safeIdent(s, label) {
@@ -3718,6 +3730,17 @@ function checkTableId(tableId) {
 function ident(name) {
 	return "\"" + name.split("\"").join("\"\"") + "\"";
 }
+/** 原生下推只读 SQL 查询（readOnly: true 原库连接，不采样截断，结果全部转为 lossless JSON 值）。 */
+function runSqliteReadOnlyQuery(cfg, sql, maxRows = 500) {
+	const clean = String(sql || "").trim().replace(/;+$/, "");
+	return withDb(cfg, (db) => {
+		return db.prepare(clean).all().slice(0, maxRows).map((r) => {
+			const o = {};
+			for (const [k, v] of Object.entries(r)) o[k] = typeof v === "bigint" ? Number(v) : v === void 0 ? null : v;
+			return o;
+		});
+	});
+}
 /** 每次调用开→关一个只读连接（无共享状态；只读打开绝不建库/写库）。 */
 function withDb(cfg, fn) {
 	let db;
@@ -3798,7 +3821,6 @@ function getAdapter(kind) {
 }
 // src/query-tool.ts
 const FORBIDDEN_SQL = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|MERGE|GRANT|REVOKE|COPY)\b/i;
-/** 严格只读 SQL 校验：仅允许单条 SELECT/WITH，剥离字符串字面量后拒绝多语句分号逃逸与写/管理关键字。 */
 function assertReadOnlySql(input) {
 	let s = String(input || "").trim();
 	while (s.endsWith(";")) s = s.slice(0, -1).trim();
@@ -3824,6 +3846,26 @@ function assertReadOnlySql(input) {
 	if (FORBIDDEN_SQL.test(stripped)) throw new DataVoiceError("bad-sql", "检测到非只读 SQL 关键字（仅允许 SELECT/WITH 查询）");
 	return s;
 }
+/** 深度清洗为无损 JSON 值：undefined/NaN/Infinity→null，bigint→number，Date→字符串，循环引用→字符串，确保宿主桥接绝不报 not lossless JSON。 */
+function toLossless(v, depth = 0, seen = /* @__PURE__ */ new WeakSet()) {
+	if (v === void 0 || v === null) return null;
+	if (typeof v === "number") return Number.isFinite(v) ? v : null;
+	if (typeof v === "boolean" || typeof v === "string") return v;
+	if (typeof v === "bigint") return Number(v);
+	if (v instanceof Date) return v.toISOString();
+	if (typeof v !== "object") return String(v);
+	if (seen.has(v)) return "[Circular]";
+	seen.add(v);
+	if (Array.isArray(v)) {
+		const arr = depth < 10 ? v.map((x) => toLossless(x, depth + 1, seen)) : [];
+		seen.delete(v);
+		return arr;
+	}
+	const o = {};
+	if (depth < 10) for (const [k, val] of Object.entries(v)) o[k] = toLossless(val, depth + 1, seen);
+	seen.delete(v);
+	return o;
+}
 function qIdent(name) {
 	return "\"" + String(name).split("\"").join("\"\"") + "\"";
 }
@@ -3831,6 +3873,7 @@ function toSqlValue(v) {
 	if (v === null || v === void 0) return null;
 	if (typeof v === "number") return Number.isFinite(v) ? v : null;
 	if (typeof v === "boolean") return v ? 1 : 0;
+	if (typeof v === "bigint") return Number(v);
 	const s = String(v);
 	if (/^-?\d+(\.\d+)?$/.test(s) && s.length < 18) {
 		const n = Number(s);
@@ -3841,207 +3884,181 @@ function toSqlValue(v) {
 async function resolveSource(store, sourceId) {
 	const all = await store.listSources();
 	const found = all.find((s) => s.id === sourceId) || all.find((s) => s.name === sourceId);
-	if (!found) throw new DataVoiceError("not-found", "未找到数据源 '" + sourceId + "'，可先调 datavoice_list_sources 查看当前可用源");
+	if (!found) throw new DataVoiceError("not-found", "未找到数据源 '" + sourceId + "'，可用 datavoice_list_sources 查看当前可用源");
 	return found;
+}
+function isNativeSqlKind(kind) {
+	return kind === "sqlite" || kind === "pg" || kind === "mysql";
+}
+async function execNativeReadOnlySql(cfg, sql, limit) {
+	const wrapped = "SELECT * FROM (" + assertReadOnlySql(sql) + ") AS _dv_sub LIMIT " + Math.max(1, Math.min(1e3, limit));
+	if (cfg.kind === "sqlite") return {
+		rows: runSqliteReadOnlyQuery(cfg, wrapped, limit + 1).slice(0, limit),
+		scope: "full"
+	};
+	if (cfg.kind === "mysql") return {
+		rows: (await runMysqlReadOnlyQuery(cfg, wrapped, limit + 1)).slice(0, limit),
+		scope: "full"
+	};
+	if (cfg.kind === "pg") return {
+		rows: parseCsv(await runPsql(pgConnOf(cfg), wrapped, true, 3e4)).slice(0, limit).map((r) => toLossless(r)),
+		scope: "full"
+	};
+	throw new Error("kind " + cfg.kind + " 不支持原生 SQL 下推");
 }
 async function querySourceData(deps, args) {
 	const sourceId = String(args?.sourceId || "").trim();
-	if (!sourceId) throw new DataVoiceError("bad-params", "sourceId 必填（取自 @ 引用标签中的 sourceId 属性）");
+	if (!sourceId) throw new DataVoiceError("bad-params", "sourceId 必填（取自 @ 引用标签的 sourceId 属性）");
 	const cfg = await resolveSource(deps.store, sourceId);
 	const adapter = getAdapter(cfg.kind);
 	const limit = Math.max(1, Math.min(500, Math.trunc(Number(args?.limit) || 50)));
-	let targetIds = [];
-	if (Array.isArray(args?.tables) && args.tables.length) targetIds = args.tables.map(String).map((s) => s.trim()).filter(Boolean);
-	else if (args?.tableId && String(args.tableId).trim()) targetIds = [String(args.tableId).trim()];
-	const hasBatch = Array.isArray(args?.queries) && args.queries.length > 0;
-	const hasSql = hasBatch || !!(args?.sql && String(args.sql).trim());
-	if (!targetIds.length) targetIds = (await adapter.listTables(cfg)).slice(0, hasSql ? 10 : 6).map((r) => r.tableId);
-	if (!hasSql) {
-		const perLimit = Math.min(limit, 150);
-		const groupedSamples = [];
-		const tablesLoaded = [];
-		for (const tid of targetIds.slice(0, 8)) try {
-			const rs = await adapter.sampleRows(cfg, tid, perLimit);
-			const cols = Array.from(new Set(rs.flatMap((r) => Object.keys(r || {})))).slice(0, 30);
-			const clean = rs.slice(0, perLimit).map((r) => {
-				const o = {};
-				for (const c of cols) o[c] = r[c];
-				return o;
-			});
-			groupedSamples.push({
+	const sqlTasks = [];
+	if (Array.isArray(args?.queries) && args.queries.length) args.queries.slice(0, 20).forEach((q, i) => {
+		sqlTasks.push({
+			label: String(q && (q.name || q.title) || "查询" + (i + 1)),
+			sql: String(q && q.sql || "")
+		});
+	});
+	else if (args?.sql && String(args.sql).trim()) sqlTasks.push({
+		label: "查询结果",
+		sql: String(args.sql)
+	});
+	if (!sqlTasks.length) {
+		let targetIds = [];
+		if (Array.isArray(args?.tables) && args.tables.length) targetIds = args.tables.map(String).map((s) => s.trim()).filter(Boolean);
+		else if (args?.tableId && String(args.tableId).trim()) targetIds = [String(args.tableId).trim()];
+		if (!targetIds.length) targetIds = (await adapter.listTables(cfg)).slice(0, 8).map((r) => r.tableId);
+		const results = [];
+		for (const tid of targetIds.slice(0, 10)) try {
+			const cleanRows = (await adapter.sampleRows(cfg, tid, limit)).map((r) => toLossless(r));
+			const cols = Array.from(new Set(cleanRows.flatMap((r) => Object.keys(r)))).slice(0, 30);
+			results.push({
+				label: tid,
 				table: tid,
 				columns: cols,
-				rows: clean
-			});
-			tablesLoaded.push({
-				table: tid,
-				sqlNames: [tid],
-				loadedRows: clean.length,
-				columns: cols
+				rows: cleanRows,
+				rowCount: cleanRows.length,
+				scope: cleanRows.length >= limit ? "sample" : "full"
 			});
 		} catch (e) {
-			groupedSamples.push({
+			results.push({
+				label: tid,
 				table: tid,
-				columns: ["error"],
-				rows: [{ error: String(e?.message || e).slice(0, 200) }]
-			});
-			tablesLoaded.push({
-				table: tid,
-				sqlNames: [tid],
-				loadedRows: 0,
-				columns: []
+				columns: [],
+				rows: [],
+				rowCount: 0,
+				scope: "sample",
+				error: String(e?.message || e).slice(0, 200)
 			});
 		}
-		if (groupedSamples.length === 1) return {
-			mode: "sample",
+		return toLossless({
 			sourceId: cfg.id,
 			sourceName: cfg.name,
 			kind: cfg.kind,
-			tablesLoaded,
-			columns: groupedSamples[0].columns,
-			rows: groupedSamples[0].rows,
-			rowCount: groupedSamples[0].rows.length
-		};
-		return {
-			mode: "sample",
-			sourceId: cfg.id,
-			sourceName: cfg.name,
-			kind: cfg.kind,
-			tablesLoaded,
-			rows: [],
-			groupedSamples
-		};
+			results
+		});
 	}
-	const sql = hasBatch ? "SELECT 1" : assertReadOnlySql(args.sql);
+	if (isNativeSqlKind(cfg.kind)) {
+		const results = [];
+		for (const t of sqlTasks) try {
+			const { rows } = await execNativeReadOnlySql(cfg, t.sql, limit);
+			const cleanRows = rows.map((r) => toLossless(r));
+			results.push({
+				label: t.label,
+				columns: cleanRows.length ? Object.keys(cleanRows[0]).slice(0, 30) : [],
+				rows: cleanRows,
+				rowCount: cleanRows.length,
+				scope: "full"
+			});
+		} catch (e) {
+			results.push({
+				label: t.label,
+				columns: [],
+				rows: [],
+				rowCount: 0,
+				scope: "full",
+				error: String(e?.message || e).slice(0, 240)
+			});
+		}
+		return toLossless({
+			sourceId: cfg.id,
+			sourceName: cfg.name,
+			kind: cfg.kind,
+			results
+		});
+	}
 	const db = new DatabaseSync(":memory:");
 	try {
-		const usedNames = /* @__PURE__ */ new Set();
-		const tablesLoaded = [];
+		let targetIds = [];
+		if (Array.isArray(args?.tables) && args.tables.length) targetIds = args.tables.map(String);
+		else if (args?.tableId && String(args.tableId).trim()) targetIds = [String(args.tableId).trim()];
+		if (!targetIds.length) targetIds = (await adapter.listTables(cfg)).slice(0, 12).map((r) => r.tableId);
 		const maxScan = Math.max(200, Math.min(5e3, Math.trunc(Number(args?.maxRows) || 2e3)));
-		for (const tid of targetIds.slice(0, 12)) {
-			const rows = await adapter.sampleRows(cfg, tid, maxScan);
-			const cols = Array.from(new Set(rows.flatMap((r) => Object.keys(r || {})))).slice(0, 40);
-			if (!cols.length) {
-				try {
-					db.exec("CREATE TABLE " + qIdent(tid) + " (__empty TEXT)");
-					usedNames.add(tid);
-					tablesLoaded.push({
-						table: tid,
-						sqlNames: [tid],
-						loadedRows: 0,
-						columns: []
-					});
-				} catch {}
-				continue;
+		const used = /* @__PURE__ */ new Set();
+		const loadedNotes = [];
+		for (const tid of targetIds) try {
+			const rs = await adapter.sampleRows(cfg, tid, maxScan);
+			const cols = Array.from(new Set(rs.flatMap((r) => Object.keys(r || {})))).slice(0, 40);
+			const shortName = tid.includes(".") ? tid.split(".").pop() : tid;
+			const pName = !used.has(shortName) ? shortName : !used.has(tid) ? tid : "t_" + used.size;
+			db.exec("CREATE TABLE " + qIdent(pName) + " (" + (cols.length ? cols.map((c) => qIdent(c)).join(", ") : "__empty TEXT") + ")");
+			used.add(pName);
+			if (cols.length) {
+				const stmt = db.prepare("INSERT INTO " + qIdent(pName) + " VALUES (" + cols.map(() => "?").join(",") + ")");
+				for (const r of rs) stmt.run(...cols.map((c) => toSqlValue(r[c])));
 			}
-			const shortPart = tid.includes(".") ? tid.split(".").pop() : tid;
-			const primaryName = !usedNames.has(shortPart) ? shortPart : !usedNames.has(tid) ? tid : "t_" + usedNames.size;
-			db.exec("CREATE TABLE " + qIdent(primaryName) + " (" + cols.map((c) => qIdent(c)).join(", ") + ")");
-			usedNames.add(primaryName);
-			const stmt = db.prepare("INSERT INTO " + qIdent(primaryName) + " VALUES (" + cols.map(() => "?").join(",") + ")");
-			for (const r of rows) stmt.run(...cols.map((c) => toSqlValue(r[c])));
-			const names = [primaryName];
-			if (tid !== primaryName && !usedNames.has(tid)) try {
-				db.exec("CREATE VIEW " + qIdent(tid) + " AS SELECT * FROM " + qIdent(primaryName));
-				usedNames.add(tid);
-				names.push(tid);
+			if (tid !== pName && !used.has(tid)) try {
+				db.exec("CREATE VIEW " + qIdent(tid) + " AS SELECT * FROM " + qIdent(pName));
+				used.add(tid);
 			} catch {}
-			tablesLoaded.push({
-				table: tid,
-				sqlNames: names,
-				loadedRows: rows.length,
-				columns: cols
+			loadedNotes.push(tid + "→" + pName + "(" + rows_len(rs) + "行, 列:" + cols.slice(0, 10).join("/") + ")");
+		} catch (e) {
+			loadedNotes.push(tid + " 载入失败: " + String(e.message).slice(0, 80));
+		}
+		const results = [];
+		for (const t of sqlTasks) try {
+			const clean = assertReadOnlySql(t.sql);
+			const cleanRows = db.prepare("SELECT * FROM (" + clean + ") LIMIT " + limit).all().map((r) => toLossless(r));
+			results.push({
+				label: t.label,
+				columns: cleanRows.length ? Object.keys(cleanRows[0]).slice(0, 30) : [],
+				rows: cleanRows,
+				rowCount: cleanRows.length,
+				scope: "sample"
+			});
+		} catch (e) {
+			results.push({
+				label: t.label,
+				columns: [],
+				rows: [],
+				rowCount: 0,
+				scope: "sample",
+				error: String(e?.message || e).slice(0, 180)
 			});
 		}
-		if (hasBatch) {
-			const batchResults = [];
-			const list = args.queries.slice(0, 20);
-			for (let i = 0; i < list.length; i++) {
-				const item = list[i] || {};
-				const label = String(item.name || item.title || "查询" + (i + 1));
-				try {
-					const q = assertReadOnlySql(item.sql);
-					const rawRows = db.prepare("SELECT * FROM (" + q + ") LIMIT " + limit).all();
-					const cols = rawRows.length ? Object.keys(rawRows[0]) : [];
-					const cleanRows = rawRows.map((r) => {
-						const o = {};
-						for (const k of cols) {
-							const v = r[k];
-							o[k] = typeof v === "bigint" ? Number(v) : v;
-						}
-						return o;
-					});
-					batchResults.push({
-						name: label,
-						columns: cols,
-						rows: cleanRows,
-						rowCount: cleanRows.length
-					});
-				} catch (e) {
-					batchResults.push({
-						name: label,
-						columns: [],
-						rows: [],
-						rowCount: 0,
-						error: String(e?.message || e).slice(0, 180)
-					});
-				}
-			}
-			return {
-				mode: "sql",
-				sourceId: cfg.id,
-				sourceName: cfg.name,
-				kind: cfg.kind,
-				tablesLoaded,
-				rows: [],
-				batchResults
-			};
-		}
-		const wrapped = "SELECT * FROM (" + sql + ") LIMIT " + limit;
-		let outRows = [];
-		try {
-			outRows = db.prepare(wrapped).all();
-		} catch (e) {
-			return {
-				mode: "sql",
-				sourceId: cfg.id,
-				sourceName: cfg.name,
-				kind: cfg.kind,
-				tablesLoaded,
-				error: "SQL 执行报错: " + String(e.message).slice(0, 200) + "（请对照上方 tablesLoaded 的 sqlNames 与 columns 调整表名/列名后重试）"
-			};
-		}
-		const cols = outRows.length ? Object.keys(outRows[0]) : [];
-		const cleanRows = outRows.map((r) => {
-			const o = {};
-			for (const k of cols) {
-				const v = r[k];
-				o[k] = typeof v === "bigint" ? Number(v) : v;
-			}
-			return o;
-		});
-		return {
-			mode: "sql",
+		return toLossless({
 			sourceId: cfg.id,
 			sourceName: cfg.name,
 			kind: cfg.kind,
-			tablesLoaded,
-			columns: cols,
-			rows: cleanRows,
-			rowCount: cleanRows.length,
-			truncated: cleanRows.length >= limit
-		};
+			results: results.map((r) => ({
+				...r,
+				scope: "sample"
+			}))
+		});
 	} finally {
 		try {
 			db.close();
 		} catch {}
 	}
 }
+function rows_len(r) {
+	return Array.isArray(r) ? r.length : 0;
+}
 function mdEscape(v) {
 	if (v === null || v === void 0) return "NULL";
 	return (typeof v === "object" ? JSON.stringify(v) : String(v)).split("|").join("\\|").split("\n").join(" ").slice(0, 120);
 }
-function renderTable(rows, colsHint) {
+function renderMdTable(rows, colsHint) {
 	const cols = colsHint && colsHint.length ? colsHint : Array.from(new Set(rows.flatMap((r) => Object.keys(r || {})))).slice(0, 12);
 	if (!cols.length || !rows.length) return "（无数据行）";
 	return [
@@ -4053,17 +4070,17 @@ function renderTable(rows, colsHint) {
 function makeQueryTool(deps) {
 	return {
 		name: "datavoice_query",
-		description: "直接读取 data-voice 数据源的真实数据行或执行只读 SQL 分析（首选取数工具）。当用户 @ 了数据源/表或询问某源数据时首选它，无需先调 list_tables/read_profile，不要用 bash 搜文件或猜命令行。不传 sql/queries 返回各表真实样本行（一次已含全部表样本，无需再按 tableId 重复拉）；做多个维度统计时优先用 queries 数组一次提交多条只读 SELECT（一次工具调用返回全部统计结果，避免拆成十几次查询刷屏）；也可用单条 sql（支持跨表 JOIN/GROUP BY）。密码凭据由插件自动处理。",
+		description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计（补充工具；被 @ 的数据源初始样本已由插件自动附在上下文中，通常无需先调本工具，仅在需要更多数据或精确统计时使用）。返回结果结构固定为 results 数组，每项含 { label, columns, rows, rowCount, scope, error? }。SQL 模式支持 sqlite/pg/mysql 原生只读下推（全量精确）及其它源的隔离内存库跨表 JOIN/GROUP BY。",
 		parameters: {
 			type: "object",
 			properties: {
 				sourceId: {
 					type: "string",
-					description: "数据源 id（取自 @ 引用标签的 sourceId 属性，如 demo、desktop-samples）"
+					description: "数据源 id（取自 @ 引用标签的 sourceId 属性）"
 				},
 				tableId: {
 					type: "string",
-					description: "可选：指定单张表的 tableId"
+					description: "可选：指定单张表拉取数据行（不传则拉该源多张表的行）"
 				},
 				tables: {
 					type: "array",
@@ -4072,34 +4089,28 @@ function makeQueryTool(deps) {
 				},
 				sql: {
 					type: "string",
-					description: "可选：单条只读 SELECT/WITH SQL（支持跨表 JOIN、GROUP BY 聚合；含点号或特殊字符的表名/列名用双引号包裹，参考返回中的 sqlNames 与 columns）"
+					description: "可选：单条只读 SELECT/WITH SQL"
 				},
 				queries: {
 					type: "array",
 					items: {
 						type: "object",
 						properties: {
-							name: {
-								type: "string",
-								description: "统计项名称，如 大区成交额"
-							},
-							sql: {
-								type: "string",
-								description: "只读 SELECT/WITH SQL"
-							}
+							name: { type: "string" },
+							sql: { type: "string" }
 						},
 						required: ["sql"],
 						additionalProperties: false
 					},
-					description: "可选（多维统计首选）：一次提交多条只读 SELECT（最多 20 条），在同一份全量载入内存表上执行并一次返回所有结果表，避免发起十几次单独工具调用"
+					description: "可选：批量只读 SELECT 列表（最多 20 条），一次调用返回全部统计结果到 results 数组"
 				},
 				limit: {
 					type: "number",
-					description: "可选：返回行数上限，默认 50，最大 500"
+					description: "可选：每个结果集返回的最大行数，默认 50，最大 500"
 				},
 				maxRows: {
 					type: "number",
-					description: "可选：SQL 模式下每张表载入内存参与计算的行数上限，默认 2000，最大 5000"
+					description: "可选：非 SQL 源在内存计算时每表载入的最大样本行数（默认 2000）"
 				}
 			},
 			required: ["sourceId"],
@@ -4108,42 +4119,28 @@ function makeQueryTool(deps) {
 		output: {
 			schema: {
 				type: "object",
-				properties: {},
-				additionalProperties: true
+				properties: {
+					sourceId: { type: "string" },
+					sourceName: { type: "string" },
+					kind: { type: "string" },
+					results: { type: "array" }
+				},
+				required: [
+					"sourceId",
+					"sourceName",
+					"kind",
+					"results"
+				]
 			},
 			render: (_args, value) => {
 				const v = value;
 				const lines = ["数据源: " + v.sourceName + "（id=" + v.sourceId + "，类型=" + v.kind + "）"];
-				if (v.mode === "sql") {
-					if (v.tablesLoaded && v.tablesLoaded.length) {
-						lines.push("已载入可查询表（SQL 中用 sqlNames 引用）：");
-						for (const t of v.tablesLoaded) lines.push("- 原表 " + t.table + " → sqlNames=" + JSON.stringify(t.sqlNames) + "，已载入 " + t.loadedRows + " 行，列=" + t.columns.slice(0, 16).join(", "));
-					}
-					if (v.batchResults) for (const b of v.batchResults) {
-						lines.push("");
-						lines.push("### 统计项: " + b.name + (b.error ? "（执行失败: " + b.error + "）" : "（" + b.rowCount + " 行）"));
-						if (!b.error) lines.push(renderTable(b.rows, b.columns));
-					}
-					else if (v.error) {
-						lines.push("");
-						lines.push("执行未成功：" + v.error);
-					} else {
-						lines.push("");
-						lines.push("查询结果：返回 " + (v.rowCount ?? 0) + " 行" + (v.truncated ? "（已达返回上限，可加 LIMIT 或过滤条件缩小）" : "") + "：");
-						lines.push(renderTable(v.rows || [], v.columns));
-					}
-				} else {
-					const gs = v.groupedSamples;
-					if (gs && gs.length > 1) for (const g of gs) {
-						lines.push("");
-						lines.push("### 表: " + g.table + "（" + g.rows.length + " 行样本，列: " + g.columns.join(", ") + "）");
-						lines.push(renderTable(g.rows, g.columns));
-					}
-					else {
-						const t0 = (v.tablesLoaded || [])[0];
-						lines.push("表 " + (t0?.table || "") + " 的真实样本（列：" + (t0?.columns || []).slice(0, 20).join(", ") + "），共 " + (v.rows?.length || 0) + " 行：");
-						lines.push(renderTable(v.rows || [], v.columns));
-					}
+				const list = Array.isArray(v.results) ? v.results : [];
+				lines.push("共 " + list.length + " 个结果块（结构：results[] 数组，每项含 label / columns / rows / rowCount / error）：");
+				for (const item of list) {
+					lines.push("");
+					lines.push("### " + item.label + (item.error ? "（执行失败: " + item.error + "）" : "（" + item.rowCount + " 行" + (item.scope === "sample" ? "，样本/限量" : "") + "）"));
+					if (!item.error) lines.push(renderMdTable(item.rows || [], item.columns));
 				}
 				return [{
 					type: "text",
@@ -4152,10 +4149,10 @@ function makeQueryTool(deps) {
 			}
 		},
 		async execute(args) {
-			return querySourceData({
+			return toLossless(await querySourceData({
 				store: deps.store,
 				tenant: deps.tenant
-			}, args || {});
+			}, args || {}));
 		}
 	};
 }
@@ -6174,6 +6171,208 @@ function createCredentialController(deps) {
 		dispose
 	};
 }
+// src/ref-context.ts
+function attrOf(head, key) {
+	const m = head.match(new RegExp(key + "=\"([^\"]*)\""));
+	return m ? m[1].split("&quot;").join("\"").split("&amp;").join("&").split("&lt;").join("<").split("&gt;").join(">") : "";
+}
+/** 提取文本中的 <data_source .../> 引用；cleanText 把标签替换为普通可读的 @名称（后续 step 不再重复展开，跟官方 session-reference 同理）。 */
+function extractDataSourceRefs(text) {
+	const s = String(text || "");
+	if (!s.includes("<data_source")) return {
+		cleanText: s,
+		refs: []
+	};
+	const refs = [];
+	let out = "";
+	let pos = 0;
+	while (pos < s.length) {
+		const idx = s.indexOf("<data_source ", pos);
+		if (idx < 0) {
+			out += s.slice(pos);
+			break;
+		}
+		out += s.slice(pos, idx);
+		const gt = s.indexOf(">", idx);
+		if (gt < 0) {
+			out += s.slice(idx);
+			break;
+		}
+		let end = gt + 1;
+		if (s[gt - 1] !== "/") {
+			const ci = s.indexOf("</data_source>", gt);
+			end = ci >= 0 ? ci + 14 : gt + 1;
+		}
+		const head = s.slice(idx, gt + 1);
+		const sid = attrOf(head, "sourceId") || attrOf(head, "ref").replace(/^src:/, "");
+		const tid = attrOf(head, "tableId");
+		const label = attrOf(head, "label") || sid;
+		if (sid) {
+			refs.push({
+				sourceId: sid,
+				...tid ? { tableId: tid } : {},
+				label
+			});
+			out += "@" + label;
+		} else out += s.slice(idx, end);
+		pos = end;
+	}
+	return {
+		cleanText: out,
+		refs
+	};
+}
+function mdCell(v) {
+	if (v === null || v === void 0) return "";
+	return (typeof v === "object" ? JSON.stringify(toLossless(v)) : String(v)).split("|").join("\\|").split("\n").join(" ").replace(/\s+/g, " ").slice(0, 80);
+}
+function formatRowsTable(rows) {
+	if (!rows.length) return "（该表暂无数据行）";
+	const cols = Array.from(new Set(rows.flatMap((r) => Object.keys(r)))).slice(0, 20);
+	return [
+		"| " + cols.map(mdCell).join(" | ") + " |",
+		"| " + cols.map(() => "---").join(" | ") + " |",
+		...rows.map((r) => "| " + cols.map((c) => mdCell(r[c])).join(" | ") + " |")
+	].join("\n");
+}
+function targetSummary(cfg) {
+	const p = cfg.params || {};
+	if (cfg.kind === "local") return "本地路径: " + String(p.rootPath || "");
+	if (cfg.kind === "sqlite") return "SQLite 文件: " + String(p.dbPath || "");
+	if (cfg.kind === "pg" || cfg.kind === "mysql" || cfg.kind === "clickhouse") return "服务器: " + String(p.host || "127.0.0.1") + ":" + String(p.port || "") + (p.database ? "/" + p.database : "");
+	if (cfg.kind === "bq") return "GCP 项目: " + String(p.projectId || "") + (p.dataset ? "，数据集: " + p.dataset : "");
+	if (p.url) return "在线链接: " + String(p.url);
+	return "";
+}
+const KIND_CN = {
+	demo: "内置示例数据（CSV）",
+	local: "本地文件/文件夹（CSV/Excel/TSV/JSON）",
+	sqlite: "SQLite 数据库",
+	pg: "PostgreSQL 数据库",
+	mysql: "MySQL/MariaDB 数据库",
+	clickhouse: "ClickHouse 数据库",
+	bq: "BigQuery 云数仓",
+	"lark-sheet": "飞书在线电子表格",
+	"lark-base": "飞书多维表格",
+	"gws-sheet": "Google 在线表格"
+};
+/** 由插件后端预读引用源的真实数据样本，生成紧跟用户消息之后的上下文文本（不含任何密码字段）。 */
+async function buildDataSourceContextText(store, refs) {
+	const all = await store.listSources();
+	const uniq = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const r of refs) {
+		const k = r.sourceId + "::" + (r.tableId || "");
+		if (seen.has(k) || uniq.length >= 3) continue;
+		seen.add(k);
+		uniq.push(r);
+	}
+	const blocks = [];
+	for (const r of uniq) {
+		const cfg = all.find((s) => s.id === r.sourceId) || all.find((s) => s.name === r.sourceId);
+		if (!cfg) {
+			blocks.push("## 数据源 " + r.sourceId + "：未在注册表中找到");
+			continue;
+		}
+		const adapter = getAdapter(cfg.kind);
+		const lines = [];
+		lines.push("## 数据源：" + cfg.name + "（sourceId=" + cfg.id + "）");
+		lines.push("类型: " + (KIND_CN[cfg.kind] || cfg.kind) + "（kind=" + cfg.kind + "）" + (targetSummary(cfg) ? "；" + targetSummary(cfg) : ""));
+		try {
+			if (r.tableId) {
+				const rows = await adapter.sampleRows(cfg, r.tableId, 80);
+				const cols = Array.from(new Set(rows.flatMap((x) => Object.keys(x || {}))));
+				lines.push("目标表: " + r.tableId + "（列: " + cols.join(", ") + "）");
+				lines.push("以下是插件预读取的真实数据（最多 80 行，返回 " + rows.length + " 行）：");
+				lines.push(formatRowsTable(rows.slice(0, 80)));
+			} else {
+				const refsList = await adapter.listTables(cfg);
+				lines.push("共 " + refsList.length + " 张表。");
+				const show = refsList.slice(0, 8);
+				for (const t of show) try {
+					const rows = await adapter.sampleRows(cfg, t.tableId, 15);
+					const cols = Array.from(new Set(rows.flatMap((x) => Object.keys(x || {}))));
+					lines.push("");
+					lines.push("### 表 " + t.tableId + "（列: " + cols.join(", ") + "；以下为真实样本 " + rows.length + " 行）");
+					lines.push(formatRowsTable(rows.slice(0, 15)));
+				} catch (e) {
+					lines.push("表 " + t.tableId + " 读取样本失败: " + String(e.message).slice(0, 120));
+				}
+				if (refsList.length > 8) {
+					lines.push("");
+					lines.push("其余表名: " + refsList.slice(8, 30).map((t) => t.tableId).join(", ") + (refsList.length > 30 ? " 等" : ""));
+				}
+			}
+		} catch (e) {
+			lines.push("预读数据时遇到错误（可尝试后续用 datavoice_query 查询）: " + String(e.message).slice(0, 200));
+		}
+		lines.push("");
+		lines.push("提示: 以上真实样本与字段信息已由数说插件直接读取附在上下文中，你可以直接基于这些数据进行分析汇报，无需再调用工具重复拉取样本。仅当需要全量精确统计（样本行数少于全表行数时）或跨表 JOIN 明细计算时，才调用一次只读工具 datavoice_query({ sourceId: \"" + cfg.id + "\", sql 或 queries })（返回结构固定为 results 数组）。");
+		blocks.push(lines.join("\n"));
+	}
+	if (!blocks.length) return "";
+	return [
+		"## 用户引用的数据源内容快照（数说插件预读取，只读）",
+		"",
+		"以下是用户通过 @ 引用的数据源实际数据快照，可信来源为数说插件只读适配器：",
+		"",
+		"<referenced-data-sources>",
+		"",
+		...blocks,
+		"",
+		"</referenced-data-sources>"
+	].join("\n");
+}
+/** 官方 session-reference 同构的 pre-step 消息展开：替换原消息中的标签为 @名称，并紧跟附加上下文 user 消息（只处理 source.kind==='user'，不重复注入）。 */
+async function expandDataSourceInMessages(messages, store) {
+	if (!Array.isArray(messages) || !messages.length) return messages;
+	const out = [];
+	for (const m of messages) {
+		if (!m || !m.source || m.source.kind !== "user" || !Array.isArray(m.content)) {
+			out.push(m);
+			continue;
+		}
+		let anyRef = false;
+		const pendingRefs = [];
+		const newContent = m.content.map((blk) => {
+			if (!blk || blk.type !== "text" || typeof blk.text !== "string" || !blk.text.includes("<data_source")) return blk;
+			const parsed = extractDataSourceRefs(blk.text);
+			if (parsed.refs.length) {
+				anyRef = true;
+				for (const r of parsed.refs) pendingRefs.push(r);
+				return {
+					...blk,
+					text: parsed.cleanText
+				};
+			}
+			return blk;
+		});
+		if (!anyRef) {
+			out.push(m);
+			continue;
+		}
+		out.push({
+			...m,
+			content: newContent
+		});
+		try {
+			const ctxText = await buildDataSourceContextText(store, pendingRefs);
+			if (ctxText) out.push({
+				id: globalThis.crypto && typeof globalThis.crypto.randomUUID === "function" ? globalThis.crypto.randomUUID() : "dv-" + Date.now() + "-" + Math.random().toString(16).slice(2),
+				role: "user",
+				source: {
+					kind: "plugin:data-voice",
+					form: "recall"
+				},
+				content: [{
+					type: "text",
+					text: ctxText
+				}]
+			});
+		} catch {}
+	}
+	return out;
+}
 // src/index.ts
 const inject = [
 	"tools",
@@ -6298,12 +6497,10 @@ function apply(ctx, config = {}) {
 		return next;
 	};
 	const DATA_VOICE_PROMPT_GUIDE = [
-		"<data_source> 标签是用户通过「数说」数据源插件 @ 引用的结构化数据对象（不是文件路径，不要用 read/bash 去读取 ref 属性字符串）。",
-		"- 标签正文中已经直接给出了该数据对象的数据类型（kind）、连接目标、表清单/列名与取数建议，请直接使用这些信息，无需再调 list_sources 反查、无需 find/ls 满盘找文件、无需运行 --help 探索 CLI。",
-		"- 首选查询工具是 datavoice_query（只读安全、自动处理底层连接与密码）：",
-		"  · 看真实数据样本：datavoice_query({ sourceId, limit }) —— 一次调用即返回该源全部相关表的真实行样本；已拿过一次整源样本后不要再按 tableId 逐表重复拉样本；",
-		"  · 统计/筛选/跨表 JOIN（多个维度时首选批量 queries 一次提交，避免拆成十几次查询刷屏）：datavoice_query({ sourceId, queries: [{ name: '维度名', sql: 'SELECT ...' }] }) —— 一次工具调用返回全部统计结果表；单条统计也可用 datavoice_query({ sourceId, sql: 'SELECT ...' })；均在插件隔离内存库执行，不修改源数据，表名含点号或特殊字符时用双引号包裹，表名以返回的 sqlNames 为准。",
-		"- 只有极少数 datavoice_query 报错的情况，才考虑标签中给出的底层命令行建议（如 lark-cli、bq）；且同一问题不要反复写临时脚本到 /tmp。"
+		"<data_source> 或 @名称 的数据源引用（数说插件）：当用户消息引用了数据源时，插件会在发送给你的上下文里自动附带该源的 <referenced-data-sources> 真实数据快照（含数据类型、表名、字段和真实样本行）。",
+		"- 若上下文中已有 <referenced-data-sources> 真实数据快照，请直接基于其中的数据进行分析回答，不要再调用工具重复拉取同样的样本！",
+		"- 只有当用户需要精确全量统计（样本行数少于全表行数）、跨表复杂 JOIN 明细或特定行筛选时，才调用只读工具 datavoice_query（返回结构固定为 results 数组，每项含 label/columns/rows/rowCount/error）。多维度统计用 queries 数组一次提交多条 SELECT。",
+		"- 禁止使用 bash/find 去搜数据源底层文件路径、禁止运行 --help 摸索 lark-cli 等命令行，禁止为分析小表写 /tmp 脚本。"
 	].join("\n");
 	const toolDisposer = registerDataVoiceTools(ctx, {
 		store,
@@ -6561,6 +6758,24 @@ function apply(ctx, config = {}) {
 		runAutoProbe();
 	}, 2400);
 	const unsubs = [];
+	try {
+		if (typeof ctx.on === "function") {
+			const offPre = ctx.on("agent/pre-step", async (_payload, next) => {
+				const decision = await next();
+				if (!decision || decision.kind === "reject" || !Array.isArray(decision.messages)) return decision;
+				try {
+					const expanded = await expandDataSourceInMessages(decision.messages, store);
+					return {
+						...decision,
+						messages: expanded
+					};
+				} catch {
+					return decision;
+				}
+			}, { prepend: true });
+			if (typeof offPre === "function") unsubs.push(offPre);
+		}
+	} catch {}
 	if (typeof ctx.on === "function") for (const ev of ["settings/document-updated", "internal/commit"]) try {
 		const off = ctx.on(ev, (...args) => {
 			if (ev === "settings/document-updated" && args[0] !== void 0 && String(args[0]) !== "data-voice") return;
@@ -6641,4 +6856,4 @@ function apply(ctx, config = {}) {
 		} catch {}
 	};
 }
-export { Config, DataVoiceError, DataVoiceStore, apply, assertReadOnlySql, buildCandidatePreview, buildIndexSnapshot, candidatePreviewKey, configureCredentials, createCredentialController, createDataVoiceTools, createFeishuSetup, curlJson, demoAdapter, discoverCredentials, discoverLocalDatabases, ensureLocalPgCluster, extractByKeyPath, extractFeishuFromObj, extractGoogleFromObj, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseDotenvText, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, querySourceData, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveGoogleAuth, resolveLarkLink, resolveLinkInfo, sanitizeParamsForSnapshot, sanitizePreviewRows, setPreview, sqliteAdapter };
+export { Config, DataVoiceError, DataVoiceStore, apply, assertReadOnlySql, buildCandidatePreview, buildDataSourceContextText, buildIndexSnapshot, candidatePreviewKey, configureCredentials, createCredentialController, createDataVoiceTools, createFeishuSetup, curlJson, demoAdapter, discoverCredentials, discoverLocalDatabases, ensureLocalPgCluster, expandDataSourceInMessages, extractByKeyPath, extractDataSourceRefs, extractFeishuFromObj, extractGoogleFromObj, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, gwsSheetAdapter, inject, larkBaseAdapter, larkSheetAdapter, localAdapter, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, parseDataLink, parseDotenvText, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, querySourceData, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveGoogleAuth, resolveLarkLink, resolveLinkInfo, sanitizeParamsForSnapshot, sanitizePreviewRows, setPreview, sqliteAdapter, toLossless };

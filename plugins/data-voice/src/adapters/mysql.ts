@@ -141,4 +141,20 @@ export const mysqlAdapter: DataAdapter = {
   },
 };
 
+/** 原生下推只读 SQL（会话强制 READ ONLY，结果转 lossless JSON）。 */
+export async function runMysqlReadOnlyQuery(cfg: SourceConfig, sql: string, maxRows = 500): Promise<Array<Record<string, unknown>>> {
+  const clean = String(sql || '').trim().replace(/;+$/, '');
+  return withMysqlConn(cfg, async (conn) => {
+    const [rows] = await conn.query(clean);
+    const arr: any[] = Array.isArray(rows) ? rows.slice(0, maxRows) : [];
+    return arr.map((r) => {
+      const o: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(r as object)) {
+        o[k] = v instanceof Date ? v.toISOString().slice(0, 19).replace('T', ' ') : (v === undefined || typeof v === 'bigint' ? (v === undefined ? null : Number(v)) : v);
+      }
+      return o;
+    });
+  });
+}
+
 export default mysqlAdapter;

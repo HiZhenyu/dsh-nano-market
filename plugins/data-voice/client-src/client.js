@@ -1905,66 +1905,26 @@ function createDataVoiceSource(ctx) {
         return dvRefToClip(ref);
       },
       async serialize(ref) {
-        const idx = await getIndex().catch(() => ({ sources: [], tables: [] }));
+        const idx = await getIndex().catch(() => ({ sources: [] }));
         const sources = Array.isArray(idx.sources) ? idx.sources : [];
-        const allTables = Array.isArray(idx.tables) ? idx.tables : [];
-        const esc = (s) => String(s == null ? "" : s).split("&").join("&amp;").split(String.fromCharCode(34)).join("&quot;").split("<").join("&lt;").split(">").join("&gt;");
-        const kindDesc = (k) => ({
-          demo: "内置示例数据（CSV 表）", local: "本地文件或文件夹（CSV/Excel/TSV/JSON）", sqlite: "SQLite 本地数据库", pg: "PostgreSQL 数据库",
-          mysql: "MySQL/MariaDB 数据库", clickhouse: "ClickHouse 数据库", bq: "BigQuery 云数据仓库",
-          "lark-sheet": "飞书在线电子表格", "lark-base": "飞书多维表格", "gws-sheet": "Google 在线表格",
-        })[k] || (k || "数据源");
-        const targetDesc = (s) => {
-          const p = (s && s.params) || {};
-          if (s.kind === "local") return "本地路径: " + String(p.rootPath || "");
-          if (s.kind === "sqlite") return "数据库文件: " + String(p.dbPath || "");
-          if (s.kind === "pg" || s.kind === "mysql" || s.kind === "clickhouse") return "服务器: " + String(p.host || "127.0.0.1") + ":" + String(p.port || "") + (p.database ? "，库名: " + p.database : "") + (p.user ? "，用户: " + p.user : "");
-          if (s.kind === "bq") return "GCP 项目: " + String(p.projectId || "") + (p.dataset ? "，数据集: " + p.dataset : "");
-          if (p.url) return "在线链接: " + String(p.url);
-          return "";
-        };
-        const colNames = (t) => (Array.isArray(t.columns) ? t.columns.map((c) => (typeof c === "string" ? c : (c && c.name) || "")).filter(Boolean) : []);
-        const guideFor = (sid, tid) => {
-          if (tid) {
-            return "取数方式（请直接照做，控制工具调用次数，不要用 bash/find 找文件、不要用 --help 查命令行、不要写临时脚本）：直接调用一次工具 datavoice_query({ sourceId: \"" + sid + "\", tableId: \"" + tid.replace(/"/g, "") + "\", limit: 80 }) 读取该表真实数据行；若需多维度聚合统计，用一次 datavoice_query({ sourceId: \"" + sid + "\", queries: [{ name: \"统计维度\", sql: \"SELECT ...\" }] }) 一次返回全部统计结果（表名参考返回里的 sqlNames）。不要为同一批数据反复分开发起十几次单独查询。";
-          }
-          return "取数方式（请直接照做，全程控制在 1~3 次工具调用内完成，不要用 bash/find 找底层文件、不要用 --help 学命令行、不要写临时脚本）：第 1 步调用一次 datavoice_query({ sourceId: \"" + sid + "\" }) 即可一次拿到各表真实数据样本（不要再用 tableId 逐表重复拉样本）；第 2 步做统计洞察时用一次 datavoice_query({ sourceId: \"" + sid + "\", queries: [{ name: \"维度1\", sql: \"SELECT ...\" }, { name: \"维度2\", sql: \"SELECT ...\" }] }) 一次性批量执行多个只读 SELECT/GROUP BY/JOIN（在插件隔离内存库执行，最多 20 条），拿到结果后直接撰写分析，不要再拆成十几次单条查询。";
-        };
+        const esc = (s) => String(s == null ? "" : s).split("&").join("&amp;").split(String.fromCharCode(34)).join("&quot;");
         if (typeof ref === "string" && ref.startsWith("tbl:")) {
           const r = ref.slice(4); const i = r.indexOf(":");
           const src = i > 0 ? r.slice(0, i) : r; const tbl = i > 0 ? r.slice(i + 1) : "";
-          const s = sources.find((x) => x.id === src) || { id: src, name: src, kind: "unknown", params: {} };
+          const s = sources.find((x) => x.id === src);
           const label = src + "." + tbl;
-          const tObj = allTables.find((t) => t.sourceId === src && t.tableId === tbl);
-          const cols = tObj ? colNames(tObj).slice(0, 20) : [];
-          const body = [
-            "数据类型: " + kindDesc(s.kind) + "（kind=" + s.kind + "）",
-            "数据源: " + (s.name || s.id) + "（sourceId=" + src + "）" + (targetDesc(s) ? "；" + targetDesc(s) : ""),
-            "目标表: " + tbl + (tObj && tObj.displayName && tObj.displayName !== tbl ? "（" + tObj.displayName + "）" : "") + (cols.length ? "，字段: " + cols.join(", ") : ""),
-            guideFor(src, tbl),
-          ].join(String.fromCharCode(10));
-          return "<data_source ref=\"src:" + esc(src) + "\" kind=\"" + esc(s.kind) + "\" label=\"" + esc(label) + "\" appearance=\"file\" sourceId=\"" + esc(src) + "\" tableId=\"" + esc(tbl) + "\">" + body + "</data_source>";
+          return "<data_source ref=\"src:" + esc(src) + "\" kind=\"" + esc((s && s.kind) || "") + "\" label=\"" + esc(label) + "\" appearance=\"file\" sourceId=\"" + esc(src) + "\" tableId=\"" + esc(tbl) + "\"/>";
         }
         if (typeof ref === "string" && ref.startsWith("src:")) {
           const src = ref.slice(4);
-          const s = sources.find((x) => x.id === src) || { id: src, name: src, kind: "unknown", params: {} };
-          const label = (s && s.name) || src;
-          const tList = allTables.filter((t) => t.sourceId === src);
-          const tSummary = tList.slice(0, 15).map((t) => {
-            const cn = colNames(t).slice(0, 8);
-            return t.tableId + (cn.length ? "(" + cn.join("/") + (colNames(t).length > 8 ? "等" : "") + ")" : "");
-          });
-          const body = [
-            "数据类型: " + kindDesc(s.kind) + "（kind=" + s.kind + "）",
-            "数据源: " + label + "（sourceId=" + src + "）" + (targetDesc(s) ? "；" + targetDesc(s) : ""),
-            tList.length ? ("包含 " + tList.length + " 张表：" + tSummary.join("、") + (tList.length > 15 ? " 等" : "")) : "包含多张数据表（具体表名调用 datavoice_query 会自动发现）",
-            guideFor(src, ""),
-          ].join(String.fromCharCode(10));
-          return "<data_source ref=\"src:" + esc(src) + "\" kind=\"" + esc(s.kind) + "\" label=\"" + esc(label) + "\" appearance=\"folder\" sourceId=\"" + esc(src) + "\">" + body + "</data_source>";
+          const s = sources.find((x) => x.id === src);
+          const label = (s && (s.name || s.id)) || src;
+          return "<data_source ref=\"src:" + esc(src) + "\" kind=\"" + esc((s && s.kind) || "") + "\" label=\"" + esc(label) + "\" appearance=\"folder\" sourceId=\"" + esc(src) + "\"/>";
         }
         return String(ref || "");
       },
-    },    openReference() { return false; },
+    },
+    openReference() { return false; },
   };
 }
 
