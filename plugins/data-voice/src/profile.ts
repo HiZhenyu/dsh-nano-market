@@ -1,27 +1,24 @@
 // 数据档案（Data Profile）领域模型与纯函数规则引擎（不含 IO，存储与发号由 DataVoiceStore 串行锁统一执行）。
-// 命名与格式已定稿：中文「数据档案」，英文 Data Profile；落盘纯 JSON，AI 只传参、仅代码写盘。
+// 定稿：中文「数据档案」；源级「数据源档案」、表级「数据档案」；落盘纯 JSON，AI 只传参、仅代码写盘。
+// 规则模型：单一规则列表（每条含 rules_id 编号 + rules_name 规则名称 + kind 规则类型(可自定义) + content + 可选 sql/cases），
+// 不按固定桶强制切分——规则类型支持用户/AI 自定义任意名称（如「业务规则」「A 规则」「财务口径」）。
 import { randomUUID } from 'node:crypto';
 import { DataVoiceError, type ColumnSchema } from './types.js';
 import { assertReadOnlySql } from './sql-util.js';
 
 export type ProfileScope = 'source' | 'table';
 export type RuleOrigin = 'engineer' | 'business';
-export type RuleBucket = 'ask_users' | 'business_rules' | 'metrics' | 'enum_scenarios' | 'join_rules' | 'example_sql';
+/** 兼容早期草稿 bucket 类型的重命名（不再用于固定分桶展示）。 */
+export type RuleBucket = string;
 
-export const RULE_BUCKETS: readonly RuleBucket[] = [
-  'ask_users', 'business_rules', 'metrics', 'enum_scenarios', 'join_rules', 'example_sql',
+/** 推荐的规则类型名（仅作提示候选，用户可输入任意自定义类型名如「A 规则」）。 */
+export const SUGGESTED_RULE_KINDS: readonly string[] = [
+  '业务规则', '计算公式', '枚举场景', '反问规则', '连表规则', '示例 SQL',
 ];
 
-export const RULE_BUCKET_LABEL: Record<RuleBucket, string> = {
-  ask_users: '反问用户规则（提问前需要向用户澄清的口径）',
-  business_rules: '业务与书写规则（必须遵守的过滤、业务约束或格式规范）',
-  metrics: '指标计算公式（怎么算、分子分母、需加什么过滤与聚合）',
-  enum_scenarios: '枚举值使用场景（什么场景该用哪一组枚举值子集）',
-  join_rules: '连表规则（用什么关联键、大小写处理、等值或大于小于区间比较符）',
-  example_sql: '典型示例 SQL（含维度、指标、枚举与谓词条件的经典查询，非简单聚合）',
-};
 
-export const RULE_BUCKET_SHORT: Record<RuleBucket, string> = {
+/** 旧草稿英文桶名 → 推荐类型中文名（仅用于一次性平滑迁移，不作为限制）。 */
+const LEGACY_BUCKET_KIND_MAP: Record<string, string> = {
   ask_users: '反问规则',
   business_rules: '业务规则',
   metrics: '计算公式',
@@ -29,6 +26,13 @@ export const RULE_BUCKET_SHORT: Record<RuleBucket, string> = {
   join_rules: '连表规则',
   example_sql: '示例 SQL',
 };
+
+export function normalizeRuleKind(kind: unknown): string {
+  const s = String(kind ?? '').trim();
+  if (!s) return '业务规则';
+  if (LEGACY_BUCKET_KIND_MAP[s]) return LEGACY_BUCKET_KIND_MAP[s];
+  return s;
+}
 
 export interface ProfileOverview {
   summary: string;
@@ -46,6 +50,7 @@ export interface EnumCase {
 export interface RuleEntry {
   rules_id: number;
   rules_name: string;
+  kind: string;
   content: string;
   origin: RuleOrigin;
   sql?: string;
@@ -57,9 +62,10 @@ export type ProposalAction = 'add_rule' | 'update_rule' | 'update_overview';
 export interface PendingProposal {
   pending_id: string;
   action: ProposalAction;
-  bucket?: RuleBucket;
+  bucket?: string; // 兼容旧字段（值为 kind）
   target_id?: number;
   rules_name?: string;
+  kind?: string;
   content?: string;
   origin: RuleOrigin;
   sql?: string;
@@ -78,7 +84,7 @@ export interface DataProfile {
   updatedAt: string;
   overview: ProfileOverview;
   overview_status: 'ready' | 'draft';
-  rules: Record<RuleBucket, RuleEntry[]>;
+  rules: RuleEntry[];
   pending: PendingProposal[];
   tags: string[];
   schemaSnapshot?: ColumnSchema;
@@ -88,11 +94,10 @@ export interface DataProfile {
   note?: string;
 }
 
-export type CategoryCheck = 'must_write' | 'not_allowed' | 'not_now';
-
 export interface ProposalInput {
   action?: ProposalAction;
   bucket?: string;
+  kind?: string;
   target_id?: number;
   rules_name?: string;
   content?: string;
@@ -138,22 +143,16 @@ function cleanKeywords(v: unknown): string[] {
   return out;
 }
 
-export function isRuleBucket(v: unknown): v is RuleBucket {
-  return typeof v === 'string' && (RULE_BUCKETS as readonly string[]).includes(v);
+function cleanRuleKind(input: Record<string, unknown>, fallbackKind?: string): string {
+  const raw = input.kind !== undefined && input.kind !== '' ? input.kind : (input.bucket !== undefined && input.bucket !== '' ? input.bucket : fallbackKind);
+  const s = normalizeRuleKind(raw);
+  if (s.length > 24) bad('规则类型 kind 过长（最多 24 个字符，可自定义如「业务规则」「A 规则」）');
+  return s;
 }
 
-function cleanOrigin(v: unknown): RuleOrigin {
-  if (v === undefined || v === null || v === '') return 'business';
-  if (v !== 'engineer' && v !== 'business') bad('规则来源 origin 只能是 engineer（数据工程师规范）或 business（业务使用经验）');
-  return v;
-}
-
-/** 校验并规范化概述字段（patch=true 时允许只传部分字段，合并 current 后校验完整必填）。 */
 export function cleanOverview(input: unknown, current?: ProfileOverview, patch = false): ProfileOverview {
   if (!isPlainObj(input)) bad('概述 overview 必须是 JSON 对象');
-  const base: ProfileOverview = current
-    ? { ...current }
-    : { summary: '', when_to_use: '', keywords: [] };
+  const base: ProfileOverview = current ? { ...current } : { summary: '', when_to_use: '', keywords: [] };
   const merged: Record<string, unknown> = { ...base };
   for (const k of ['summary', 'when_to_use', 'when_not_to_use', 'grain', 'keywords']) {
     if (Object.prototype.hasOwnProperty.call(input, k)) merged[k] = input[k];
@@ -171,29 +170,30 @@ export function cleanOverview(input: unknown, current?: ProfileOverview, patch =
   return out;
 }
 
-/** 校验并规范化单条规则载荷；严格按桶裁剪字段（其他桶绝不携带 sql/cases）。 */
-export function cleanRulePayload(bucket: string, input: unknown): Omit<RuleEntry, 'rules_id'> {
-  if (!isRuleBucket(bucket)) bad('规则分类桶 bucket 非法: ' + String(bucket) + '（可选：' + RULE_BUCKETS.join(', ') + '）');
+/** 通用规则载荷校验：rules_name + content 必填，kind 支持任意自定义类型，sql / cases 为可选附加结构（sql 强制只读）。 */
+export function cleanRulePayload(bucketHint: unknown, input: unknown, fallbackKind?: string): Omit<RuleEntry, 'rules_id'> {
   if (!isPlainObj(input)) bad('规则内容必须是 JSON 对象');
-  const label = RULE_BUCKET_SHORT[bucket as RuleBucket];
-  const rules_name = reqStr(input.rules_name, 'rules_name', 60, label + '名称');
-  const content = reqStr(input.content, 'content', 3000, label + '规则说明');
-  const origin = cleanOrigin(input.origin);
-  if (bucket === 'example_sql') {
-    const rawSql = reqStr(input.sql, 'sql', 4000, '示例 SQL');
-    const sql = assertReadOnlySql(rawSql);
-    if (!/\b(WHERE|GROUP BY|JOIN)\b/i.test(sql)) {
-      bad('示例 SQL 不能是简单聚合或裸 SELECT，必须包含典型过滤条件（WHERE）、维度分组（GROUP BY）或关联（JOIN）之一');
-    }
-    return { rules_name, content, origin, sql };
+  const rules_name = reqStr(input.rules_name, 'rules_name', 60, '规则名称');
+  const content = reqStr(input.content, 'content', 4000, '规则内容');
+  const fb = fallbackKind || (bucketHint !== undefined && bucketHint !== '' ? String(bucketHint) : undefined);
+  const kind = cleanRuleKind(input as Record<string, unknown>, fb);
+  const origin = input.origin === undefined || input.origin === null || input.origin === '' ? 'business' : (input.origin === 'engineer' || input.origin === 'business' ? input.origin : bad('origin 只能是 engineer 或 business'));
+  const out: Omit<RuleEntry, 'rules_id'> = { rules_name, kind, content, origin };
+
+  if (input.sql !== undefined && input.sql !== null && String(input.sql).trim() !== '') {
+    out.sql = assertReadOnlySql(String(input.sql).trim());
+  } else if (kind === '示例 SQL') {
+    bad('示例 SQL 类型的规则必须提供只读 SQL 代码（sql 字段），且不能是简单裸 COUNT(*)');
   }
-  if (bucket === 'enum_scenarios') {
-    if (!Array.isArray(input.cases) || input.cases.length === 0) bad('枚举值使用场景桶必须提供非空 cases 数组（[{ scene, values }]）');
-    if (input.cases.length > 20) bad('单条枚举场景的 cases 最多 20 组');
-    const cases: EnumCase[] = input.cases.map((c, i) => {
-      if (!isPlainObj(c)) bad('cases[' + i + '] 必须是对象 { scene, values }');
-      const scene = reqStr(c.scene, 'scene', 120, 'cases[' + i + '].scene 场景');
-      if (!Array.isArray(c.values) || c.values.length === 0) bad('cases[' + i + '].values 枚举子集必须是非空字符串数组');
+  if (out.sql && !/\b(WHERE|GROUP BY|JOIN)\b/i.test(out.sql)) {
+    bad('示例 SQL 需包含典型条件（WHERE / GROUP BY / JOIN 之一），不能只是无过滤的简单查询');
+  }
+
+  if (Array.isArray(input.cases) && input.cases.length > 0) {
+    out.cases = input.cases.slice(0, 20).map((c, i) => {
+      if (!isPlainObj(c)) bad('cases[' + i + '] 需为 { scene, values }');
+      const scene = reqStr(c.scene, 'scene', 120, '枚举场景');
+      if (!Array.isArray(c.values) || c.values.length === 0) bad('cases[' + i + '].values 枚举子集不能为空');
       const values: string[] = [];
       for (const v of c.values) {
         const vs = reqStr(String(v ?? ''), 'values', 80, '枚举值');
@@ -201,13 +201,10 @@ export function cleanRulePayload(bucket: string, input: unknown): Omit<RuleEntry
       }
       return { scene, values };
     });
-    return { rules_name, content, origin, cases };
+  } else if (kind === '枚举场景') {
+    bad('枚举场景类型的规则建议附带结构化 cases（[{ scene: "场景", values: ["枚举值"] }]）以明确各场景枚举子集');
   }
-  return { rules_name, content, origin };
-}
-
-export function emptyBuckets(): Record<RuleBucket, RuleEntry[]> {
-  return { ask_users: [], business_rules: [], metrics: [], enum_scenarios: [], join_rules: [], example_sql: [] };
+  return out;
 }
 
 export function createDraftProfile(init: {
@@ -216,11 +213,6 @@ export function createDraftProfile(init: {
 }): DataProfile {
   const now = init.now || new Date().toISOString();
   const tname = init.scope === 'table' ? String(init.tableName || '') : init.sourceId;
-  const overview: ProfileOverview = {
-    summary: String(init.displayName || tname),
-    when_to_use: '（待完善：自动建档草稿，请补充该表/源适合回答什么业务问题）',
-    keywords: [],
-  };
   const p: DataProfile = {
     version: 1,
     scope: init.scope,
@@ -228,9 +220,13 @@ export function createDraftProfile(init: {
     table_source: init.sourceKind,
     source_id: init.sourceId,
     updatedAt: now,
-    overview,
+    overview: {
+      summary: String(init.displayName || tname),
+      when_to_use: '（待完善：自动建档草稿，建议补充该表/源适合回答什么业务问题）',
+      keywords: [],
+    },
     overview_status: 'draft',
-    rules: emptyBuckets(),
+    rules: [],
     pending: [],
     tags: Array.isArray(init.tags) ? init.tags.map(String) : [],
   };
@@ -242,7 +238,6 @@ export function createDraftProfile(init: {
   return p;
 }
 
-/** 从磁盘 JSON 解析并规整为合法 DataProfile（结构损坏抛 bad-profile，由 store 层决定是否报错）。 */
 export function normalizeLoadedProfile(raw: unknown): DataProfile {
   if (!isPlainObj(raw) || raw.version !== 1) bad('数据档案 version 必须为 1 且为 JSON 对象');
   const scope = raw.scope === 'source' ? 'source' : raw.scope === 'table' ? 'table' : bad('scope 必须为 source 或 table');
@@ -250,24 +245,30 @@ export function normalizeLoadedProfile(raw: unknown): DataProfile {
   const table_name = reqStr(raw.table_name, 'table_name', 200, '数据档案');
   const table_source = reqStr(raw.table_source, 'table_source', 60, '数据档案');
   const overview = cleanOverview(raw.overview);
-  const rules = emptyBuckets();
-  if (isPlainObj(raw.rules)) {
-    for (const b of RULE_BUCKETS) {
-      const arr = raw.rules[b];
+  const rules: RuleEntry[] = [];
+
+  if (Array.isArray(raw.rules)) {
+    for (const item of raw.rules) {
+      if (!isPlainObj(item)) continue;
+      const clean = cleanRulePayload(undefined, item);
+      rules.push({ ...clean, rules_id: Number(item.rules_id) });
+    }
+  } else if (isPlainObj(raw.rules)) {
+    // 平滑兼容 0.3.0 早期 6 桶对象格式：展平为数组并映射中文类型名
+    for (const [b, arr] of Object.entries(raw.rules)) {
       if (!Array.isArray(arr)) continue;
       for (const item of arr) {
-        if (!isPlainObj(item) || !Number.isInteger(item.rules_id) || Number(item.rules_id) <= 0) bad('规则 rules_id 必须是正整数');
-        const clean = cleanRulePayload(b, item);
-        rules[b].push({ ...clean, rules_id: Number(item.rules_id) });
+        if (!isPlainObj(item)) continue;
+        const clean = cleanRulePayload(b, item, LEGACY_BUCKET_KIND_MAP[b] || b);
+        rules.push({ ...clean, rules_id: Number(item.rules_id) });
       }
     }
+    rules.sort((a, b) => a.rules_id - b.rules_id);
   }
+
   const p: DataProfile = {
     version: 1,
-    scope,
-    table_name,
-    table_source,
-    source_id,
+    scope, table_name, table_source, source_id,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
     overview,
     overview_status: raw.overview_status === 'ready' ? 'ready' : 'draft',
@@ -283,22 +284,19 @@ export function normalizeLoadedProfile(raw: unknown): DataProfile {
   return p;
 }
 
-export function maxRulesId(p: DataProfile): number {
+function maxRulesId(p: DataProfile): number {
   let m = 0;
-  for (const b of RULE_BUCKETS) {
-    for (const r of p.rules[b] || []) if (Number.isInteger(r.rules_id) && r.rules_id > m) m = r.rules_id;
-  }
+  for (const r of p.rules) if (Number.isInteger(r.rules_id) && r.rules_id > m) m = r.rules_id;
   return m;
 }
 
-export function ruleTargetDescription(p: Pick<PendingProposal, 'action' | 'bucket' | 'target_id'>): string {
-  if (p.action === 'update_overview') return '更新数据档案「概述」字段（第一部分）';
-  const bLabel = isRuleBucket(p.bucket) ? RULE_BUCKET_SHORT[p.bucket] : String(p.bucket || '');
-  if (p.action === 'update_rule') return '修改「' + bLabel + '」桶中已有规则 #' + String(p.target_id) + '（保留原编号）';
-  return '新增到「' + bLabel + '」桶（批准后自动分配新编号）';
+export function ruleTargetDescription(p: Pick<PendingProposal, 'action' | 'kind' | 'bucket' | 'target_id'>): string {
+  if (p.action === 'update_overview') return '更新「概述」部分（什么时候用）';
+  const kind = normalizeRuleKind(p.kind || p.bucket);
+  if (p.action === 'update_rule') return '修改已有规则 #' + String(p.target_id) + '（类型「' + kind + '」，保留原编号）';
+  return '新增规则（类型「' + kind + '」，批准后自动分配新编号）';
 }
 
-/** 三分类 + Schema 校验后生成纯函数结果：非 must_write 直接分流丢弃/暂缓，不写入档案。 */
 export function buildProposal(
   profile: DataProfile,
   input: ProposalInput,
@@ -316,13 +314,13 @@ export function buildProposal(
       throw new DataVoiceError('bad-rule', 'category_check 必填，且只能是 must_write（必须写）/ not_allowed（不能写）/ not_now（不需要现在写）');
     }
   }
-  const rationale = reqStr(input.rationale, 'rationale', 400, '写入理由 rationale（说明为何属于必须长期沉淀的稳定规则）');
+  const rationale = reqStr(input.rationale, 'rationale', 400, '写入理由 rationale');
   const minRationale = opts?.skipCategoryCheck ? 1 : 10;
   if (rationale.length < minRationale) throw new DataVoiceError('bad-rule', '写入理由 rationale 至少 ' + minRationale + ' 个字（AI 提案须说明为什么这条经验值得长期写进数据档案）');
 
   let action: ProposalAction = 'add_rule';
   if (input.action !== undefined) action = input.action;
-  const origin = cleanOrigin(input.origin);
+  const origin = input.origin === 'engineer' ? 'engineer' : 'business';
   const now = opts?.now || new Date().toISOString();
   const pending_id = opts?.id || ('p_' + randomUUID().replace(/-/g, '').slice(0, 10));
   let item: PendingProposal;
@@ -330,31 +328,47 @@ export function buildProposal(
   if (action === 'update_overview') {
     const cleaned = cleanOverview(input.overview, profile.overview, true);
     const partial: Partial<ProfileOverview> = {};
-    const src = input.overview || {};
+    const src = (input.overview || {}) as Record<string, unknown>;
     for (const k of ['summary', 'when_to_use', 'when_not_to_use', 'grain', 'keywords'] as const) {
       if (Object.prototype.hasOwnProperty.call(src, k)) (partial as Record<string, unknown>)[k] = cleaned[k];
     }
+    if (profile.scope === 'source') delete (partial as Record<string, unknown>).grain;
     item = { pending_id, action, origin, overview: partial, rationale, proposedAt: now };
   } else if (action === 'update_rule') {
-    if (!isRuleBucket(input.bucket)) throw new DataVoiceError('bad-rule', 'update_rule 必须指定合法的 bucket');
     const tid = Number(input.target_id);
-    if (!Number.isInteger(tid) || tid <= 0) throw new DataVoiceError('bad-rule', 'update_rule 必须提供要修改的已有规则 target_id（正整数）');
-    const exists = profile.rules[input.bucket].some((r) => r.rules_id === tid);
-    if (!exists) throw new DataVoiceError('not-found', '要修改的规则 #' + tid + ' 在「' + RULE_BUCKET_SHORT[input.bucket] + '」桶中不存在');
-    const clean = cleanRulePayload(input.bucket, input);
-    item = { pending_id, action, bucket: input.bucket, target_id: tid, ...clean, rationale, proposedAt: now };
+    if (!Number.isInteger(tid) || tid <= 0) throw new DataVoiceError('bad-rule', 'update_rule 必须提供要修改的已有规则 target_id');
+    const exists = profile.rules.some((r) => r.rules_id === tid);
+    if (!exists) throw new DataVoiceError('not-found', '要修改的规则 #' + tid + ' 不存在');
+    const prevEntry = profile.rules.find((r) => r.rules_id === tid);
+    const mergedInput = (input.cases === undefined && prevEntry && prevEntry.cases) ? { ...input, cases: prevEntry.cases } : input;
+    const clean = cleanRulePayload(undefined, mergedInput);
+    item = { pending_id, action, ...clean, target_id: tid, rationale, proposedAt: now };
   } else if (action === 'add_rule') {
-    if (!isRuleBucket(input.bucket)) throw new DataVoiceError('bad-rule', 'add_rule 必须指定 bucket，可选值：' + RULE_BUCKETS.join(', '));
-    const clean = cleanRulePayload(input.bucket, input);
-    item = { pending_id, action: 'add_rule', bucket: input.bucket, ...clean, rationale, proposedAt: now };
+    const clean = cleanRulePayload(undefined, input);
+    item = { pending_id, action: 'add_rule', ...clean, rationale, proposedAt: now };
   } else {
     throw new DataVoiceError('bad-rule', 'action 只能是 add_rule / update_rule / update_overview');
   }
+  void origin;
 
   const next: DataProfile = { ...profile, pending: profile.pending.slice() };
-  // 同名同目标未批提案自动合并去重（更新内容与理由，保持队列整洁）
-  const dupIdx = next.pending.findIndex((x) =>
-    x.action === item.action && x.bucket === item.bucket && x.target_id === item.target_id && x.rules_name === item.rules_name);
+  const normName = (n: string) => String(n || '').replace(/[\s_\-·]/g, '').toLowerCase();
+  // 通用后缀词剥离（只剥后缀不剥数字；剩余不同部分若仅由通用词组成才视为同义命名，防止「规则 1」误合并「规则 11」）
+  const stripTail = (s: string) => s.replace(/(规则|口径|计算规则|规则说明|规范|说明)+$/g, '');
+  const isGenericSuffix = (s: string) => /^[\u4e00-\u9fa5]*$/.test(s) && s.length <= 8;
+  const normNew = normName(String(item.rules_name || ''));
+  const dupIdx = next.pending.findIndex((x) => {
+    if (x.action !== item.action || (x.target_id || 0) !== (item.target_id || 0)) return false;
+    if (item.action === 'update_overview') return true;
+    if (x.rules_name === item.rules_name) return true;
+    const nx = normName(String(x.rules_name || ''));
+    const sa = stripTail(normNew);
+    const sb = stripTail(nx);
+    if (sa && sa === sb) return true;
+    if (sa.length >= 4 && sb.startsWith(sa) && isGenericSuffix(sb.slice(sa.length))) return true;
+    if (sb.length >= 4 && sa.startsWith(sb) && isGenericSuffix(sa.slice(sb.length))) return true;
+    return false;
+  });
   if (dupIdx >= 0) {
     item = { ...next.pending[dupIdx], ...item, pending_id: next.pending[dupIdx].pending_id };
     next.pending[dupIdx] = item;
@@ -365,7 +379,6 @@ export function buildProposal(
   return { nextProfile: next, proposal: item };
 }
 
-/** 审批通过（在存储层串行锁内对最新档案调用）：pendingId 或 directInput 二选一，原子分配正式 rules_id。 */
 export function approveProfileChange(
   profile: DataProfile,
   input: { pendingId?: string; direct?: ProposalInput },
@@ -374,7 +387,7 @@ export function approveProfileChange(
   const next: DataProfile = {
     ...profile,
     overview: { ...profile.overview, keywords: profile.overview.keywords.slice() },
-    rules: { ...emptyBuckets(), ...Object.fromEntries(RULE_BUCKETS.map((b) => [b, profile.rules[b].slice()])) } as Record<RuleBucket, RuleEntry[]>,
+    rules: profile.rules.map((r) => ({ ...r })),
     pending: profile.pending.slice(),
   };
   let item: PendingProposal;
@@ -392,34 +405,47 @@ export function approveProfileChange(
     throw new DataVoiceError('bad-rule', '审批需指定 pendingId 或提供直接入库内容');
   }
 
+  // 兼容 pending 中可能存的是旧英文 bucket 名
+  if (item.kind === undefined && item.bucket) item.kind = normalizeRuleKind(item.bucket);
+
   let assignedRulesId: number | undefined;
   if (item.action === 'update_overview' && item.overview) {
-    next.overview = cleanOverview(item.overview, next.overview, true);
+    const prevKws = Array.isArray(next.overview.keywords) ? next.overview.keywords : [];
+    const nextClean = cleanOverview(item.overview, next.overview, true);
+    nextClean.keywords = Array.from(new Set([...prevKws, ...(Array.isArray(nextClean.keywords) ? nextClean.keywords : [])])).slice(0, 16);
+    if (next.scope === 'source') delete nextClean.grain;
+    next.overview = nextClean;
     next.overview_status = 'ready';
-  } else if (item.action === 'add_rule' && item.bucket) {
-    assignedRulesId = maxRulesId(next) + 1;
+  } else if (item.action === 'add_rule') {
+    const entryName = String(item.rules_name);
+    // 防重复入库：若已有同名正式规则则更新原规则内容并保留原编号；否则分配新编号
+    const existIdx = next.rules.findIndex((r) => r.rules_name === entryName);
     const entry: RuleEntry = {
-      rules_id: assignedRulesId,
-      rules_name: String(item.rules_name),
+      rules_id: existIdx >= 0 ? next.rules[existIdx].rules_id : (maxRulesId(next) + 1),
+      rules_name: entryName,
+      kind: normalizeRuleKind(item.kind),
       content: String(item.content),
       origin: item.origin || 'business',
     };
-    if (item.bucket === 'example_sql' && item.sql) entry.sql = item.sql;
-    if (item.bucket === 'enum_scenarios' && item.cases) entry.cases = item.cases.map((c) => ({ scene: c.scene, values: c.values.slice() }));
-    next.rules[item.bucket].push(entry);
-  } else if (item.action === 'update_rule' && item.bucket) {
+    if (item.sql) entry.sql = item.sql;
+    if (item.cases) entry.cases = item.cases.map((c) => ({ scene: c.scene, values: c.values.slice() }));
+    if (existIdx >= 0) { assignedRulesId = entry.rules_id; next.rules[existIdx] = entry; }
+    else { assignedRulesId = entry.rules_id; next.rules.push(entry); }
+    next.rules.sort((a, b) => a.rules_id - b.rules_id);
+  } else if (item.action === 'update_rule') {
     const tid = Number(item.target_id);
-    const idx = next.rules[item.bucket].findIndex((r) => r.rules_id === tid);
-    if (idx < 0) throw new DataVoiceError('not-found', '目标规则 #' + tid + ' 已不存在，无法修改（未改动档案）');
+    const idx = next.rules.findIndex((r) => r.rules_id === tid);
+    if (idx < 0) throw new DataVoiceError('not-found', '目标规则 #' + tid + ' 已不存在，无法修改');
     const entry: RuleEntry = {
       rules_id: tid,
       rules_name: String(item.rules_name),
+      kind: normalizeRuleKind(item.kind),
       content: String(item.content),
       origin: item.origin || 'business',
     };
-    if (item.bucket === 'example_sql' && item.sql) entry.sql = item.sql;
-    if (item.bucket === 'enum_scenarios' && item.cases) entry.cases = item.cases.map((c) => ({ scene: c.scene, values: c.values.slice() }));
-    next.rules[item.bucket][idx] = entry;
+    if (item.sql) entry.sql = item.sql;
+    if (item.cases) entry.cases = item.cases.map((c) => ({ scene: c.scene, values: c.values.slice() }));
+    next.rules[idx] = entry;
   }
   next.updatedAt = now;
   return { nextProfile: next, applied: item, ...(assignedRulesId !== undefined ? { assignedRulesId } : {}) };
@@ -431,13 +457,11 @@ export function rejectProfileChange(profile: DataProfile, pendingId: string, now
   return { ...profile, pending: profile.pending.filter((_, i) => i !== idx), updatedAt: now };
 }
 
-export function removeRuleEntry(profile: DataProfile, bucket: RuleBucket, rulesId: number, now = new Date().toISOString()): DataProfile {
-  if (!isRuleBucket(bucket)) throw new DataVoiceError('bad-profile', 'bucket 非法');
-  if (!profile.rules[bucket].some((r) => r.rules_id === rulesId)) throw new DataVoiceError('not-found', '规则 #' + rulesId + ' 不存在');
-  return { ...profile, rules: { ...profile.rules, [bucket]: profile.rules[bucket].filter((r) => r.rules_id !== rulesId) }, updatedAt: now };
+export function removeRuleEntry(profile: DataProfile, _kindOrBucket: string, rulesId: number, now = new Date().toISOString()): DataProfile {
+  if (!profile.rules.some((r) => r.rules_id === rulesId)) throw new DataVoiceError('not-found', '规则 #' + rulesId + ' 不存在');
+  return { ...profile, rules: profile.rules.filter((r) => r.rules_id !== rulesId), updatedAt: now };
 }
 
-/** schema 探查/刷新只更新 schema 快照与新鲜度，绝不触碰 overview、rules、pending、note。 */
 export function withSchemaSnapshot(profile: DataProfile, schema: ColumnSchema, displayName?: string, access?: string): DataProfile {
   const next: DataProfile = {
     ...profile,
@@ -453,50 +477,84 @@ export function withSchemaSnapshot(profile: DataProfile, schema: ColumnSchema, d
   return next;
 }
 
-/** 实时动态组装概述清单（无独立索引文件，直接从各档案顶层 overview 现场汇总并支持关键词检索打分）。 */
+// ---- 实时动态概述汇总（无独立索引文件；关键词支持中文长词组拆解与回退，源概述永不因过滤清空为 0） ----
+
+function buildKeywordMatchers(keyword: string): Array<{ whole: string; pieces: string[] }> {
+  const raw = String(keyword || '').toLowerCase();
+  const terms = raw.split(/[\s,，、;；/]+/).map((t) => t.trim()).filter(Boolean).slice(0, 12);
+  return terms.map((t) => {
+    if (Array.from(t).length <= 3) return { whole: t, pieces: [t] };
+    const chars = Array.from(t);
+    const pieces: string[] = [];
+    for (let i = 0; i < chars.length - 1; i++) {
+      const bi = chars[i] + chars[i + 1];
+      if (!pieces.includes(bi)) pieces.push(bi);
+    }
+    return { whole: t, pieces };
+  });
+}
+
+function scoreParts(parts: Array<{ text: string; weight: number }>, matchers: Array<{ whole: string; pieces: string[] }>): { score: number; ok: boolean } {
+  if (matchers.length === 0) return { score: 1, ok: true };
+  let total = 0;
+  let okTerms = 0;
+  for (const m of matchers) {
+    if (m.pieces.length === 1) {
+      let hitW = 0;
+      for (const p of parts) if (p.text.toLowerCase().includes(m.whole)) hitW = Math.max(hitW, p.weight);
+      if (hitW > 0) { total += hitW * 4; okTerms++; }
+    } else {
+      let wholeW = 0;
+      for (const p of parts) if (p.text.toLowerCase().includes(m.whole)) wholeW = Math.max(wholeW, p.weight);
+      if (wholeW > 0) { total += wholeW * 6; okTerms++; continue; }
+      let pieceScore = 0;
+      const hitPieces: string[] = [];
+      for (const piece of m.pieces) {
+        let hitW = 0;
+        for (const p of parts) if (p.text.toLowerCase().includes(piece)) hitW = Math.max(hitW, p.weight);
+        if (hitW > 0 && !hitPieces.includes(piece)) { hitPieces.push(piece); pieceScore += hitW; }
+      }
+      if (hitPieces.length >= 2) { total += pieceScore; okTerms++; }
+    }
+  }
+  return { score: total, ok: okTerms >= 1 };
+}
+
 export function buildOverviewCatalog(
   sources: Array<{ profile: DataProfile; sourceName: string }>,
   tables: Array<{ profile: DataProfile; sourceName: string; tableId: string }>,
   keyword?: string,
+  filterSourceId?: string,
+  limitNum?: number,
 ): Record<string, unknown> {
   const kw = String(keyword || '').trim().toLowerCase();
-  const terms = kw ? kw.split(/\s+/).filter(Boolean) : [];
-  const scoreOf = (parts: Array<{ text: string; weight: number }>): number => {
-    if (terms.length === 0) return 1;
-    let s = 0;
-    for (const t of terms) {
-      let hit = false;
-      for (const p of parts) {
-        if (p.text.toLowerCase().includes(t)) { s += p.weight; hit = true; }
-      }
-      if (!hit) return 0; // 每个关键词 token 至少命中一处
-    }
-    return s;
-  };
+  const matchers = buildKeywordMatchers(kw);
+  const srcFilter = String(filterSourceId || '').trim();
 
-  const sItems = sources.map(({ profile, sourceName }) => ({
-    sourceId: profile.source_id,
-    sourceName,
-    table_source: profile.table_source,
-    overview_status: profile.overview_status,
-    summary: profile.overview.summary,
-    when_to_use: profile.overview.when_to_use,
-    ...(profile.overview.when_not_to_use ? { when_not_to_use: profile.overview.when_not_to_use } : {}),
-    keywords: profile.overview.keywords,
-  })).filter((item) => scoreOf([
-    { text: item.keywords.join(' '), weight: 5 },
-    { text: item.summary, weight: 3 },
-    { text: item.when_to_use, weight: 2 },
-    { text: item.sourceId + ' ' + item.sourceName, weight: 2 },
-  ]) > 0);
+  const sScored = sources.map(({ profile, sourceName }) => {
+    const item: Record<string, unknown> = {
+      sourceId: profile.source_id,
+      sourceName,
+      table_source: profile.table_source,
+      overview_status: profile.overview_status,
+      summary: profile.overview.summary,
+      when_to_use: profile.overview.when_to_use,
+      ...(profile.overview.when_not_to_use ? { when_not_to_use: profile.overview.when_not_to_use } : {}),
+      keywords: profile.overview.keywords,
+      sourceRuleCount: Array.isArray(profile.rules) ? profile.rules.length : 0,
+    };
+    const r = scoreParts([
+      { text: profile.overview.keywords.join(' '), weight: 5 },
+      { text: profile.overview.summary, weight: 4 },
+      { text: profile.overview.when_to_use, weight: 2 },
+      { text: profile.source_id + ' ' + sourceName, weight: 3 },
+    ], matchers);
+    if (matchers.length) item.keywordMatched = r.ok;
+    return { item, score: r.score };
+  }).sort((a, b) => b.score - a.score).map((x) => x.item);
 
-  const tItems = tables.map(({ profile, sourceName, tableId }) => {
-    const ruleCounts: Record<string, number> = {};
-    for (const b of RULE_BUCKETS) {
-      const n = profile.rules[b].length;
-      if (n > 0) ruleCounts[b] = n;
-    }
-    return {
+  const tScored = tables.filter(({ profile }) => !srcFilter || profile.source_id === srcFilter).map(({ profile, sourceName, tableId }) => {
+    const item: Record<string, unknown> = {
       sourceId: profile.source_id,
       sourceName,
       tableId,
@@ -507,31 +565,42 @@ export function buildOverviewCatalog(
       when_to_use: profile.overview.when_to_use,
       ...(profile.overview.when_not_to_use ? { when_not_to_use: profile.overview.when_not_to_use } : {}),
       keywords: profile.overview.keywords,
-      ruleCounts,
+      ruleCount: Array.isArray(profile.rules) ? profile.rules.length : 0,
       pendingCount: profile.pending.length,
     };
-  }).map((item) => ({
-    item,
-    score: scoreOf([
-      { text: item.keywords.join(' '), weight: 6 },
-      { text: item.tableId + ' ' + item.displayName, weight: 4 },
-      { text: item.summary, weight: 4 },
-      { text: item.when_to_use, weight: 2 },
-      { text: item.sourceName + ' ' + item.sourceId, weight: 1 },
-    ]),
-  })).filter((x) => x.score > 0)
-    .sort((a, b) => b.score - a.score)
-    .map((x) => x.item);
+    const r = scoreParts([
+      { text: profile.overview.keywords.join(' '), weight: 6 },
+      { text: (profile.displayName || tableId) + ' ' + tableId, weight: 4 },
+      { text: profile.overview.summary, weight: 4 },
+      { text: profile.overview.when_to_use, weight: 2 },
+      { text: sourceName + ' ' + profile.source_id, weight: 1 },
+    ], matchers);
+    return { item, score: r.score, ok: r.ok };
+  });
 
-  const maxTables = 200;
+  // Top-K 关键词检索：按得分降序只返回最相关的前 maxTables 张（默认 12 张），不一股脑塞 200 张；
+  // 未命中关键词时返回空表列表 + 明确指引让 AI 提炼 2~4 个核心业务名词再试一次或反问用户（绝不返回全量 200 张浪费上下文）
+  let maxK = 12;
+  if (typeof limitNum === 'number' && Number.isFinite(limitNum) && limitNum >= 1) maxK = Math.min(50, Math.floor(limitNum));
+  const strictHit = tScored.filter((x) => x.ok).sort((a, b) => b.score - a.score).map((x) => x.item);
+  const matched = matchers.length > 0 ? strictHit.slice(0, maxK) : tScored.slice().sort((a, b) => b.score - a.score).map((x) => x.item).slice(0, maxK);
+  const totalMatching = matchers.length > 0 ? strictHit.length : tScored.length;
+  const zeroHit = matchers.length > 0 && strictHit.length === 0;
   return {
     generated_at: new Date().toISOString(),
     ...(kw ? { keyword: kw } : {}),
-    guide: '概览清单（实时从各数据档案顶层 overview 现场组装，无独立聚合文件）。先按 summary / when_to_use / keywords 选出 2~5 张候选表，再用 datavoice_read_profile 读候选表完整规则，并用 datavoice_query 拉样本反查验证。overview_status=draft 表示该表概述尚未人工完善，判断时需结合表名与样本谨慎确认。',
-    sourceCount: sItems.length,
-    sources: sItems.slice(0, 50),
-    totalMatchingTables: tItems.length,
-    tablesTruncated: tItems.length > maxTables,
-    tables: tItems.slice(0, maxTables),
+    ...(srcFilter ? { sourceId: srcFilter } : {}),
+    ...(zeroHit ? { zeroKeywordHit: true } : {}),
+    guide: zeroHit
+      ? '本次关键词（' + kw + '）未命中任何表概述（zeroKeywordHit=true）。请勿反复穷举相似词！请换一组用户原话之外的 2~4 个核心业务名词（如「订单」「销售」「客户」「财务」）再试最后 1 次；若仍 0 命中，直接向用户说明没搜到并反问应查哪个数据源/表，或用 datavoice_list_tables 查某个已知源下的表名。'
+      : (matchers.length > 0
+          ? '关键词召回结果（实时从各档案 overview 打分排序，已按相关度降序取前 ' + matched.length + ' 张）。下一步：直接挑出最匹配的 2~3 张候选表，用一次 datavoice_read_profile({ sourceId: "...", tableIds: ["表A", "表B"] }) 批量读它们的完整规则对比（或分别读不同源的候选表），必要时用一次 datavoice_query({ queries: [...] }) 批量拉样本反查验证，尽量减少反复调用工具！若检索了 3 次以上才找准或曾选错表，完成后请按 datavoice-rules-archive 向用户做「元数据缺口回溯反馈」并提议补全关键词。'
+          : '按概述完整度与相关度展示的前 ' + matched.length + ' 张表。若用户未指定表，建议用 datavoice_profile_overviews({ keyword: "核心业务关键词1 关键词2" }) 精准召回候选表，再用 datavoice_read_profile({ sourceId, tableIds }) 批量读取对比。'),
+    sourceCount: sScored.length,
+    sources: srcFilter ? sScored.filter((s) => s.sourceId === srcFilter) : sScored.slice(0, 30),
+    totalMatchingTables: totalMatching,
+    returnedTables: matched.length,
+    tablesTruncated: totalMatching > matched.length,
+    tables: matched,
   };
 }

@@ -20,7 +20,7 @@ export function clampLimit(n: unknown, fallback = 50, max = 2000): number {
 }
 
 /** 数据库标识符安全校验（库名/表名单段）：拒绝空值、控制字符、分号及 '..' 逃逸段。 */
-export function assertIdentPart(name: unknown, label = '标识符'): string {
+function assertIdentPart(name: unknown, label = '标识符'): string {
   const s = String(name ?? '');
   const hasCtrl = Array.from(s).some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127);
   if (!s || s.length > 128 || s === '.' || s === '..' || s.includes('..') || s.includes(';') || hasCtrl) {
@@ -34,9 +34,6 @@ export function quoteIdent(name: string): string {
 }
 
 const BT = String.fromCharCode(96);
-export function quoteBacktick(name: string): string {
-  return BT + assertIdentPart(name, '标识符').split(BT).join(BT + BT) + BT;
-}
 
 /** 将数据库列类型归一化为通用逻辑类型（int/float/bool/date/string）。 */
 export function mapColumnType(rawType: string, columnType = ''): string {
@@ -109,41 +106,95 @@ export function renderMarkdownTable(rows: Array<Record<string, unknown>>, colsHi
   ].join('\n');
 }
 
-/** 屏蔽 SQL 中的字符串字面量、双引号/反引号标识符、行注释 -- 与块注释（供只读关键字检测，避免字符串内容误报与注释隐藏绕过）。 */
-export function maskSqlNonCode(sql: string): string {
-  let out = '';
+/** 连接参数脱敏：剔除密码/密钥/token 等敏感键，用于快照、预览指纹与工具返回（唯一事实源） */
+/** 连接参数脱敏：只剔除真正的密码/密钥类字段（不误伤飞书 spreadsheetToken/appToken 等非敏感文档标识） */
+export function sanitizeParamsForSnapshot(params: Record<string, unknown> = {}): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(params || {})) {
+    if (/password|passwd|pwd|secret|access_token|refresh_token|auth_token|private_key|api_key|apikey|credential|^token$/i.test(k)) continue;
+    out[k] = String(v);
+  }
+  return out;
+}
+
+interface LexOpts { dialect?: string; keepLength?: boolean; doubleQuoteIsString?: boolean }
+
+/**
+ * 统一 SQL 词法扫描器（按方言区分注释与运算符）：
+ * - # 仅在 MySQL（dialect === "mysql"）下视为行注释；PG 中 # 是合法的 JSON 路径/位运算运算符，绝不可当注释吞行！
+ * - -- 注释：MySQL 要求 -- 后必须跟空白/控制符（--1 是减号减负一）；PG/SQLite/CH/BQ 标准 SQL 中 -- 无需空格。
+ * - 未闭合字符串、美元引用或块注释、嵌套块注释直接抛 bad-sql（杜绝未闭合或方言差异吞掉后续写操作）。
+ */
+function lexSql(sql: string, opts: LexOpts = {}): string {
+  const dialect = opts.dialect || "";
+  const isMySQL = dialect === "mysql";
+  const keepLength = !!opts.keepLength;
+  const doubleQuoteIsString = !!opts.doubleQuoteIsString;
+  let out = "";
   let i = 0;
   const n = sql.length;
+  const pushBlank = (ch: string) => { out += keepLength ? ch : " "; };
   while (i < n) {
-    const ch = sql[i];
-    const next = sql[i + 1];
-    if (ch === '-' && next === '-') {
-      i += 2;
-      while (i < n && sql[i] !== '\n') i++;
-      out += ' ';
+    const ch = sql[i], next = sql[i + 1];
+    const isDashComment = ch === "-" && next === "-" && (!isMySQL || i + 2 >= n || /[\s\x00-\x1f]/.test(sql[i + 2]));
+    const isHashComment = ch === "#" && (isMySQL || dialect === "bq");
+    if (isDashComment || isHashComment) {
+      while (i < n && sql[i] !== String.fromCharCode(10)) { pushBlank(" "); i++; }
       continue;
     }
-    if (ch === '/' && next === '*') {
+    if (ch === "/" && next === "*") {
+      // 禁止嵌套块注释：保证 PG 与 MySQL/SQLite 注释闭合边界 100% 一致
       i += 2;
-      while (i < n && !(sql[i] === '*' && sql[i + 1] === '/')) i++;
-      i = Math.min(n, i + 2);
-      out += ' ';
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === BT) {
-      const quote = ch;
-      i++;
+      pushBlank(" "); pushBlank(" ");
+      let closed = false;
       while (i < n) {
-        if (sql[i] === '\\') { i += 2; continue; }
-        if (sql[i] === quote) {
-          if (sql[i + 1] === quote) { i += 2; continue; }
-          i++;
-          break;
-        }
-        i++;
+        if (sql[i] === "/" && sql[i + 1] === "*") throw new DataVoiceError("bad-sql", "SQL 不允许嵌套块注释");
+        if (sql[i] === "*" && sql[i + 1] === "/") { pushBlank(" "); pushBlank(" "); i += 2; closed = true; break; }
+        pushBlank(sql[i] === "\n" ? "\n" : " "); i++;
       }
-      out += ch === "'" ? ' "" ' : ' ' + quote + quote + ' ';
+      if (!closed) throw new DataVoiceError("bad-sql", "SQL 含未闭合块注释");
       continue;
+    }
+    if (ch === "\x27") {
+      out += keepLength ? "\x27" : "''";
+      i++;
+      let closed = false;
+      while (i < n) {
+        if (sql[i] === "\x27") {
+          if (sql[i + 1] === "\x27") { out += keepLength ? "  " : ""; i += 2; continue; }
+          out += keepLength ? "\x27" : ""; i++; closed = true; break;
+        }
+        out += keepLength ? (sql[i] === "\n" ? "\n" : " ") : ""; i++;
+      }
+      if (!closed) throw new DataVoiceError("bad-sql", "SQL 含未闭合的单引号字符串");
+      continue;
+    }
+    if (ch === "\x22" || ch === BT) {
+      const keepContent = keepLength && !(ch === "\x22" && doubleQuoteIsString);
+      out += keepLength ? ch : "id";
+      i++;
+      let closed = false;
+      while (i < n) {
+        if (sql[i] === ch) {
+          if (sql[i + 1] === ch) { out += keepContent ? ch + ch : (keepLength ? "  " : ""); i += 2; continue; }
+          out += keepLength ? ch : ""; i++; closed = true; break;
+        }
+        out += keepContent ? sql[i] : (keepLength ? (sql[i] === "\n" ? "\n" : " ") : ""); i++;
+      }
+      if (!closed) throw new DataVoiceError("bad-sql", "SQL 含未闭合的引号标识符");
+      continue;
+    }
+    if (ch === "$") {
+      const m = new RegExp(String.fromCharCode(92) + "$" + "(?:[A-Za-z_][A-Za-z0-9_]*)?" + String.fromCharCode(92) + "$").exec(sql.slice(i));
+      if (m) {
+        const tag = m[0];
+        const endIdx = sql.indexOf(tag, i + tag.length);
+        if (endIdx < 0) throw new DataVoiceError("bad-sql", "SQL 含未闭合的美元引用字符串");
+        const seg = sql.slice(i, endIdx + tag.length);
+        out += keepLength ? seg.split("").map((c) => (c === "\n" ? "\n" : " ")).join("") : "''";
+        i = endIdx + tag.length;
+        continue;
+      }
     }
     out += ch;
     i++;
@@ -151,19 +202,76 @@ export function maskSqlNonCode(sql: string): string {
   return out;
 }
 
-const FORBIDDEN_SQL = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|MERGE|GRANT|REVOKE|COPY|INTO|OUTFILE|DUMPFILE|EXEC|EXECUTE|CALL|LOAD_EXTENSION|LOAD_FILE)\b/i;
+const FORBIDDEN_SQL = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|MERGE|GRANT|REVOKE|COPY|INTO|OUTFILE|DUMPFILE|EXEC|EXECUTE|CALL|LOAD_EXTENSION|LOAD_FILE|SET|COMMIT|ROLLBACK)\b/i;
 
-/** 严格只读 SQL 校验：仅允许单条 SELECT/WITH，屏蔽注释与字符串后检测多语句分号与写/文件/执行类关键字。 */
-export function assertReadOnlySql(input: unknown): string {
-  const s = String(input || '').trim().replace(/;+\s*$/, '').trim();
-  if (!s) throw new DataVoiceError('bad-sql', 'SQL 不能为空');
-  const code = maskSqlNonCode(s);
+/**
+ * 严格只读 SQL 校验：按源方言（dialect）准确识别注释（MySQL 的 # 与 -- 空白规则 vs PG 的 # 运算符），
+ * 跨方言统一拒绝反斜杠、可执行注释 /*!、嵌套块注释和未闭合字符串，只允许单条 SELECT/WITH。
+ */
+export function assertReadOnlySql(input: unknown, dialect?: string): string {
+  const s = String(input || "").trim().replace(/;+\s*$/, "").trim();
+  if (!s) throw new DataVoiceError("bad-sql", "SQL 不能为空");
+  if (s.includes(String.fromCharCode(92))) throw new DataVoiceError("bad-sql", "SQL 不允许包含反斜杠转义字符");
+  if (s.includes("/*!")) throw new DataVoiceError("bad-sql", "SQL 不允许包含可执行注释（/*!...*/）");
+  const code = lexSql(s, { dialect });
   if (!/^\s*(SELECT\b|WITH\b)/i.test(code)) {
-    throw new DataVoiceError('bad-sql', '仅支持只读 SELECT 或 WITH 查询，禁止写操作');
+    throw new DataVoiceError("bad-sql", "仅支持只读 SELECT 或 WITH 查询，禁止写操作");
   }
-  if (code.includes(';')) throw new DataVoiceError('bad-sql', '禁止包含多条 SQL 语句（分号逃逸）');
+  if (code.includes(";")) throw new DataVoiceError("bad-sql", "禁止包含多条 SQL 语句（分号逃逸）");
   if (FORBIDDEN_SQL.test(code)) {
-    throw new DataVoiceError('bad-sql', 'SQL 含非只读关键字（仅允许 SELECT/WITH 只读查询，禁止 INTO/写表/文件函数）');
+    throw new DataVoiceError("bad-sql", "SQL 含非只读关键字（仅允许 SELECT/WITH 只读查询，禁止 INTO/SET/写表/文件函数）");
   }
   return s;
+}
+
+/** 等长遮蔽 SQL 非代码区（保留引号首尾边界，索引与原文一致），供表名定位使用 */
+export function maskLiteralsKeepLen(sql: string, opts?: { dialect?: string; doubleQuoteIsString?: boolean }): string {
+  return lexSql(sql, { keepLength: true, dialect: opts?.dialect, doubleQuoteIsString: opts?.doubleQuoteIsString });
+}
+
+/**
+ * 为只读 SQL 追加/收紧返回行数限制：
+ * - 双引号内容在扫描中视为非代码（不会把 "LIMIT 5" 字符串或引号内括号误当子句/深度）；
+ * - 识别括号深度 0 的顶层 LIMIT n、MySQL 逗号分页 LIMIT offset,count（保留 offset 只收紧 count）以及 LIMIT ALL/FETCH 变体；
+ * - 对无法安全改写的 LIMIT/FETCH 变体直接返回原 SQL（调用方统一有 .slice(0, limit) 截断），绝不拼出双 LIMIT 语法错；
+ * - CTE 不外包派生表（兼容 MySQL），尾注释移到新 LIMIT 之后避免吞掉 LIMIT 或右括号。
+ */
+export function wrapSqlWithLimit(cleanSql: string, limit: number, dialect?: string): string {
+  const n = Math.max(1, Math.min(2000, Math.trunc(limit) || 50));
+  const clean = cleanSql.trim().replace(/;+\s*$/, "").trim();
+  const masked = maskLiteralsKeepLen(clean, { dialect, doubleQuoteIsString: true });
+  const depths: number[] = new Array(masked.length);
+  let depth = 0;
+  for (let i = 0; i < masked.length; i++) { depths[i] = depth; if (masked[i] === "(") depth++; else if (masked[i] === ")") depth = Math.max(0, depth - 1); }
+  const kwRe = /\b(LIMIT|FETCH)\b/gi;
+  let km: RegExpExecArray | null = null;
+  while ((km = kwRe.exec(masked)) !== null) {
+    if (depths[km.index] !== 0) continue;
+    if (km[1].toUpperCase() === "FETCH") return clean; // FETCH FIRST ... 交由调用方 slice 截断
+    const rest = masked.slice(km.index);
+    const commaLim = /^LIMIT\s+(\d+)\s*,\s*(\d+)/i.exec(rest);
+    if (commaLim) {
+      // MySQL LIMIT offset, count：保留 offset，只收紧 count
+      const cnt = Number(commaLim[2]);
+      if (cnt <= n) return clean;
+      const countStart = km.index + commaLim[0].lastIndexOf(commaLim[2]);
+      return clean.slice(0, countStart) + String(n) + clean.slice(countStart + commaLim[2].length);
+    }
+    const numLim = /^LIMIT\s+(\d+)/i.exec(rest);
+    if (numLim) {
+      const num = Number(numLim[1]);
+      if (num <= n) return clean;
+      const numStart = km.index + numLim[0].length - numLim[1].length;
+      return clean.slice(0, numStart) + String(n) + clean.slice(numStart + numLim[1].length);
+    }
+    return clean; // LIMIT ALL 或其它表达式：原样返回由调用方 slice 截断
+  }
+  let lastCode = masked.length - 1;
+  while (lastCode >= 0 && /\s/.test(masked[lastCode])) lastCode--;
+  const body = clean.slice(0, lastCode + 1);
+  const tail = clean.slice(lastCode + 1);
+  const hasTail = tail.trim().length > 0;
+  const isCte = /^\s*WITH\b/i.test(masked);
+  if (isCte) return body + (hasTail ? "\nLIMIT " + n + "\n" + tail : " LIMIT " + n);
+  return "SELECT * FROM (" + body + ") AS _dv_sub LIMIT " + n + (hasTail ? "\n" + tail : "");
 }

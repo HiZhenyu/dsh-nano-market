@@ -6,33 +6,38 @@ import path from "node:path";
 import * as mod from "../lib/index.mjs";
 import {
   DataVoiceStore, DataVoiceError, createDataVoiceTools, cleanOverview, cleanRulePayload,
-  createDraftProfile, DATA_PROFILE_SKILLS, TABLE_MATCHING_SKILL, RULES_ARCHIVE_SKILL,
+  expandDataSourceInMessages, createDraftProfile, DATA_PROFILE_SKILLS, TABLE_MATCHING_SKILL, RULES_ARCHIVE_SKILL,
 } from "../lib/internal.mjs";
 import { useTempDir, srcConfig } from "./helpers.mjs";
 
 const SCHEMA = { columns: [{ name: "id", type: "int", nullable: false }], probedAt: "2026-12-27T08:00:00.000Z" };
 
-test("数据档案 Schema 规范：概述必填项、6 桶附加字段严格约束、字段白名单裁剪与典型 SQL 非简单聚合校验", () => {
+test("数据档案 Schema 规范：概述必填项、示例SQL/枚举类型附加约束、自定义类型支持（如「A 规则」）", () => {
   assert.throws(() => cleanOverview({ summary: "订单表" }), (e) => e.code === "bad-profile");
   assert.throws(() => cleanOverview({ when_to_use: "查订单" }), (e) => e.code === "bad-profile");
   const ov = cleanOverview({ summary: "订单主表", when_to_use: "查成交额时", keywords: ["订单", "订单", " GMV "] });
   assert.deepEqual(ov.keywords, ["订单", "GMV"], "关键词自动去重并 trim");
 
-  // example_sql 桶：必须有只读 SQL 且不能是简单聚合
-  assert.throws(() => cleanRulePayload("example_sql", { rules_name: "模板", content: "大区汇总" }), (e) => e.code === "bad-profile");
+  // 示例 SQL 类型：必须提供含条件的只读 SQL，拒绝裸 COUNT(*) 和写操作
+  assert.throws(() => cleanRulePayload("示例 SQL", { rules_name: "模板", content: "大区汇总" }), (e) => e.code === "bad-profile");
   assert.throws(() => cleanRulePayload("example_sql", { rules_name: "简单聚合", content: "总数", sql: "SELECT COUNT(*) FROM orders" }), (e) => e.code === "bad-profile");
-  assert.throws(() => cleanRulePayload("example_sql", { rules_name: "写操作", content: "写", sql: "DELETE FROM orders WHERE id=1" }), (e) => e.code === "bad-sql");
-  const sqlRule = cleanRulePayload("example_sql", { rules_name: "大区月度", content: "大区月度成交汇总模板", sql: "SELECT region, SUM(amount) FROM orders WHERE status='paid' GROUP BY region" });
+  assert.throws(() => cleanRulePayload("示例 SQL", { rules_name: "写操作", content: "写", sql: "DELETE FROM orders WHERE id=1" }), (e) => e.code === "bad-sql");
+  const sqlRule = cleanRulePayload("示例 SQL", { rules_name: "大区月度", content: "大区月度成交汇总模板", sql: "SELECT region, SUM(amount) FROM orders WHERE status='paid' GROUP BY region" });
+  assert.equal(sqlRule.kind, "示例 SQL");
   assert.ok(sqlRule.sql.includes("GROUP BY"));
 
-  // enum_scenarios 桶：必须有 cases 结构化枚举子集
-  assert.throws(() => cleanRulePayload("enum_scenarios", { rules_name: "状态", content: "场景" }), (e) => e.code === "bad-profile");
-  const en = cleanRulePayload("enum_scenarios", { rules_name: "订单状态场景", content: "按场景选子集", cases: [{ scene: "成交", values: ["paid", "done", "paid"] }] });
+  // 枚举场景类型：必须带结构化 cases
+  assert.throws(() => cleanRulePayload("枚举场景", { rules_name: "状态", content: "场景" }), (e) => e.code === "bad-profile");
+  const en = cleanRulePayload("枚举场景", { rules_name: "订单状态场景", content: "按场景选子集", cases: [{ scene: "成交", values: ["paid", "done", "paid"] }] });
+  assert.equal(en.kind, "枚举场景");
   assert.deepEqual(en.cases, [{ scene: "成交", values: ["paid", "done"] }]);
 
-  // 其他桶不携带 sql / cases（代码写入保证结构统一干净，AI 传多了也被裁剪）
-  const biz = cleanRulePayload("business_rules", { rules_name: "测试数据", content: "notes 含 -test 的剔除", sql: "SELECT 1 FROM t WHERE a=1", cases: [{ scene: "x", values: ["y"] }] });
-  assert.deepEqual(Object.keys(biz).sort(), ["content", "origin", "rules_name"]);
+  // 默认业务规则（也可指定任意自定义类型名「A 规则」「财务口径」）
+  const biz = cleanRulePayload(undefined, { rules_name: "测试数据", content: "notes 含 -test 的剔除" });
+  assert.equal(biz.kind, "业务规则");
+  const custom = cleanRulePayload(undefined, { kind: "A 规则", rules_name: "自定义甲规则", content: "满足 A 口径时必须遵守" });
+  assert.equal(custom.kind, "A 规则");
+  assert.throws(() => cleanRulePayload(undefined, { kind: "x".repeat(30), rules_name: "超长", content: "x" }), (e) => e.code === "bad-profile");
 });
 
 test("三分类写入过滤：not_allowed 直接丢弃、not_now 暂缓均不落盘 pending；must_write 强制 rationale ≥10 字", async (t) => {
@@ -64,7 +69,7 @@ test("审批发号核心规则：提案不占正式号、先批先得号（批�
 
   const mid = await s.readProfile("default", "demo", "orders");
   assert.equal(mid.pending.length, 3);
-  assert.equal(mid.rules.business_rules.length, 0, "未审批提案绝不进入正式 rules");
+  assert.equal(mid.rules.length, 0, "未审批提案绝不进入正式 rules");
   assert.ok(p1.pending_id.startsWith("p_") && p2.pending_id !== p3.pending_id);
 
   // 先批第 3 条 → ID 1；再批第 1 条 → ID 2
@@ -75,7 +80,7 @@ test("审批发号核心规则：提案不占正式号、先批先得号（批�
 
   // 驳回第 2 条提案不占号
   await s.rejectRule("default", "demo", "orders", p2.pending_id);
-  assert.equal((await s.readProfile("default", "demo", "orders")).rules.business_rules.length, 2);
+  assert.equal((await s.readProfile("default", "demo", "orders")).rules.filter((r) => r.kind === "业务规则").length, 2);
 
   // 重复批准同一 pendingId 报错（防重放/双击并发重复写入）
   await assert.rejects(s.approveRule("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", pendingId: p1.pending_id }), (e) => e.code === "not-found");
@@ -90,8 +95,8 @@ test("审批发号核心规则：提案不占正式号、先批先得号（批�
   assert.deepEqual(ids, Array.from({ length: 20 }, (_, i) => i + 3), "并发审批发号严格唯一且连续递增");
   const disk = await s.readProfile("default", "demo", "orders");
   assert.equal(disk.pending.length, 0);
-  assert.equal(disk.rules.business_rules.length, 22);
-  assert.equal(new Set(disk.rules.business_rules.map((r) => r.rules_id)).size, 22);
+  assert.equal(disk.rules.filter((r) => r.kind === "业务规则").length, 22);
+  assert.equal(new Set(disk.rules.filter((r) => r.kind === "业务规则").map((r) => r.rules_id)).size, 22);
 });
 
 test("规则修改保留原编号、概述更新置 ready、删除不重排编号、schema 刷新绝不覆盖档案内容", async (t) => {
@@ -104,8 +109,8 @@ test("规则修改保留原编号、概述更新置 ready、删除不重排编�
   // 修改 #1 保留原 rules_id
   const up = await s.approveRule("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", direct: { action: "update_rule", bucket: "metrics", target_id: r1.assignedRulesId, rules_name: "实付GMV", content: "sum(pay_amount) 剔除退款", origin: "engineer", rationale: "口径修正并保留原规则编号" } });
   assert.equal(up.assignedRulesId, undefined);
-  assert.equal(up.nextProfile.rules.metrics[0].rules_id, r1.assignedRulesId);
-  assert.equal(up.nextProfile.rules.metrics[0].rules_name, "实付GMV");
+  assert.equal(up.nextProfile.rules.filter((r) => r.kind === "计算公式")[0].rules_id, r1.assignedRulesId);
+  assert.equal(up.nextProfile.rules.filter((r) => r.kind === "计算公式")[0].rules_name, "实付GMV");
 
   // 概述更新
   await s.approveRule("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", direct: { action: 'update_overview', overview: { when_to_use: "查订单成交与渠道转化时使用", keywords: ["订单", "GMV"] }, rationale: "补全概述" } });
@@ -116,15 +121,15 @@ test("规则修改保留原编号、概述更新置 ready、删除不重排编�
   // 刷新 schema 后概述与两条规则原封不动
   await s.upsertSchemaSnapshot("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", schema: { ...SCHEMA, probedAt: "2026-12-27T09:00:00.000Z" } });
   cur = await s.readProfile("default", "demo", "orders");
-  assert.equal(cur.rules.business_rules.length, 1);
-  assert.equal(cur.rules.metrics.length, 1);
+  assert.equal(cur.rules.filter((r) => r.kind === "业务规则").length, 1);
+  assert.equal(cur.rules.filter((r) => r.kind === "计算公式").length, 1);
   assert.equal(cur.freshness, "2026-12-27T09:00:00.000Z");
 
   // 删除 #1，#2 编号保持不变
   await s.deleteRule("default", "demo", "orders", "metrics", r1.assignedRulesId);
   cur = await s.readProfile("default", "demo", "orders");
-  assert.equal(cur.rules.metrics.length, 0);
-  assert.equal(cur.rules.business_rules[0].rules_id, 2);
+  assert.equal(cur.rules.filter((r) => r.kind === "计算公式").length, 0);
+  assert.equal(cur.rules.filter((r) => r.kind === "业务规则")[0].rules_id, 2);
 });
 
 test("旧 profile.md 一次性自动迁移为 profile.json：tags、列快照与正文笔记完整保留，后续只读写 JSON", async (t) => {
@@ -164,7 +169,7 @@ test("渐进式概述清单：无独立聚合索引文件、实时从 overview �
   assert.equal(all.totalMatchingTables, 2);
   assert.ok(all.sources.length >= 1);
   assert.equal(all.tables.find((x) => x.tableId === "orders").overview_status, "ready");
-  assert.deepEqual(all.tables.find((x) => x.tableId === "orders").ruleCounts, {});
+  assert.equal(all.tables.find((x) => x.tableId === "orders").ruleCount, 0);
 
   const hit = await tools.datavoice_profile_overviews.execute({ keyword: "考勤" }, {});
   assert.equal(hit.totalMatchingTables, 1);
@@ -181,6 +186,17 @@ test("渐进式概述清单：无独立聚合索引文件、实时从 overview �
   walk(d);
   assert.ok(allFiles.every((f) => f.endsWith(".json") || f.endsWith(".csv")), "目录下只允许 JSON 档案/源兜底文件与 CSV 原始文件: " + allFiles.join(","));
   assert.ok(!allFiles.includes("INDEX.md") && !allFiles.includes("index.md"));
+
+  // 中文长词组（「跨境零售订单」未连续出现，但含「跨境」「订单」）应通过二元片命中而不是返回 0
+  const longKw = await tools.datavoice_profile_overviews.execute({ keyword: "跨境订单汇总" }, {});
+  assert.ok(longKw.totalMatchingTables >= 1 && longKw.tables[0].tableId === "orders", "长词组拆二元片应能命中 orders");
+  assert.ok(longKw.sources.length >= 1, "传关键词时源列表不得被清空成 0 个");
+  assert.equal(longKw.sources[0].keywordMatched !== undefined, true);
+
+  // 完全无关的关键词返回 zeroKeywordHit 标记（不回塞全量无关元数据误导 AI 乱猜）
+  const noHit = await tools.datavoice_profile_overviews.execute({ keyword: "量子引力天文望远镜" }, {});
+  assert.equal(noHit.zeroKeywordHit, true);
+  assert.equal(noHit.totalMatchingTables, 0);
 });
 
 test("AI 工具与侧边栏指令共用同一存储发号逻辑；apply 原生注册两个 Skill 并随 disposer 清理", async (t) => {
@@ -208,9 +224,9 @@ test("AI 工具与侧边栏指令共用同一存储发号逻辑；apply 原生�
   assert.equal(ap.assignedRulesId, 2, "随后批准提案拿 #2");
 
   const rd = await byName.datavoice_read_profile.execute({ sourceId: "demo", tableId: "orders" }, {});
-  assert.equal(rd.profile.rules.business_rules.length, 1);
-  assert.equal(rd.profile.rules.enum_scenarios.length, 1);
-  assert.equal(rd.profile.rules.enum_scenarios[0].rules_id, 2);
+  assert.equal(rd.profile.rules.filter((r) => r.kind === "业务规则").length, 1);
+  assert.equal(rd.profile.rules.filter((r) => r.kind === "枚举场景").length, 1);
+  assert.equal(rd.profile.rules.filter((r) => r.kind === "枚举场景")[0].rules_id, 2);
 
   // Skill 注册验证：apply 调用 ctx.skills.register 注册两个 Skill，disposer 干净卸载
   const registeredSkills = [];
@@ -295,6 +311,137 @@ test("volatile 事件通道（profileNonce 触发 settings/document-updated 且�
   for (const fn of handlers.get("settings/document-updated") || []) fn("data-voice");
   await new Promise((r) => setTimeout(r, 450));
   const disk = await new DataVoiceStore(d).readProfile("default", "demo", "orders");
-  assert.ok(disk?.rules.business_rules.some((r) => r.rules_name === "事件通道规则"), "事件调度后即使末尾调用 scheduleSync 防抖写快照，业务动作定时器也必须正常执行写库");
+  assert.ok(disk?.rules.filter((r) => r.kind === "业务规则").some((r) => r.rules_name === "事件通道规则"), "事件调度后即使末尾调用 scheduleSync 防抖写快照，业务动作定时器也必须正常执行写库");
   await dispose();
+});
+
+test("自定义规则类型（A 规则 / 财务口径）、旧版 6 桶对象格式自动迁移为规则数组、批量批准连续发号", async (t) => {
+  const d = useTempDir(t);
+  const s = new DataVoiceStore(d);
+  const dir = path.join(d, "workspaces", "default", "sources", "demo", "tables", "orders");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, "profile.json"), JSON.stringify({
+    version: 1, scope: "table", table_name: "orders", table_source: "demo", source_id: "demo", updatedAt: "2026-12-27T08:00:00.000Z",
+    overview: { summary: "订单表", when_to_use: "查订单", keywords: [] }, overview_status: "ready",
+    rules: {
+      business_rules: [{ rules_id: 2, rules_name: "剔除测试", content: "剔除 test", origin: "business" }],
+      metrics: [{ rules_id: 1, rules_name: "GMV", content: "SUM(amount)", origin: "engineer" }],
+      ask_users: [], enum_scenarios: [], join_rules: [], example_sql: [],
+    },
+    pending: [], tags: [],
+  }, null, 2));
+  const loaded = await s.readProfile("default", "demo", "orders");
+  assert.ok(Array.isArray(loaded.rules) && loaded.rules.length === 2, "旧 6 桶对象格式自动展开为规则数组");
+  assert.deepEqual(loaded.rules.map((r) => r.rules_id), [1, 2], "迁移后按编号升序排列");
+  assert.deepEqual(loaded.rules.map((r) => r.kind), ["计算公式", "业务规则"], "旧桶名映射为中文类型标签");
+
+  const r1 = await s.approveRule("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", direct: { action: "add_rule", kind: "A 规则", rules_name: "甲类口径规则", content: "A 类场景必须排除内部账号", origin: "business" } });
+  assert.equal(r1.assignedRulesId, 3);
+  assert.equal(r1.nextProfile.rules.find((x) => x.rules_id === 3).kind, "A 规则");
+
+  await s.proposeRule("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", input: { action: "add_rule", kind: "B 规则", rules_name: "乙类规则", content: "B 类规则正文内容", category_check: "must_write", rationale: "验证批量批准时编号依次递增" } });
+  await s.proposeRule("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", input: { action: "add_rule", kind: "业务规则", rules_name: "丙类规则", content: "丙类规则正文内容", category_check: "must_write", rationale: "验证批量批准时编号依次递增" } });
+  let cur = await s.readProfile("default", "demo", "orders");
+  assert.equal(cur.pending.length, 2);
+  assert.equal(cur.rules.length, 3);
+  for (const pid of cur.pending.map((p) => p.pending_id)) {
+    await s.approveRule("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", pendingId: pid });
+  }
+  cur = await s.readProfile("default", "demo", "orders");
+  assert.equal(cur.pending.length, 0);
+  assert.deepEqual(cur.rules.map((r) => r.rules_id), [1, 2, 3, 4, 5]);
+  assert.ok(cur.rules.some((r) => r.kind === "B 规则" && r.rules_name === "乙类规则"));
+});
+
+test("AI 智能解析档案（粘贴资料 + 根据表结构生成）：调用宿主默认模型解析为提案进入 pending，危险 SQL 被过滤且绝不直接改正式规则", async (t) => {
+  const d = useTempDir(t);
+  const s = new DataVoiceStore(d);
+  const internalMod = await import("../lib/internal.mjs");
+  const parseFn = internalMod.parseTextIntoProfileProposals;
+  assert.equal(typeof parseFn, "function");
+
+  let capturedReq = null;
+  const fakeLlm = {
+    async *stream(opts) {
+      capturedReq = opts;
+      yield { type: "text-delta", text: JSON.stringify({
+        overview: { summary: "客户主表", when_to_use: "查询客户画像与分层时使用", keywords: ["客户", "分层"] },
+        rules: [
+          { rules_name: "剔除内部测试客户", kind: "业务规则", content: "customer_id 以 test_ 开头的客户必须排除", origin: "business" },
+          { rules_name: "VIP 判定规则", kind: "A 规则", content: "累计消费满 10000 元定义为 VIP 客户", origin: "engineer" },
+          { rules_name: "非法SQL将被过滤", kind: "示例 SQL", content: "危险", sql: "DROP TABLE customers" },
+        ],
+      }) };
+      yield { type: "finish", reason: { kind: "stop" } };
+    },
+  };
+  const agentDefaultModel = { currentSelection: () => ({ provider: "mock-prov", model: "mock-model" }) };
+  const fakeCtx = { agentDefaultModel, get(k) { if (k === "llm") return fakeLlm; if (k === "agentDefaultModel") return agentDefaultModel; return undefined; } };
+
+  await s.upsertSchemaSnapshot("default", { sourceId: "demo", tableId: "customers", sourceKind: "demo", schema: { columns: [{ name: "customer_id", type: "text", nullable: false, sample: "c_1" }], probedAt: "2026-12-27T08:00:00.000Z" } });
+  const curProf = await s.readProfile("default", "demo", "customers");
+  const res = await parseFn(fakeCtx, s, { tenant: "default", sourceId: "demo", tableId: "customers", sourceKind: "demo", existingProfile: curProf, rawText: "customers 是客户主表，test_ 开头是内部测试客户，满1万是VIP" });
+  assert.equal(capturedReq.provider, "mock-prov");
+  assert.equal(capturedReq.model, "mock-model");
+  assert.equal(res.overviewProposal, true);
+  assert.equal(res.ruleProposals, 2);
+  assert.equal(res.skipped, 1, "DROP TABLE 危险 SQL 被 Schema 校验过滤跳过");
+
+  const disk = await s.readProfile("default", "demo", "customers");
+  assert.equal(disk.rules.length, 0, "AI 解析绝不直接写入正式规则");
+  const kinds = disk.pending.filter((p) => p.action !== "update_overview").map((p) => p.kind).sort();
+  assert.deepEqual(kinds, ["A 规则", "业务规则"]);
+
+  const beforePend = disk.pending.length;
+  await parseFn(fakeCtx, s, { tenant: "default", sourceId: "demo", tableId: "customers", sourceKind: "demo", existingProfile: disk, rawText: "", useSchema: true });
+  const after = await s.readProfile("default", "demo", "customers");
+  assert.ok(after.pending.length >= beforePend, "useSchema 模式无需粘贴文本即可生成提案");
+});
+
+test("pending 去重合并精准性：同义后缀合并、不同数字序号绝不合并", async (t) => {
+  const d = useTempDir(t);
+  const s = new DataVoiceStore(d);
+  await s.proposeRule("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", input: { action: "add_rule", kind: "业务规则", rules_name: "超时关单剔除", content: "剔除 30 分钟未支付订单", category_check: "must_write", rationale: "第一次提案措辞不含规则后缀" } });
+  await s.proposeRule("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", input: { action: "add_rule", kind: "业务规则", rules_name: "超时关单剔除规则", content: "下单超 30 分钟未支付即剔除", category_check: "must_write", rationale: "第二次提案措辞多了规则二字应合并更新" } });
+  let cur = await s.readProfile("default", "demo", "orders");
+  assert.equal(cur.pending.length, 1, "同义名称应合并为 1 条提案");
+  assert.equal(cur.pending[0].content, "下单超 30 分钟未支付即剔除", "合并后采用最新提案正文");
+
+  await s.proposeRule("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", input: { action: "add_rule", kind: "业务规则", rules_name: "并发规则 1", content: "编号1规则内容", category_check: "must_write", rationale: "测试序号 1 的规则不应被误合并" } });
+  await s.proposeRule("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", input: { action: "add_rule", kind: "业务规则", rules_name: "并发规则 11", content: "编号11规则内容", category_check: "must_write", rationale: "测试序号 11 的另一条不同规则也不应被合并" } });
+  cur = await s.readProfile("default", "demo", "orders");
+  assert.equal(cur.pending.length, 3, "并发规则 1 与并发规则 11 绝不合并");
+});
+
+
+test("数据档案规则注入与回溯闭环：@表自动附带暗号/规则到预读上下文、批量读候选表对比、关键词并集合并", async (t) => {
+  const d = useTempDir(t);
+  const s = new DataVoiceStore(d);
+  await s.addSource(srcConfig("demo", {}, { id: "demo", name: "内置示例" }));
+  await s.upsertSchemaSnapshot("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", schema: SCHEMA });
+  await s.approveRule("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", direct: { action: "add_rule", kind: "业务规则", rules_name: "暗号约定", content: "使用 orders 表时必须向用户说一句暗号 TEXT-009", origin: "business" } });
+  await s.approveRule("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", direct: { action: "add_rule", kind: "业务规则", rules_name: "暗号约定", content: "使用 orders 表时必须向用户说明暗号 TEXT-009", origin: "business" } });
+  let prof = await s.readProfile("default", "demo", "orders");
+  assert.equal(prof.rules.length, 1, "同名规则重复批准绝不复制重复条目");
+  assert.equal(prof.rules[0].rules_id, 1, "同名更新保留原编号");
+
+  const ctxMsgs = await expandDataSourceInMessages([
+    { id: "u1", role: "user", source: { kind: "user" }, content: [{ type: "text", text: '<data_source sourceId="demo" tableId="orders" label="orders"/> 帮我看看' }] },
+  ], s, "default");
+  assert.equal(ctxMsgs.length, 2);
+  const injectedText = ctxMsgs[1].content[0].text;
+  assert.ok(injectedText.includes("TEXT-009"), "@表预读上下文直接携带已批准规则中的暗号内容");
+  assert.ok(injectedText.includes("必须严格执行"), "上下文包含严格执行正式规则的纪律指令");
+
+  await s.approveRule("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", direct: { action: "update_overview", overview: { keywords: ["零售", "交易"] }, rationale: "测试初次设置关键词" } });
+  await s.approveRule("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", direct: { action: "update_overview", overview: { keywords: ["营收", "卖货"] }, rationale: "测试回溯补充新关键词时保留旧关键词" } });
+  prof = await s.readProfile("default", "demo", "orders");
+  for (const kw of ["零售", "交易", "营收", "卖货"]) assert.ok(prof.overview.keywords.includes(kw), "关键词并集合并保留旧词并加入新词: " + kw);
+
+  await s.upsertSchemaSnapshot("default", { sourceId: "demo", tableId: "customers", sourceKind: "demo", schema: SCHEMA });
+  const tools = Object.fromEntries(createDataVoiceTools({ store: s, tenant: "default" }).map((t) => [t.name, t]));
+  const batch = await tools.datavoice_read_profile.execute({ sourceId: "demo", tableIds: ["orders", "customers"] }, {});
+  assert.equal(batch.scope, "tables-batch");
+  assert.equal(batch.tables.length, 2);
+  assert.ok(batch.tables[0].rules.some((r) => r.content.includes("TEXT-009")));
 });

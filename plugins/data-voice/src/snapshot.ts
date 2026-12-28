@@ -1,9 +1,9 @@
-// client 可见的索引快照通道：宿主写 index.json，面板经 workspaceFiles.read 读取。
-//   ctx.remote 固定挂载官方命名空间、无插件自定义通道（dsh-api-remotes/src/client/index.ts 实证），
-//   但 workspaceFiles.read 允许 client 按绝对路径读文本文件——因此把 sources + 表索引
-//   写成 <dataDir>/index.json 与 <cwd>/.datavoice/index.json 两份快照，client 轮询读取。
+import { createDraftProfile } from "./profile.js";
+// client 可见的索引快照通道：宿主写 <dataDir>/index.json，面板经 workspaceFiles.read 按绝对路径（支持 ~ 展开）读取。
+//   workspaceFiles.read 官方支持读取工作区外的宿主绝对路径，因此只在数据目录写一份快照——
+//   绝不往用户各工作区目录写 .datavoice/index.json（避免污染 git status 及触发宿主「已编辑文件」卡片）。
 // 纯派生数据：注册表与档案仍是唯一事实源；快照写失败不阻塞主流程（best effort）。
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, rename } from 'node:fs/promises';
 import path from 'node:path';
 import type { DataVoiceStore } from './store.js';
 import type { SourceConfig } from './types.js';
@@ -29,6 +29,13 @@ export interface DataVoiceIndexEntry {
 
 export interface DataVoiceIndexSnapshot {
   schema: 1; generatedAt: string;
+  discoveredTables?: Record<string, { at: string; tables: Array<{ tableId: string; displayName: string }> }>;
+  queryTemplate?: string;
+  tagPresets?: string;
+  sourceActionNotice?: { at: string; ok: boolean; message: string; action: string; nonce?: number; sourceId?: string } | null;
+  workspaceDirBrowse?: { path: string; parent: string; dirs: Array<{ name: string; path: string }>; shortcuts: Array<{ label: string; path: string }> } | null;
+  /** 最近一次数据档案 AI 解析/操作反馈（供前端提示成功或失败原因） */
+  profileNotice?: { at: string; ok: boolean; message: string; sourceId?: string; tableId?: string };
   sources: Array<{
     id: string; name: string; kind: string; visibility: 'personal' | 'shared'; owner: string;
     /** 非敏感连接参数（路径等），面板展示用 */
@@ -82,16 +89,10 @@ function compactProfileForSnapshot(p: DataProfile): Omit<DataProfile, 'schemaSna
   return rest;
 }
 
-export function sanitizeParamsForSnapshot(params: Record<string, unknown> = {}): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(params || {})) {
-    if (/^(password|passwd|pwd|client_secret|secret|token_secret)$/i.test(k)) continue;
-    out[k] = String(v);
-  }
-  return out;
-}
+import { sanitizeParamsForSnapshot } from './sql-util.js';
+export { sanitizeParamsForSnapshot };
 
-export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, dbCandidates: DbCandidate[] = [], linkResolution: LinkResolution | null = null, feishuSetup: FeishuSetupState | null = null, probeErrors: Record<string, { message: string; code?: string; at: string }> = {}, candidatePreview: CandidatePreview | null = null, credentials: CredentialSnapshot | null = null, probeChecks: Record<string, unknown> = {}): Promise<DataVoiceIndexSnapshot> {
+export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, dbCandidates: DbCandidate[] = [], linkResolution: LinkResolution | null = null, feishuSetup: FeishuSetupState | null = null, probeErrors: Record<string, { message: string; code?: string; at: string }> = {}, candidatePreview: CandidatePreview | null = null, credentials: CredentialSnapshot | null = null, probeChecks: Record<string, unknown> = {}, profileNotice?: { at: string; ok: boolean; message: string; sourceId?: string; tableId?: string } | null, discoveredTables?: Record<string, { at: string; tables: Array<{ tableId: string; displayName: string }> }>, queryTemplate?: string, workspaceDirBrowse?: { path: string; parent: string; dirs: Array<{ name: string; path: string }>; shortcuts: Array<{ label: string; path: string }> } | null, extra?: { tagPresets?: string; sourceActionNotice?: { at: string; ok: boolean; message: string; action: string; nonce?: number; sourceId?: string } | null }): Promise<DataVoiceIndexSnapshot> {
   const sources = await store.listSources();
   const tables = await readAllProfiles(store, tenant, sources);
   const srcProfMap = new Map((await store.listSourceProfiles(tenant).catch(() => [])).map((x) => [x.sourceId, x.profile]));
@@ -103,38 +104,53 @@ export async function buildIndexSnapshot(store: DataVoiceStore, tenant: string, 
     feishuSetup,
     probeErrors,
     probeChecks,
+    ...(profileNotice ? { profileNotice } : {}),
+    ...(discoveredTables ? { discoveredTables } : {}),
+    ...(queryTemplate ? { queryTemplate } : {}),
+    ...(extra && extra.tagPresets ? { tagPresets: extra.tagPresets } : {}),
+    ...(extra && extra.sourceActionNotice ? { sourceActionNotice: extra.sourceActionNotice } : {}),
+    ...(workspaceDirBrowse !== undefined ? { workspaceDirBrowse } : {}),
     candidatePreview,
     credentials,
     sources: sources.map((s) => ({
       id: s.id, name: s.name, kind: s.kind, visibility: s.visibility, owner: s.owner,
+      tags: s.tags || [],
       params: sanitizeParamsForSnapshot(s.params as Record<string, unknown>),
       // 面板首次保存自然迁移需要完整 SourceConfig 字段（合并进 config.sources）
       createdAt: s.createdAt ?? "",
       ...(s.lastProbe !== undefined ? { lastProbe: s.lastProbe } : {}),
       ...(s.probeOk !== undefined ? { probeOk: s.probeOk } : {}),
-      ...(srcProfMap.has(s.id) ? { profile: compactProfileForSnapshot(srcProfMap.get(s.id)!) } : {}),
+      // 未建源档案时用稳定 updatedAt（取源 createdAt）的草稿，避免每次快照都生成新的时间戳导致「内容未变不重写」防抖失效
+      profile: compactProfileForSnapshot(srcProfMap.get(s.id) || Object.assign(createDraftProfile({ scope: "source", sourceId: s.id, sourceKind: s.kind, displayName: s.name }), { updatedAt: s.createdAt || "" })),
     })),
     tables,
   };
 }
 
-/**
- * 写快照：宿主数据目录一份 + 每个已注册工作区根一份（client 经 workspaceFiles.read 按
- * 工作区绝对路径读取；host cwd≠工作区，2026-12-26 真机实测确认）。best effort。
- * 已知局限 v1：新登记工作区在下一次索引变更（工具调用）时才会补写快照。
- */
-export async function writeIndexSnapshots(store: DataVoiceStore, tenant: string, workspaceRoots: string[] = [], dbCandidates: DbCandidate[] = [], linkResolution: LinkResolution | null = null, feishuSetup: FeishuSetupState | null = null, probeErrors: Record<string, { message: string; code?: string; at: string }> = {}, candidatePreview: CandidatePreview | null = null, credentials: CredentialSnapshot | null = null, probeChecks: Record<string, unknown> = {}): Promise<void> {
-  const snap = await buildIndexSnapshot(store, tenant, dbCandidates, linkResolution, feishuSetup, probeErrors, candidatePreview, credentials, probeChecks);
+/** 只写数据目录 <dataDir>/index.json 单一文件（原子写、忽略 generatedAt 比对未变不重写）；workspaceRoots 参数仅为签名兼容保留，绝不写入任何工作区目录。 */
+export async function writeIndexSnapshots(store: DataVoiceStore, tenant: string, workspaceRoots: string[] = [], dbCandidates: DbCandidate[] = [], linkResolution: LinkResolution | null = null, feishuSetup: FeishuSetupState | null = null, probeErrors: Record<string, { message: string; code?: string; at: string }> = {}, candidatePreview: CandidatePreview | null = null, credentials: CredentialSnapshot | null = null, probeChecks: Record<string, unknown> = {}, profileNotice?: { at: string; ok: boolean; message: string; sourceId?: string; tableId?: string } | null, discoveredTables?: Record<string, { at: string; tables: Array<{ tableId: string; displayName: string }> }>, queryTemplate?: string, workspaceDirBrowse?: { path: string; parent: string; dirs: Array<{ name: string; path: string }>; shortcuts: Array<{ label: string; path: string }> } | null, extra?: { tagPresets?: string; sourceActionNotice?: { at: string; ok: boolean; message: string; action: string; nonce?: number; sourceId?: string } | null }): Promise<void> {
+  const snap = await buildIndexSnapshot(store, tenant, dbCandidates, linkResolution, feishuSetup, probeErrors, candidatePreview, credentials, probeChecks, profileNotice, discoveredTables, queryTemplate, workspaceDirBrowse, extra);
   // 必须写紧凑 JSON：workspaceFiles.read 默认 maxLines=5000，缩进多行 JSON 一旦超 5000 行会被截断导致 JSON.parse 全部失败！
-  const body = JSON.stringify(snap) + '\n';
-  const targets = [path.join(store.dataDir, 'index.json')]
-    .concat(workspaceRoots.map((root) => path.join(root, '.datavoice', 'index.json')));
-  for (const target of targets) {
-    try {
-      await mkdir(path.dirname(target), { recursive: true });
-      const existing = await readFile(target, 'utf8').catch(() => '');
-      if (existing === body) continue; // 内容未变不重写（volatile config 高频 commit 防抖）
-      await writeFile(target, body, 'utf8');
-    } catch { /* best effort：快照失败不影响注册表与档案 */ }
-  }
+  void workspaceRoots; // 保留入参签名兼容；绝不写入任何工作区目录
+  // 单一事实快照：只写 <dataDir>/index.json（原子写，内容未变不重写）
+  const target = path.join(store.dataDir, 'index.json');
+  try {
+    await mkdir(path.dirname(target), { recursive: true });
+    const existing = await readFile(target, 'utf8').catch(() => '');
+    if (existing) {
+      try {
+        // 沿用旧文件 generatedAt 后只对新快照做一次 stringify 比较（避免新旧各 stringify 一次的双倍 CPU 开销）
+        const prevGen = String(JSON.parse(existing)?.generatedAt || '');
+        if (prevGen) {
+          snap.generatedAt = prevGen;
+          if (JSON.stringify(snap) + '\n' === existing) return;
+          snap.generatedAt = new Date().toISOString();
+        }
+      } catch { /* 旧文件损坏则重写 */ }
+    }
+    const body = JSON.stringify(snap) + '\n';
+    const tmp = target + '.' + process.pid + '.' + Math.random().toString(16).slice(2, 8) + '.tmp';
+    await writeFile(tmp, body, 'utf8');
+    await rename(tmp, target);
+  } catch { /* best effort：快照失败不影响注册表与档案 */ }
 }

@@ -3,12 +3,12 @@
 // 删除模型可从结果习得的约束（未注册源会直接从错误结果习得）。
 // 数据档案规范：AI 只传参经 store 串行写盘；审批双通道（工具审批与侧边栏审批共用同一 store 方法）。
 import { DataVoiceError, type SourceConfig, type TableRef } from './types.js';
-import { RULE_BUCKETS, RULE_BUCKET_SHORT, RULE_BUCKET_LABEL, buildOverviewCatalog, ruleTargetDescription, type ProposalInput } from './profile.js';
+import { SUGGESTED_RULE_KINDS, buildOverviewCatalog, ruleTargetDescription, type ProposalInput } from './profile.js';
 import type { DataVoiceStore } from './store.js';
 import { getAdapter } from './adapters/contract.js';
 import { probeSource } from './probes.js';
 import { makeQueryTool } from './query-tool.js';
-import { KIND_LABEL } from './sql-util.js';
+import { KIND_LABEL, sanitizeParamsForSnapshot } from './sql-util.js';
 import { setPreview, sanitizePreviewRows } from './source-preview.js';
 
 export interface DataVoiceToolsDeps {
@@ -88,7 +88,9 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
       render: jsonText,
     },
     async execute() {
-      return store.listSources();
+      const all = await store.listSources();
+      // 绝不把密码/密钥明文交给模型上下文（快照脱敏规则同源）
+      return all.map((s) => ({ ...s, params: sanitizeParamsForSnapshot(s.params as Record<string, unknown>) }));
     },
   };
 
@@ -123,12 +125,19 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
       const cfg = await findSource(store, sourceId);
       const refs = await getAdapter(cfg.kind).listTables(cfg);
       const out: TableRef[] = [];
+      const toLazy: TableRef[] = [];
+      const existingProfiles = await store.listTableProfiles(tenant).catch(() => []);
+      const hasSchemaSet = new Set(existingProfiles.filter((x) => String(x.profile.source_id) === cfg.id && x.profile.schemaSnapshot).map((x) => x.tableId));
       for (const ref of refs) {
         if (out.length >= LIST_TABLES_LIMIT) break;
-        await ensureProfile(store, tenant, cfg, ref.tableId);
         out.push(ref);
+        if (toLazy.length < 20 && !hasSchemaSet.has(ref.tableId)) toLazy.push(ref);
       }
-      await deps.sync?.(); // 懒建档改变了索引快照
+      // 4 张一批并发懒建档，控制远端并发与总耗时
+      for (let i = 0; i < toLazy.length; i += 4) {
+        await Promise.all(toLazy.slice(i, i + 4).map((ref) => ensureProfile(store, tenant, cfg, ref.tableId).catch(() => null)));
+      }
+      if (toLazy.length > 0) await deps.sync?.();
       return out;
     },
   };
@@ -141,7 +150,8 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
       type: 'object',
       properties: {
         sourceId: { type: 'string', description: '数据源 id' },
-        tableId: { type: 'string', description: '表的 tableId（传它读表级数据档案；不传则读该源的源级数据档案）' },
+        tableId: { type: 'string', description: '表的 tableId（传它读单表数据档案；不传则读该源的源级数据档案）' },
+        tableIds: { type: 'array', items: { type: 'string' }, description: '可选：一次批量读取同一数据源下多张候选表（建议 2~3 张，最多 5 张）的完整档案用于对比选择，优先于 tableId' },
       },
       required: ['sourceId'],
       additionalProperties: false,
@@ -149,8 +159,8 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
     output: {
       schema: {
         type: 'object',
-        properties: { scope: { type: 'string' }, sourceId: { type: 'string' }, tableId: { type: 'string' }, profile: { type: 'object' }, message: { type: 'string' } },
-        required: ['scope', 'sourceId', 'tableId', 'profile', 'message'],
+        properties: { scope: { type: 'string' }, sourceId: { type: 'string' }, tableId: { type: 'string' }, profile: { type: 'object' }, tables: { type: 'array' }, message: { type: 'string' } },
+        required: ['scope', 'sourceId', 'message'],
       },
       render: jsonText,
     },
@@ -158,16 +168,70 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
       const sourceId = String(args?.sourceId ?? '').trim();
       const tableId = args?.tableId ? String(args.tableId).trim() : undefined;
       const cfg = await findSource(store, sourceId);
+      const srcProf = await store.readProfile(tenant, sourceId, undefined, cfg.kind);
+      const srcRules = srcProf ? srcProf.rules : [];
+      const batchIds = Array.isArray(args.tableIds) ? args.tableIds.map(String).filter(Boolean).slice(0, 5) : [];
+      if (batchIds.length > 0) {
+        const items: Array<Record<string, unknown>> = [];
+        for (const tid of batchIds) {
+          const d = await ensureProfile(store, tenant, cfg, tid);
+          items.push({
+            tableId: tid,
+            overview: d.overview,
+            overview_status: d.overview_status,
+            rules: d.rules,
+            pendingCount: d.pending.length,
+            columns: d.schemaSnapshot?.columns || undefined,
+          });
+        }
+        await deps.sync?.();
+        return {
+          scope: 'tables-batch', sourceId, tableId: '', tableIds: batchIds, profile: {},
+          source_overview: srcProf ? srcProf.overview : undefined,
+          source_rules: srcRules,
+          tables: items,
+          message: '已一次读取 ' + items.length + ' 张候选表的完整规则（连同所属数据源档案的源级规则 source_rules），请对比各表概述与规则选出最匹配的 1~2 张表；未批准的 pending 不得当作正式规则执行。若多轮才找准或曾选错表，完成后请回溯反馈概述关键词缺口。',
+        };
+      }
       if (tableId) {
         const doc = await ensureProfile(store, tenant, cfg, tableId);
         await deps.sync?.();
-        return { scope: 'table', sourceId, tableId, profile: doc, message: '已读取表级数据档案（overview 为适用场景概述，rules 为已批准规则，pending 为尚未批准的提案仅供参考不可当作正式规则）' };
+        const fullProfile = { ...doc, pending: doc.pending.map((p) => ({ ...p, status: '待审批未生效' })) };
+        return {
+          scope: 'table', sourceId, tableId,
+          profile: { ...fullProfile, source_overview: srcProf ? srcProf.overview : undefined, source_rules: srcRules },
+          message: '已读取表级数据档案（profile.rules 为本表正式规则，profile.source_rules 为所属数据源档案的源级通用规则，两者都必须在本次查询中遵守，包括其中的暗号/固定话术或反问规则；pending 为尚未批准的提案，仅供参考不可当作正式规则）',
+        };
       }
-      const srcProf = await store.readProfile(tenant, sourceId, undefined, cfg.kind);
+      // 单表数据源：源档案与唯一表档案等价，读取源档案时自动附带唯一表档案，避免 AI 多调一轮 read_profile
+      let onlyTableBlock: Record<string, unknown> = {};
+      try {
+        const allTps = await store.listTableProfiles(tenant);
+        const mine = allTps.filter((x) => String(x.profile.source_id || '') === sourceId);
+        if (mine.length === 1) {
+          const tDoc = mine[0].profile;
+          const effOv = (srcProf && srcProf.overview && srcProf.overview.summary && srcProf.overview_status === 'ready') ? srcProf.overview : tDoc.overview;
+          onlyTableBlock = {
+            single_table_profile: {
+              tableId: mine[0].tableId,
+              overview: effOv,
+              rules: tDoc.rules,
+              columns: tDoc.schemaSnapshot?.columns || undefined,
+            },
+            source_rules: srcRules,
+          };
+          return {
+            scope: 'source', sourceId, tableId: '',
+            profile: { ...(srcProf || {}), overview: effOv, rules: srcRules },
+            ...onlyTableBlock,
+            message: '本数据源当前仅收录 1 张表（' + mine[0].tableId + '），已把这张表的数据档案一并附上（single_table_profile）。查询该源时请同时遵守源级规则 profile.rules/source_rules 与表级规则 single_table_profile.rules，概述参考 single_table_profile.overview；无需再额外调用 read_profile 读取表档案。',
+          };
+        }
+      } catch { /* 附带失败降级为仅返回源档案 */ }
       return {
         scope: 'source', sourceId, tableId: '',
         profile: srcProf || {},
-        message: srcProf ? '已读取源级数据档案' : '该数据源暂未建立源级数据档案（overview 可在侧边栏「数据档案」页补全或提规则提案）',
+        message: srcProf ? '已读取源级数据档案（库级定位与跨表规则；每张表的粒度与单表规则见各表自己的数据档案）' : '该数据源暂未建立源级数据档案（overview 可在侧边栏「数据源档案」页补全或提规则提案）',
       };
     },
   };
@@ -179,7 +243,9 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
     parameters: {
       type: 'object',
       properties: {
-        keyword: { type: 'string', description: '可选检索关键词（空格分隔多个词，按命中匹配排序）。不填则返回全部概述（最多 200 张表）。' },
+        keyword: { type: 'string', description: '可选检索关键词（支持中文长词组）。不填则返回全部概述。' },
+        sourceId: { type: 'string', description: '可选：指定某个数据源 id，只看该数据源档案及该源下的表概述（适合先看源再选表的两层渐进）' },
+        limit: { type: 'number', description: '可选：关键词召回最多返回多少张最相关候选表（默认 12，范围 1~50，避免一次塞太多无关元数据）' },
       },
       additionalProperties: false,
     },
@@ -209,28 +275,29 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
       });
       const tableProfList = await store.listTableProfiles(tenant);
       const tables = tableProfList.map(({ tableId, profile }) => ({ tableId, profile, sourceName: srcNameById.get(profile.source_id) || profile.source_id }));
-      return buildOverviewCatalog(mergedSources, tables, keyword);
+      return buildOverviewCatalog(mergedSources, tables, keyword, args?.sourceId ? String(args.sourceId) : undefined, args?.limit !== undefined ? Number(args.limit) : undefined);
     },
   };
 
   // 共享规则入参 properties（propose 与 review 复用，避免同一套参数描述写两遍）
   const rulePropProps: Record<string, unknown> = {
     sourceId: { type: 'string', description: '数据源 id' },
-    tableId: { type: 'string', description: '表 tableId；处理源级数据档案时不传' },
-    bucket: { type: 'string', enum: RULE_BUCKETS, description: '规则分类桶：' + RULE_BUCKETS.map((b) => b + '=' + RULE_BUCKET_SHORT[b]).join('，') },
+    tableId: { type: 'string', description: '表 tableId；处理数据源档案时不传' },
+    kind: { type: 'string', description: '规则类型（可自由命名！推荐：' + SUGGESTED_RULE_KINDS.join('、') + '；也支持用户自定义类型名如「A 规则」「财务口径」，不填默认「业务规则」）' },
+    bucket: { type: 'string', description: '兼容旧参数名：等同于 kind（若同时传以 kind 为准）' },
     target_id: { type: 'number', description: '仅 action=update_rule 时必填：要修改的已有规则编号' },
     rules_name: { type: 'string', description: '规则名称（≤60 字）' },
     content: { type: 'string', description: '规则正文说明（口径、条件或场景说明）' },
     origin: { type: 'string', enum: ['engineer', 'business'], description: '来源：engineer=数据工程师规范，business=业务使用经验' },
-    sql: { type: 'string', description: '仅 example_sql 桶必填：只读典型 SQL（须含 WHERE/GROUP BY/JOIN 之一）' },
-    cases: { type: 'array', description: '仅 enum_scenarios 桶必填：[{ scene: "场景", values: ["枚举值1","枚举值2"] }]' },
+    sql: { type: 'string', description: '可选：典型 SQL 代码（示例 SQL 类型必填；其它类型也可附带参考 SQL，须为含条件的只读查询）' },
+    cases: { type: 'array', description: '枚举对照（枚举场景类型必填；其它类型可附带）：[{ scene: "场景", values: ["枚举值1","枚举值2"] }]' },
     overview: { type: 'object', description: 'action=update_overview 或 save_overview 时使用：{ summary, when_to_use, when_not_to_use?, grain?, keywords? }' },
     rationale: { type: 'string', description: '写入理由（≥10 字），说明为什么这条属于值得长期沉淀的稳定规则' },
   };
 
   const extractProposalInput = (args: any): ProposalInput => ({
     action: args.action === 'update_rule' || args.action === 'update_overview' ? args.action : 'add_rule',
-    ...(args.bucket !== undefined ? { bucket: String(args.bucket) } : {}),
+    ...((args.kind !== undefined || args.bucket !== undefined) ? { kind: String(args.kind !== undefined ? args.kind : args.bucket) } : {}),
     ...(args.target_id !== undefined ? { target_id: Number(args.target_id) } : {}),
     ...(args.rules_name !== undefined ? { rules_name: args.rules_name } : {}),
     ...(args.content !== undefined ? { content: args.content } : {}),
@@ -292,7 +359,7 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
       type: 'object',
       properties: {
         ...rulePropProps,
-        action: { type: 'string', enum: ['list', 'approve', 'reject', 'approve_direct', 'save_overview', 'delete_rule'], description: 'list=列出待审批；approve=批准待批提案(需 pendingId)；reject=驳回(需 pendingId)；approve_direct=对话中用户已同意时直接写入；save_overview=直接保存概述(需 overview)；delete_rule=删除已有正式规则(需 bucket 和 rulesId)' },
+        action: { type: 'string', enum: ['list', 'approve', 'approve_all', 'reject', 'approve_direct', 'save_overview', 'delete_rule'], description: 'list=列出待审批；approve=批准指定提案(需 pendingId)；approve_all=批准该档案全部待批提案(需 sourceId)；reject=驳回(需 pendingId)；approve_direct=用户已同意时直接写入；save_overview=保存概述；delete_rule=删除正式规则(需 rulesId)' },
         pendingId: { type: 'string', description: 'approve 或 reject 时的待审批提案 pendingId' },
         rulesId: { type: 'number', description: 'delete_rule 时要删除的正式规则 rules_id' },
       },
@@ -316,7 +383,7 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
         const items: Array<Record<string, unknown>> = [];
         if (sourceId) {
           const prof = await store.readProfile(tenant, sourceId, tableId);
-          for (const p of prof?.pending || []) items.push({ ...p, sourceId, ...(tableId ? { tableId } : {}), targetLabel: ruleTargetDescription(p), bucketLabel: p.bucket ? RULE_BUCKET_LABEL[p.bucket] : undefined });
+          for (const p of prof?.pending || []) items.push({ ...p, sourceId, ...(tableId ? { tableId } : {}), targetLabel: ruleTargetDescription(p), kind: String(p.kind || p.bucket || '业务规则') });
         } else {
           for (const { tableId: tid, profile } of await store.listTableProfiles(tenant)) {
             for (const p of profile.pending) items.push({ ...p, sourceId: profile.source_id, tableId: tid, targetLabel: ruleTargetDescription(p) });
@@ -332,6 +399,18 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
       const cfg = await findSource(store, sourceId);
       if (tableId) await ensureProfile(store, tenant, cfg, tableId);
 
+      if (action === 'approve_all') {
+        const cur = await store.readProfile(tenant, sourceId, tableId);
+        const ids = (cur?.pending || []).map((p) => p.pending_id);
+        let lastAssigned = 0;
+        for (const pid of ids) {
+          const r = await store.approveRule(tenant, { sourceId, ...(tableId ? { tableId } : {}), sourceKind: cfg.kind, pendingId: pid });
+          if (r.assignedRulesId) lastAssigned = r.assignedRulesId;
+        }
+        const next = await store.readProfile(tenant, sourceId, tableId);
+        await deps.sync?.();
+        return { result: 'approved_all', assignedRulesId: lastAssigned, items: [], profile: next || {}, message: '已一次性批准 ' + ids.length + ' 条待审批提案（正式规则编号已按顺序分配）' };
+      }
       if (action === 'approve') {
         const pid = String(args?.pendingId || '').trim();
         if (!pid) throw new DataVoiceError('bad-rule', 'approve 必须提供 pendingId');
@@ -339,7 +418,7 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
         await deps.sync?.();
         return {
           result: 'approved', assignedRulesId: res.assignedRulesId || 0, items: [], profile: res.nextProfile,
-          message: res.assignedRulesId ? '已批准并写入正式规则，分配编号 #' + res.assignedRulesId + '（' + RULE_BUCKET_SHORT[res.applied.bucket || 'business_rules'] + ' 桶）' : '已批准并应用（概述已更新为已完善状态）',
+          message: res.assignedRulesId ? '已批准并写入正式规则，分配编号 #' + res.assignedRulesId + '（类型「' + (res.applied.kind || '业务规则') + '」）' : '已批准并应用（概述已更新为已完善状态）',
         };
       }
       if (action === 'reject') {
@@ -350,7 +429,7 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
         return { result: 'rejected', assignedRulesId: 0, items: [], profile: next, message: '已驳回提案 ' + pid + '（未占用任何正式编号）' };
       }
       if (action === 'approve_direct') {
-        const d: ProposalInput = { ...extractProposalInput(args), action: (args.action && args.action !== 'approve_direct' ? args.action : (args.overview && !args.bucket ? 'update_overview' : (args.target_id ? 'update_rule' : 'add_rule'))) as ProposalInput['action'] };
+        const d: ProposalInput = { ...extractProposalInput(args), action: (args.overview && !args.kind && !args.bucket ? 'update_overview' : (args.target_id ? 'update_rule' : 'add_rule')) as ProposalInput['action'] };
         if (!d.rationale) d.rationale = '用户在对话中明确确认写入数据档案';
         const res = await store.approveRule(tenant, { sourceId, ...(tableId ? { tableId } : {}), sourceKind: cfg.kind, direct: d });
         await deps.sync?.();
@@ -367,8 +446,8 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
       }
       if (action === 'delete_rule') {
         const rulesId = Number(args?.rulesId);
-        if (!Number.isInteger(rulesId) || rulesId <= 0 || typeof args.bucket !== 'string') throw new DataVoiceError('bad-rule', 'delete_rule 必须提供合法 bucket 和 rulesId');
-        const next = await store.deleteRule(tenant, sourceId, tableId, args.bucket as never, rulesId);
+        if (!Number.isInteger(rulesId) || rulesId <= 0) throw new DataVoiceError('bad-rule', 'delete_rule 必须提供合法的 rulesId');
+        const next = await store.deleteRule(tenant, sourceId, tableId, '', rulesId);
         await deps.sync?.();
         return { result: 'deleted', assignedRulesId: 0, items: [], profile: next, message: '已删除规则 #' + rulesId + '（其余规则编号保持不变，后续新增从最大号继续递增）' };
       }
@@ -453,6 +532,7 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
         visibility: (args?.visibility === 'shared' ? 'shared' : 'personal') as any,
         owner: String(args?.owner ?? 'current-user').trim(),
         params,
+        ...(Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {}),
       });
       await store.updateSources((cur) => cur.map((s) => (s.id === cfg.id ? { ...s, lastProbe: new Date().toISOString(), probeOk: true } : s)));
       await deps.sync?.();
@@ -493,11 +573,16 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
   return [queryTool, listSources, listTables, profileOverviews, readProfile, rulePropose, ruleReview, refreshSchema, addSource, removeSource];
 }
 
-/** 注册 4 工具到宿主工具注册表（ctx.tools）；返回 disposer（宿主 register 的 disposer 逐个转发）。 */
-/** 主动探查一个数据源的全部表并懒建档（新源自动接入 / 面板手动扫描复用），完成后刷新索引快照。 */
+function excludedSet(cfg: { params?: Record<string, string> }): Set<string> {
+  const raw = cfg.params && cfg.params.excludedTables ? String(cfg.params.excludedTables).trim() : '';
+  if (!raw) return new Set<string>();
+  try { const j = JSON.parse(raw); return new Set(Array.isArray(j) ? j.map(String) : []); } catch { return new Set(raw.split(',').map((x) => x.trim()).filter(Boolean)); }
+}
+
 export async function probeSourceTables(store: DataVoiceStore, tenant: string, sourceId: string, sync?: () => Promise<void>): Promise<number> {
   const cfg = await findSource(store, sourceId);
-  const refs = await getAdapter(cfg.kind).listTables(cfg);
+  const excl = excludedSet(cfg);
+  const refs = (await getAdapter(cfg.kind).listTables(cfg)).filter((r) => !excl.has(r.tableId));
   let done = 0;
   for (const ref of refs) {
     if (done >= LIST_TABLES_LIMIT) break;
@@ -519,7 +604,8 @@ export async function refreshTableProfile(store: DataVoiceStore, tenant: string,
 /** 刷新一个数据源的全部表：新表懒建档、已有表重探 schema（标签/规则保留）。 */
 export async function refreshSourceTables(store: DataVoiceStore, tenant: string, sourceId: string, sync?: () => Promise<void>): Promise<number> {
   const cfg = await findSource(store, sourceId);
-  const refs = await getAdapter(cfg.kind).listTables(cfg);
+  const excl = excludedSet(cfg);
+  const refs = (await getAdapter(cfg.kind).listTables(cfg)).filter((r) => !excl.has(r.tableId));
   let done = 0;
   for (const ref of refs) {
     if (done >= LIST_TABLES_LIMIT) break;
@@ -532,19 +618,53 @@ export async function refreshSourceTables(store: DataVoiceStore, tenant: string,
   return done;
 }
 
+/** 注册全部 10 个数说工具（查数、源/表清单、数据档案概述与读取、提案审批、刷新 schema、源登记/注销）到宿主工具注册表。 */
+/**
+ * 工具返回值的统一 lossless JSON 清洗：递归剔除值为 undefined 的属性（绝不保留 undefined 键），
+ * NaN/Infinity 转 null、bigint 转 number、Date 转 ISO、循环引用安全跳过，保证宿主 PTC 桥接校验 100% 通过。
+ */
+export function cleanToolOutput(v: unknown, depth = 0, seen = new WeakSet<object>()): unknown {
+  if (v === undefined || v === null) return v === undefined ? undefined : null;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'boolean' || typeof v === 'string') return v;
+  if (typeof v === 'bigint') return Number(v);
+  if (v instanceof Date) return v.toISOString();
+  if (typeof v !== 'object') return String(v);
+  if (seen.has(v as object) || depth >= 18) return null;
+  seen.add(v as object);
+  let out: unknown;
+  if (Array.isArray(v)) {
+    out = v.map((x) => { const c = cleanToolOutput(x, depth + 1, seen); return c === undefined ? null : c; });
+  } else {
+    const o: Record<string, unknown> = {};
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+      const c = cleanToolOutput(val, depth + 1, seen);
+      if (c !== undefined) o[k] = c;
+    }
+    out = o;
+  }
+  seen.delete(v as object);
+  return out;
+}
+
 export function registerDataVoiceTools(
   ctx: { tools?: { register?: (def: unknown) => (() => void) | void }; logger?: { warn?: (m: string) => void } },
   deps: DataVoiceToolsDeps,
 ): () => void {
   const disposers: Array<() => void> = [];
-  for (const def of createDataVoiceTools(deps)) {
+  for (const rawDef of createDataVoiceTools(deps)) {
     const reg = ctx?.tools?.register;
     if (typeof reg !== 'function') continue;
     try {
+      const origExecute = (rawDef.execute || (async () => ({}))) as (...a: any[]) => Promise<unknown>;
+      const def: DataVoiceToolDef = {
+        ...rawDef,
+        execute: async (...a: any[]) => cleanToolOutput(await origExecute.apply(rawDef, a)),
+      };
       const d = reg.call(ctx.tools, def);
       if (typeof d === 'function') disposers.push(d);
     } catch (error) {
-      ctx?.logger?.warn?.('[data-voice] 工具注册失败 ' + def.name + ': ' + (error as Error).message);
+      ctx?.logger?.warn?.('[data-voice] 工具注册失败 ' + rawDef.name + ': ' + (error as Error).message);
     }
   }
   return () => {

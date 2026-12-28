@@ -5,7 +5,7 @@
 //   <dataDir>/workspaces/<tenant>/sources/<sid>/tables/<tid>/profile.json         表级数据档案（纯 JSON，唯一事实源）
 // 纪律：AI 只传参、仅代码写盘；一切写与「读-改-写」操作在全局串行链中执行并采用「临时文件 + 原子 rename」落盘；
 // 一期旧 profile.md 首次读取自动一次性迁移为 profile.json（此后不再读取/维护旧 md）。
-import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, stat, writeFile, rm } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -47,14 +47,13 @@ async function readRegistry(dir: string): Promise<SourceConfig[]> {
 }
 
 async function writeRegistry(dir: string, sources: SourceConfig[]): Promise<void> {
-  await mkdir(dir, { recursive: true });
-  await writeFile(path.join(dir, 'sources.json'), JSON.stringify({ schema: 1, sources }, null, 2) + '\n', 'utf8');
+  await writeJsonAtomic(path.join(dir, 'sources.json'), { schema: 1, sources }, 0o600);
 }
 
-async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
+async function writeJsonAtomic(file: string, value: unknown, mode?: number): Promise<void> {
   await mkdir(path.dirname(file), { recursive: true });
   const tmp = file + '.' + process.pid + '.' + randomBytes(4).toString('hex') + '.tmp';
-  await writeFile(tmp, JSON.stringify(value, null, 2) + '\n', 'utf8');
+  await writeFile(tmp, JSON.stringify(value, null, 2) + '\n', mode ? { encoding: 'utf8', mode } : 'utf8');
   await rename(tmp, file);
 }
 
@@ -100,6 +99,22 @@ function migrateLegacyMarkdown(text: string, init: { sourceId: string; tableId: 
 const GLOBAL_CHAIN_KEY = '__DATA_VOICE_WRITE_CHAIN__';
 type GlobalWithChain = typeof globalThis & { [GLOBAL_CHAIN_KEY]?: Promise<void> };
 
+async function fsRmSafe(dir: string): Promise<void> {
+  try { await rm(dir, { recursive: true, force: true }); } catch { /* 目录不存在忽略 */ }
+}
+
+/** 清洗标签列表：去空白、去重、单标签 ≤20 字、总数 ≤maxItems */
+export function cleanTags(input: unknown, maxItems = 20): string[] {
+  if (!Array.isArray(input)) return [];
+  const out: string[] = [];
+  for (const item of input) {
+    const t = String(item ?? '').trim().slice(0, 20);
+    if (t && !out.includes(t)) out.push(t);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
 export class DataVoiceStore {
   readonly dataDir: string;
   writeChain: Promise<void>;
@@ -126,7 +141,8 @@ export class DataVoiceStore {
   }
 
   private chain<T>(task: () => Promise<T>): Promise<T> {
-    const run = this.writeChain.then(task);
+    const prev = (globalThis as GlobalWithChain)[GLOBAL_CHAIN_KEY] || this.writeChain;
+    const run = prev.then(task);
     const next = run.then(() => undefined, () => undefined) as Promise<void>;
     this.writeChain = next;
     (globalThis as GlobalWithChain)[GLOBAL_CHAIN_KEY] = next;
@@ -140,6 +156,28 @@ export class DataVoiceStore {
   private async writeSourceList(next: SourceConfig[]): Promise<void> {
     if (this.getSources && this.onPersist) await this.onPersist(next);
     else await writeRegistry(this.dataDir, next);
+  }
+
+  updateSourceParamsPatch(sourceId: string, patch: Record<string, string | undefined>): Promise<void> {
+    return this.chain(async () => {
+      const all = await this.readSourceList();
+      const idx = all.findIndex((x) => x.id === sourceId);
+      if (idx < 0) throw new DataVoiceError('not-found', '数据源不存在: ' + sourceId);
+      const params: Record<string, string> = { ...(all[idx].params || {}) };
+      for (const [k, v] of Object.entries(patch)) {
+        if (v === undefined || v === '') delete params[k];
+        else params[k] = String(v);
+      }
+      all[idx] = { ...all[idx], params };
+      await this.writeSourceList(all);
+    });
+  }
+
+  removeTableProfile(tenant: string, sourceId: string, tableId: string): Promise<void> {
+    return this.chain(async () => {
+      const dir = path.join(this.dataDir, 'workspaces', checkId(tenant, 'tenantId'), 'sources', checkId(sourceId, 'sourceId'), 'tables', checkId(tableId, 'tableId'));
+      await fsRmSafe(dir);
+    });
   }
 
   listSources(): Promise<SourceConfig[]> {
@@ -170,6 +208,7 @@ export class DataVoiceStore {
       createdAt: new Date().toISOString(),
       ...(cfg.lastProbe !== undefined ? { lastProbe: String(cfg.lastProbe) } : {}),
       ...(cfg.probeOk !== undefined ? { probeOk: Boolean(cfg.probeOk) } : {}),
+      ...(Array.isArray(cfg.tags) && cfg.tags.length ? { tags: Array.from(new Set(cfg.tags.map((t) => String(t).trim()).filter(Boolean))).slice(0, 20) } : {}),
     };
     await this.updateSources((cur) => {
       if (cur.some((s) => s.id === id)) throw new DataVoiceError('dup-id', '源 id 已注册: ' + id);
@@ -309,40 +348,44 @@ export class DataVoiceStore {
     });
   }
 
-  listTableProfiles(tenant: string, sourceId?: string): Promise<Array<{ tableId: string; profile: DataProfile }>> {
-    return this.chain(async () => {
-      const safeTenant = checkId(tenant, 'tenantId');
-      const sourcesRoot = path.join(this.dataDir, 'workspaces', safeTenant, 'sources');
-      const sourceIds = sourceId !== undefined ? [checkId(sourceId, 'sourceId')] : await readdir(sourcesRoot).catch(() => []);
-      const out: Array<{ tableId: string; profile: DataProfile }> = [];
-      for (const sid of sourceIds) {
-        const tRoot = path.join(sourcesRoot, sid, 'tables');
-        const tids = await readdir(tRoot, { withFileTypes: true }).catch(() => []);
-        for (const d of tids) {
-          if (!d.isDirectory()) continue;
+  // 纯读方法不占全局写锁（profile.json 均为原子 rename 写入，读侧不会拿到半截文件），并按 32 路批量并发读取避免百级文件串行 IO
+  async listTableProfiles(tenant: string, sourceId?: string): Promise<Array<{ tableId: string; profile: DataProfile }>> {
+    const safeTenant = checkId(tenant, 'tenantId');
+    const sourcesRoot = path.join(this.dataDir, 'workspaces', safeTenant, 'sources');
+    const sourceIds = sourceId !== undefined ? [checkId(sourceId, 'sourceId')] : await readdir(sourcesRoot).catch(() => []);
+    const tasks: Array<() => Promise<{ tableId: string; profile: DataProfile } | null>> = [];
+    for (const sid of sourceIds) {
+      const tRoot = path.join(sourcesRoot, sid, 'tables');
+      const tids = await readdir(tRoot, { withFileTypes: true }).catch(() => []);
+      for (const d of tids) {
+        if (!d.isDirectory()) continue;
+        tasks.push(async () => {
           try {
-            const p = await this.readProfileUnlocked(tenant, sid, d.name);
-            if (p) out.push({ tableId: d.name, profile: p });
-          } catch { /* 单份坏档案跳过，不阻断整库 */ }
-        }
+            const p = await this.readProfileUnlocked(safeTenant, sid, d.name);
+            return p ? { tableId: d.name, profile: p } : null;
+          } catch { return null; }
+        });
       }
-      return out;
-    });
+    }
+    const out: Array<{ tableId: string; profile: DataProfile }> = [];
+    for (let i = 0; i < tasks.length; i += 32) {
+      const batch = await Promise.all(tasks.slice(i, i + 32).map((fn) => fn()));
+      for (const item of batch) if (item) out.push(item);
+    }
+    return out;
   }
 
-  listSourceProfiles(tenant: string): Promise<Array<{ sourceId: string; profile: DataProfile }>> {
-    return this.chain(async () => {
-      const safeTenant = checkId(tenant, 'tenantId');
-      const sourcesRoot = path.join(this.dataDir, 'workspaces', safeTenant, 'sources');
-      const sourceIds = await readdir(sourcesRoot).catch(() => []);
-      const out: Array<{ sourceId: string; profile: DataProfile }> = [];
-      for (const sid of sourceIds) {
-        try {
-          const p = await this.readProfileUnlocked(tenant, sid);
-          if (p) out.push({ sourceId: sid, profile: p });
-        } catch { /* 跳过单份坏档案 */ }
-      }
-      return out;
-    });
+  async listSourceProfiles(tenant: string): Promise<Array<{ sourceId: string; profile: DataProfile }>> {
+    const safeTenant = checkId(tenant, 'tenantId');
+    const sourcesRoot = path.join(this.dataDir, 'workspaces', safeTenant, 'sources');
+    const sourceIds = await readdir(sourcesRoot).catch(() => []);
+    const out: Array<{ sourceId: string; profile: DataProfile }> = [];
+    for (let i = 0; i < sourceIds.length; i += 32) {
+      const batch = await Promise.all(sourceIds.slice(i, i + 32).map(async (sid) => {
+        try { const p = await this.readProfileUnlocked(safeTenant, sid); return p ? { sourceId: sid, profile: p } : null; } catch { return null; }
+      }));
+      for (const item of batch) if (item) out.push(item);
+    }
+    return out;
   }
 }

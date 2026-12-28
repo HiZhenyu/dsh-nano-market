@@ -7,7 +7,6 @@ export type Visibility = 'personal' | 'shared';
 export type SourceKind = 'demo' | 'local' | 'sqlite' | 'pg' | 'mysql' | 'clickhouse' | 'bq' | 'lark-base' | 'lark-sheet' | 'gws-sheet';
 
 /** 表标签（一期 = 登记值字符串；key=value 结构化形式后续版本，设计 §16.3）。 */
-export type TableTag = string;
 
 export interface SourceConfig {
   id: string;
@@ -20,6 +19,8 @@ export interface SourceConfig {
   createdAt: string;
   lastProbe?: string;
   probeOk?: boolean;
+  /** 业务标签（分组筛选/检索维度） */
+  tags?: string[];
 }
 
 export interface TableRef {

@@ -36,8 +36,8 @@ test("probeSource 与 runSourceProbeCheck：本地分支精确返回 ok 与原�
   assert.equal((await checkPrerequisites("demo")).length, 0, "零依赖 demo 源不需要任何外部 prereq");
 });
 
-test("10 个 agent 工具注册契约：名称、output.schema 与 required 声明完整且 additionalProperties=false", () => {
-  const defs = createDataVoiceTools({ store: new DataVoiceStore("/tmp/unused-dv-assembly-check"), tenant: "default" });
+test("10 个 agent 工具注册契约：名称、output.schema 与 required 声明完整且 additionalProperties=false", (t) => {
+  const defs = createDataVoiceTools({ store: new DataVoiceStore(useTempDir(t)), tenant: "default" });
   assert.deepEqual(defs.map((d) => d.name), [
     "datavoice_query", "datavoice_list_sources", "datavoice_list_tables",
     "datavoice_profile_overviews", "datavoice_read_profile", "datavoice_rule_propose", "datavoice_rule_review",
@@ -135,6 +135,7 @@ test("PG CSV 解析与本地数据库发现：只把 .db/.sqlite 入库候选，
 
 test("标准 DSH apply 装配与 disposer 清理：导出契约干净，启用挂服务注册工具，清理彻底卸载", (t) => {
   assert.deepEqual(Object.keys(mod).sort(), ["Config", "DataVoiceError", "DataVoiceStore", "apply", "inject"]);
+  // 核心依赖仅需 tools/workspaceRegistry/configEditor；llm/agentDefaultModel 按需 ctx.get，缺失时不影响插件加载
   assert.deepEqual(mod.inject, ["tools", "workspaceRegistry", "configEditor"]);
 
   const d = useTempDir(t);

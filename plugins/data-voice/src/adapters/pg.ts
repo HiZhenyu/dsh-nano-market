@@ -15,7 +15,7 @@ const execFileP = promisify(execFile);
 const MAX_ROWS = 2000;
 const TABLE_ID = /^[A-Za-z0-9_.-]+$/;
 
-export function findPsql(): string {
+function findPsql(): string {
   const candidates: string[] = [];
   if (process.env.DATAVOICE_PSQL) candidates.push(process.env.DATAVOICE_PSQL);
   const home = homedir();
@@ -151,7 +151,7 @@ const pgAdapter: DataAdapter = {
   auth: 'connection-params',
   prerequisites: [{ name: 'psql 或 psycopg2', check: 'psql --version', guide: '推荐安装 psql 客户端；若本机无 psql，插件自动使用 python3 + psycopg2（pip install psycopg2-binary）' }],
   async listTables(cfg: SourceConfig): Promise<TableRef[]> {
-    const sql = "SELECT table_schema, table_name FROM information_schema.tables WHERE table_type='BASE TABLE' AND table_schema NOT IN ('pg_catalog','information_schema') ORDER BY table_schema, table_name";
+    const sql = "SELECT table_schema, table_name FROM information_schema.tables WHERE table_type='BASE TABLE' AND table_schema NOT IN ('pg_catalog','information_schema') ORDER BY table_schema, table_name LIMIT 2000";
     const out = await runPsql(pgConnOf(cfg), sql);
     return parseCsv(out).map((r) => {
       const schema = String(r.table_schema || 'public');

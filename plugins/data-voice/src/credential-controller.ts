@@ -48,7 +48,9 @@ export function createCredentialController(deps: Deps) {
   let currentServer: http.Server | null = null;
   let pendingResolveUrl = '';
   let running = false;
-  let pendingAction: string | null = null;
+  let disposedCc = false;
+  const pendingTimersCc = new Set<ReturnType<typeof setTimeout>>();
+  const pendingQueue: string[] = [];
 
   let gcloudLoginInflight = false;
   let migratedOnce = false;
@@ -492,7 +494,8 @@ export function createCredentialController(deps: Deps) {
   };
 
   const handle = async (raw: string): Promise<void> => {
-    if (running) { pendingAction = raw; return; }
+    if (disposedCc) return;
+    if (running) { if (pendingQueue.length < 50) pendingQueue.push(raw); return; }
     running = true;
     try {
       await handleOne(raw);
@@ -501,10 +504,11 @@ export function createCredentialController(deps: Deps) {
       await buildAndPublish().catch(() => {});
     } finally {
       running = false;
-      if (pendingAction) { const next = pendingAction; pendingAction = null; setTimeout(() => { void handle(next); }, 100); }
+      const next = pendingQueue.shift();
+      if (next && !disposedCc) { const t = setTimeout(() => { pendingTimersCc.delete(t); if (!disposedCc) void handle(next).catch(() => {}); }, 100); pendingTimersCc.add(t); try { (t as unknown as { unref?: () => void }).unref?.(); } catch { } }
     }
   };
 
-  const dispose = () => { if (currentServer) { try { currentServer.close(); } catch { } currentServer = null; } };
-  return { handle, buildAndPublish, getSnapshotState: () => oauthFlow, dispose };
+  const dispose = () => { disposedCc = true; pendingQueue.length = 0; for (const t of pendingTimersCc) clearTimeout(t); pendingTimersCc.clear(); if (currentServer) { try { currentServer.close(); } catch { } currentServer = null; } };
+  return { handle, buildAndPublish, dispose };
 }

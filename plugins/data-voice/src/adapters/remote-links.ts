@@ -187,7 +187,7 @@ export function normalizeLarkValue(v: unknown): unknown {
   return String(v);
 }
 
-export function inferSimpleType(values: unknown[]): string {
+function inferSimpleType(values: unknown[]): string {
   const nonNull = values.filter((x) => x !== null && x !== undefined && x !== '');
   if (!nonNull.length) return 'string';
   if (nonNull.every((x) => typeof x === 'number')) return 'float';

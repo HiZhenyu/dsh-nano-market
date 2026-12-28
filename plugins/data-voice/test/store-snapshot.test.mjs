@@ -46,8 +46,8 @@ test("store 数据档案（纯 JSON）：落盘 profile.json、displayName/note 
   const ap = await s.approveRule("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", direct: { action: "add_rule", bucket: "business_rules", rules_name: "含税口径", content: "金额字段为含税价", rationale: "用户确认的基础口径规范" } });
   assert.equal(ap.assignedRulesId, 1);
   const refreshed = await s.upsertSchemaSnapshot("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", schema: { ...TEST_SCHEMA, probedAt: "2026-12-27T12:00:00.000Z" } });
-  assert.equal(refreshed.rules.business_rules.length, 1);
-  assert.equal(refreshed.rules.business_rules[0].content, "金额字段为含税价");
+  assert.equal(refreshed.rules.length, 1);
+  assert.equal(refreshed.rules[0].content, "金额字段为含税价");
 
   const cn = await s.upsertSchemaSnapshot("default", { sourceId: "desktop", tableId: "销售明细", sourceKind: "local", schema: TEST_SCHEMA });
   assert.equal((await s.readProfile("default", "desktop", "销售明细")).table_name, "销售明细");

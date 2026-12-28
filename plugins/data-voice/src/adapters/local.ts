@@ -4,18 +4,16 @@
 //     TXT/MD 等非结构化不作为数据源（设计 §15）；tableId = 相对路径去扩展名（/ → __）
 //   describeSchema：CSV/TSV 首行表头 + 前 20 行类型推断（int/float/bool/string/date）；
 //     JSON 数组取首对象键；JSONL 逐行取并集键
-import { readFile, readdir, stat } from 'node:fs/promises';
-import { createRequire } from 'node:module';
+import { readFile, readdir, stat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
-const nodeRequire = createRequire(import.meta.url);
 // SheetJS xlsx（Apache-2.0）：读取 .xlsx / .xls 首个工作表
 interface SheetWorkbook { SheetNames: string[]; Sheets: Record<string, unknown>; }
 interface XlsxMod {
   read(data: Buffer, opts: { type: 'buffer'; cellDates: boolean }): SheetWorkbook;
   utils: { sheet_to_json(ws: unknown, opts: { defval: null; raw: boolean }): Array<Record<string, unknown>> };
 }
-function xlsxMod(): XlsxMod { return nodeRequire('xlsx') as XlsxMod; }
+function xlsxMod(): XlsxMod { return loadOptionalSync('xlsx') as XlsxMod; }
 
 function sheetVal(v: unknown): unknown {
   if (v instanceof Date) return v.toISOString().slice(0, 10);
@@ -35,10 +33,12 @@ async function readSheetRecords(file: string): Promise<Array<Record<string, unkn
       return out;
     });
   } catch (error) {
+    if ((error as { code?: string })?.code === 'optional-dep-missing') throw error;
     throw new DataVoiceError('bad-data', 'Excel 文件读取失败（非有效 xlsx/xls 或无数据）: ' + path.basename(file) + '（' + (error as Error).message + '）');
   }
 }
 import { DataVoiceError, type ColumnSchema, type SourceConfig, type TableRef } from '../types.js';
+import { loadOptionalSync, loadOptionalAsync } from '../optional-deps.js';
 import type { DataAdapter } from './contract.js';
 
 const TABLE_EXTS: readonly string[] = ['csv', 'tsv', 'json', 'jsonl', 'xlsx', 'xls', 'parquet'];
@@ -99,23 +99,107 @@ function inferColumnType(values: string[]): string {
 async function resolveTableFile(root: string, tableId: string): Promise<string> {
   const st = await stat(root).catch(() => null);
   const candidates: string[] = [];
+  const rawTid = String(tableId || '').trim();
+  if (!rawTid || rawTid.includes('..') || rawTid.startsWith('/') || rawTid.startsWith('\\') || rawTid.includes('\u0000')) {
+    throw new DataVoiceError('bad-table', '表名不合法: ' + tableId);
+  }
   if (st?.isFile()) {
+    // 单文件源：仅允许该文件自身的表标识（防任意表名探测）
+    const baseName = path.basename(root);
+    const stem = baseName.slice(0, baseName.length - extOf(baseName).length - 1);
+    if (rawTid !== baseName && rawTid !== stem) throw new DataVoiceError('bad-table', '单文件源中不存在表: ' + tableId);
     candidates.push(root);
   } else if (st?.isDirectory()) {
-    // tableId = 相对路径去扩展名（/ → __）；反推相对路径，逐个试白名单扩展名
-    const rel = tableId.split('__').join(path.sep);
-    for (const ext of TABLE_EXTS) candidates.push(path.join(root, rel + '.' + ext));
+    const rootAbs = path.resolve(root);
+    const rootPrefix = rootAbs.endsWith(path.sep) ? rootAbs : rootAbs + path.sep;
+    const rel = rawTid.split('__').join(path.sep);
+    for (const ext of TABLE_EXTS) {
+      const full = path.resolve(rootAbs, rel + '.' + ext);
+      // 目录包含硬校验：解析后的绝对路径必须严格位于 root 内部，杜绝任何路径穿越读取源目录外文件
+      if (!full.startsWith(rootPrefix)) throw new DataVoiceError('bad-table', '表路径超出数据源目录范围，已拒绝: ' + tableId);
+      candidates.push(full);
+    }
   }
+  const realRoot = await realpath(root).catch(() => path.resolve(root));
+  const realPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
   for (const c of candidates) {
     const s = await stat(c).catch(() => null);
-    if (s?.isFile()) return c;
+    if (s?.isFile()) {
+      // 软链接越界校验：即使路径字符串在 root 内，若经符号链接解析后指向 root 外部也拒绝读取
+      const realFile = await realpath(c).catch(() => '');
+      if (st?.isDirectory() && (!realFile || !realFile.startsWith(realPrefix))) {
+        throw new DataVoiceError('bad-table', '表路径经符号链接指向数据源目录之外，已拒绝: ' + tableId);
+      }
+      return realFile || c;
+    }
   }
   throw new DataVoiceError('bad-table', '表未找到: ' + tableId);
 }
 
+/** 流式读取 CSV/TSV 前 limit+1 条逻辑记录（支持引号内逗号与换行），读满即关闭流，避免大文件全量载入内存 */
+async function readDelimitedHead(file: string, delim: string, maxRecords: number): Promise<string[][]> {
+  const { createReadStream } = await import("node:fs");
+  return new Promise<string[][]>((resolve, reject) => {
+    const stream = createReadStream(file, { encoding: "utf8", highWaterMark: 64 * 1024 });
+    const out: string[][] = [];
+    let cur: string[] = [], field = "", inQuotes = false, firstChunk = true, settled = false, carry = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true; stream.destroy();
+      resolve(out.filter((r) => !(r.length === 1 && r[0].trim() === "")));
+    };
+    const pushField = () => { cur.push(field); field = ""; };
+    const pushRow = () => { pushField(); if (cur.length > 1 || (cur.length === 1 && cur[0] !== "")) out.push(cur); cur = []; };
+    stream.on("data", (chunk: string) => {
+      if (settled) return;
+      let s = String(chunk);
+      if (firstChunk) { firstChunk = false; if (s.charCodeAt(0) === 0xfeff) s = s.slice(1); }
+      let startIdx = 0;
+      if (carry) {
+        carry = false;
+        if (s[0] === String.fromCharCode(34)) { field += String.fromCharCode(34); startIdx = 1; } else inQuotes = false;
+      }
+      for (let i = startIdx; i < s.length; i++) {
+        const c = s[i];
+        if (inQuotes) {
+          if (c === String.fromCharCode(34)) { if (i === s.length - 1) { carry = true; break; } if (s[i + 1] === String.fromCharCode(34)) { field += String.fromCharCode(34); i++; } else inQuotes = false; }
+          else field += c;
+        } else if (c === String.fromCharCode(34)) inQuotes = true;
+        else if (c === delim) pushField();
+        else if (c === "\n" || c === "\r") { if (c === "\r" && i + 1 < s.length && s[i + 1] === "\n") i++; pushRow(); if (out.length >= maxRecords) { finish(); return; } }
+        else field += c;
+      }
+    });
+    stream.on("end", () => {
+      if (settled) return;
+      if (field !== "" || cur.length) pushRow();
+      settled = true;
+      resolve(out.filter((r) => !(r.length === 1 && r[0].trim() === "")));
+    });
+    stream.on("error", (e) => { if (!settled) { settled = true; reject(e); } });
+  });
+}
+
+/** shared：root + tableId → 归一化 ColumnSchema（各库 schema 差异在此归一化，设计 §6）。 */
+function extOf(file: string): string {
+  return path.extname(file).toLowerCase().replace(/^\./, '');
+}
+
+function describeRecords(recs: Array<Record<string, unknown>>, label: string): ColumnSchema {
+  if (recs.length === 0) throw new DataVoiceError('bad-data', '表为空或无对象记录: ' + label);
+  const keys: string[] = [];
+  for (const r of recs) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
+  const columns = keys.map((name) => {
+    const values = recs.map((r) => (r[name] === undefined || r[name] === null ? '' : String(r[name]))).filter((v) => v !== '');
+    const nullable = recs.some((r) => r[name] === undefined || r[name] === null || r[name] === '');
+    return { name, type: inferColumnType(values), nullable, ...(values.length > 0 ? { sample: values[0] } : {}) };
+  });
+  return { columns, probedAt: new Date().toISOString() };
+}
+
 async function readParquetRecords(file: string, limit = 2000): Promise<Array<Record<string, unknown>>> {
   try {
-    const { asyncBufferFromFile, parquetRead, toJson } = await import('hyparquet');
+    const { asyncBufferFromFile, parquetRead, toJson } = await loadOptionalAsync('hyparquet');
     const buf = await asyncBufferFromFile(file);
     const records: Array<Record<string, unknown>> = [];
     await parquetRead({
@@ -134,26 +218,12 @@ async function readParquetRecords(file: string, limit = 2000): Promise<Array<Rec
       return o;
     });
   } catch (error) {
+    if ((error as { code?: string })?.code === 'optional-dep-missing') throw error;
     throw new DataVoiceError('bad-data', 'Parquet 文件读取失败: ' + path.basename(file) + '（' + (error as Error).message + '）');
   }
 }
 
-function describeRecords(recs: Array<Record<string, unknown>>, label: string): ColumnSchema {
-  if (recs.length === 0) throw new DataVoiceError('bad-data', '表为空或无对象记录: ' + label);
-  const keys: string[] = [];
-  for (const r of recs) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
-  const columns = keys.map((name) => {
-    const values = recs.map((r) => (r[name] === undefined || r[name] === null ? '' : String(r[name]))).filter((v) => v !== '');
-    const nullable = recs.some((r) => r[name] === undefined || r[name] === null || r[name] === '');
-    return { name, type: inferColumnType(values), nullable, ...(values.length > 0 ? { sample: values[0] } : {}) };
-  });
-  return { columns, probedAt: new Date().toISOString() };
-}
-function extOf(file: string): string {
-  return path.extname(file).toLowerCase().replace(/^\./, '');
-}
-
-/** shared：root（目录或文件）→ 表清单。demo 适配器复用（设计：demo = rootPath 指向包内 assets/demo 的 local 特例）。 */
+/** shared：root（目录或文件）→ 表清单。demo 适配器复用。 */
 export async function listTablesInRoot(root: string, cfg: SourceConfig): Promise<TableRef[]> {
   let st;
   try { st = await stat(root); } catch {
@@ -186,7 +256,6 @@ export async function listTablesInRoot(root: string, cfg: SourceConfig): Promise
   return refs;
 }
 
-/** shared：root + tableId → 归一化 ColumnSchema（各库 schema 差异在此归一化，设计 §6）。 */
 export async function describeTableInRoot(root: string, _cfg: SourceConfig, tableId: string): Promise<ColumnSchema> {
   const file = await resolveTableFile(root, tableId);
   const ext = extOf(file);
@@ -244,7 +313,7 @@ export async function sampleTableInRoot(root: string, _cfg: SourceConfig, tableI
   const file = await resolveTableFile(root, tableId);
   const ext = extOf(file);
   if (ext === 'csv' || ext === 'tsv') {
-    const rows = parseDelimited(await readFile(file, 'utf8'), ext === 'tsv' ? '\t' : ',');
+    const rows = await readDelimitedHead(file, ext === 'tsv' ? '\t' : ',', limit + 1);
     if (rows.length === 0) return [];
     const header = rows[0].map((h) => h.trim());
     return rows.slice(1, 1 + limit).map((r) => {
