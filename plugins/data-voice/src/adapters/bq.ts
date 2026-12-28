@@ -8,7 +8,7 @@ import { mapColumnType, assertReadOnlySql, wrapSqlWithLimit } from "../sql-util.
 import { DataVoiceError } from "../types.js";
 import type { DataAdapter } from "./contract.js";
 import { curlJson } from "../http-curl.js";
-import { getGoogleAccessToken, getCredentialsDataDir, getHiddenCredDir, loadAuthSettings, readShellEnv, scopeHasBq, tokenScopeText } from "../credentials.js";
+import { getGoogleAccessToken, getCredentialsDataDir, getHiddenCredDir, loadAuthSettings, readShellEnv, scopeHasBq, tokenScopeText, findGcloudBin, readLocalGcloudCredential } from "../credentials.js";
 
 const execFileP = promisify(execFile);
 const BT = String.fromCharCode(96);
@@ -40,7 +40,7 @@ function findBqCli(): string | null {
   const cands: string[] = [];
   if (process.env.DATAVOICE_BQ_CLI) cands.push(process.env.DATAVOICE_BQ_CLI);
   for (const d of String(process.env.PATH || "").split(path.delimiter).filter(Boolean)) cands.push(path.join(d, "bq"));
-  cands.push("/usr/local/bin/bq", path.join(homedir(), ".local/bin/bq"), "/opt/homebrew/bin/bq");
+  cands.push("/usr/local/bin/bq", path.join(homedir(), ".local/bin/bq"), "/opt/homebrew/bin/bq", path.join(homedir(), "google-cloud-sdk/bin/bq"));
   for (const c of cands) { try { accessSync(c, constants.X_OK); return c; } catch { } }
   return null;
 }
@@ -49,7 +49,7 @@ let gcloudProjectCache: { at: number; val: string } | null = null;
 async function gcloudDefaultProject(): Promise<string> {
   if (gcloudProjectCache && Date.now() - gcloudProjectCache.at < 60000) return gcloudProjectCache.val;
   try {
-    const { stdout } = await execFileP("gcloud", ["config", "get-value", "project"], { timeout: 8000 });
+    const { stdout } = await execFileP(findGcloudBin() || "gcloud", ["config", "get-value", "project"], { timeout: 8000 });
     const v = String(stdout || "").trim();
     if (v && v !== "(unset)") { gcloudProjectCache = { at: Date.now(), val: v }; return v; }
   } catch { }
@@ -70,7 +70,7 @@ interface BqCand { accessToken: string; sourceLabel: string; scope: string }
 async function fetchCandByOption(optionId: string, labelHint?: string): Promise<BqCand | null> {
   try {
     const dataDir = getCredentialsDataDir();
-    const tk = await getGoogleAccessToken(dataDir, optionId);
+    const tk = await getGoogleAccessToken(dataDir, optionId, { purpose: "bigquery" });
     if (!tk || !tk.accessToken) return null;
     const sc = tokenScopeText(tk.scope) || (optionId === "gcloud-adc:default" ? "https://www.googleapis.com/auth/cloud-platform" : "");
     if (sc && !scopeHasBq(sc)) return { accessToken: tk.accessToken, sourceLabel: labelHint || optionId, scope: sc }; // 仍返回（可能实际接口允许），由 HTTP 状态判断
@@ -152,56 +152,69 @@ export async function inspectBqAccess(): Promise<any> {
   const dataDir = getCredentialsDataDir();
   const settings: any = await loadAuthSettings(dataDir).catch(() => ({}));
   const activeOptionId = String(settings.bqGoogleOptionId || (settings as any).bqActiveOptionId || "gcloud-adc:default");
-  // 获取 gcloud 账号邮箱
+  // 获取 gcloud 账号邮箱与本地服务账号信息
   let accountEmail = "";
   try {
-    const { stdout } = await execFileP("gcloud", ["config", "get-value", "account"], { timeout: 6000 });
+    const { stdout } = await execFileP(findGcloudBin() || "gcloud", ["config", "get-value", "account"], { timeout: 6000 });
     const v = String(stdout || "").trim();
     if (v && v !== "(unset)") accountEmail = v;
   } catch { }
+  const localG = await readLocalGcloudCredential().catch(() => null);
 
-  // 组装可选身份列表：gcloud 登录态 + 隐藏目录 OAuth 凭据
+  // 组装可选身份列表：gcloud 登录态/本地服务账号 + 隐藏目录凭据（含 OAuth 与 service_account）
   const accounts: Array<{ id: string; kind: string; label: string; email: string; bqReady: boolean }> = [];
-  if (accountEmail || await getGoogleAccessToken(dataDir, "gcloud-adc:default").then((t) => !!t.accessToken).catch(() => false)) {
-    accounts.push({ id: "gcloud-adc:default", kind: "gcloud", label: (accountEmail || "gcloud 登录态") + "（gcloud 登录态）", email: accountEmail, bqReady: true });
+  const hasLocalGcloud = !!(accountEmail || localG || await getGoogleAccessToken(dataDir, "gcloud-adc:default", { purpose: "bigquery" }).then((t) => !!t.accessToken).catch(() => false));
+  if (hasLocalGcloud) {
+    const kindLabel = localG && localG.kind === "service_account" ? "服务账号 · 免浏览器直连" : "gcloud 登录态";
+    const em = (localG && localG.kind === "service_account" ? localG.clientEmail : "") || accountEmail || "gcloud 登录态";
+    accounts.push({ id: "gcloud-adc:default", kind: "gcloud", label: em + "（" + kindLabel + "）", email: em, bqReady: false });
   }
   try {
     const gdir = path.join(getHiddenCredDir(), "google");
     for (const f of (await (await import("node:fs/promises")).readdir(gdir)).filter((x) => x.endsWith(".json"))) {
       try {
         const rec = JSON.parse(await (await import("node:fs/promises")).readFile(path.join(gdir, f), "utf8"));
-        if (!rec.refresh_token) continue;
+        const isSa = rec.kind === "service_account" || (rec.client_email && rec.private_key);
+        if (!rec.refresh_token && !isSa) continue;
         const id = String(rec.id || f.replace(".json", ""));
-        const em = String(rec.email || "").trim();
+        const em = String(rec.email || rec.client_email || "").trim();
         const sc = Array.isArray(rec.scopes) ? rec.scopes.join(" ") : String(rec.scopes || "");
-        accounts.push({ id, kind: "oauth", label: (em || "Google OAuth 账号") + "（OAuth 授权）", email: em, bqReady: scopeHasBq(sc) });
+        accounts.push({
+          id,
+          kind: isSa ? "service_account" : "oauth",
+          label: (em || (isSa ? "服务账号" : "Google OAuth 账号")) + (isSa ? "（服务账号密钥）" : "（OAuth 授权）"),
+          email: em,
+          bqReady: scopeHasBq(sc),
+        });
       } catch { }
     }
   } catch { }
 
-  // 若当前 active 是 OAuth 且 scopes 不含 BQ 则 readyNow=false 触发引导（提示增量授权 BQ，保留原 scope）
   const activeAcc = accounts.find((a) => a.id === activeOptionId) || accounts[0];
   const effectiveOptId = activeAcc ? activeAcc.id : "gcloud-adc:default";
-  let readyNow = !!(activeAcc && activeAcc.bqReady);
-  let authModeLabel = activeAcc ? (activeAcc.label + (activeAcc.bqReady ? " · 无需重复认证" : " · 缺 BigQuery scope")) : "";
-  // 探测该项目列表（使用有效凭据）
-  let projects: Array<{ projectId: string; name: string }> = [];
-  if (Date.now() - bqProjectsCache.at < 60000) {
-    projects = bqProjectsCache.list.slice();
-  }
+  let readyNow = false;
+  let authModeLabel = activeAcc ? (activeAcc.label + " · 待验证") : "需配置 BigQuery 访问凭据";
+  // 探测该项目列表（使用有效凭据，真实拿到 token 且 BQ 接口可用才认定 readyNow）
+  let projects: Array<{ projectId: string; name: string }> = Date.now() - bqProjectsCache.at < 15000 ? bqProjectsCache.list.slice() : [];
   const cand = await fetchCandByOption(effectiveOptId, activeAcc ? activeAcc.label : "BQ 账号");
   if (cand && cand.accessToken) {
     try {
-      const r = await curlJson("GET", "https://bigquery.googleapis.com/bigquery/v2/projects?maxResults=100", { headers: { Authorization: "Bearer " + cand.accessToken }, timeoutSec: 8 });
+      const r = await curlJson("GET", "https://bigquery.googleapis.com/bigquery/v2/projects?maxResults=100", { headers: { Authorization: "Bearer " + cand.accessToken }, timeoutSec: 10 });
       if (r.status >= 200 && r.status < 300 && r.data && Array.isArray(r.data.projects)) {
         projects = r.data.projects.map((p: any) => ({ projectId: String((p.projectReference && p.projectReference.projectId) || p.id || ""), name: String(p.friendlyName || p.name || "") })).filter((x: { projectId: string; name: string }) => x.projectId);
         bqProjectsCache = { at: Date.now(), list: projects };
-        if (!readyNow) { readyNow = true; authModeLabel = (activeAcc ? activeAcc.label : "当前 BQ 账号") + " · 直接可用"; }
+        readyNow = true;
+        authModeLabel = (activeAcc ? activeAcc.label : "当前 BQ 账号") + " · 直接可用";
       }
     } catch { }
+    if (!readyNow && scopeHasBq(cand.scope || "")) {
+      readyNow = true;
+      authModeLabel = (activeAcc ? activeAcc.label : "当前 BQ 账号") + " · BigQuery 权限就绪";
+    }
   }
   if (dp && !projects.some((x) => x.projectId === dp)) projects.unshift({ projectId: dp, name: "默认项目" });
-  return { readyNow, authModeLabel: authModeLabel || "需授权 BigQuery", accountEmail, activeOptionId: effectiveOptId, defaultProject: dp, projects, accounts };
+  const outAccounts = accounts.map((a) => (a.id === effectiveOptId ? { ...a, bqReady: readyNow } : a));
+  return { readyNow, authModeLabel: authModeLabel || "需授权 BigQuery", accountEmail, activeOptionId: effectiveOptId, defaultProject: dp, projects, accounts: outAccounts };
 }
 export function clearBqCache(): void { lastGoodCandIdx = 0; bqProjectsCache = { at: 0, list: [] }; }
 

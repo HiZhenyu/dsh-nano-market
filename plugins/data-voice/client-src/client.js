@@ -51,7 +51,28 @@ async function loadIndex(ctx) {
       if (snap && snap.value && typeof snap.value.dataDir === "string") dataDir = snap.value.dataDir.trim().replace(/\/+$/, "");
     } catch { }
     primaryAbs = dataDir ? (dataDir + "/index.json") : "~/.datavoice/index.json";
-    const cachedForCurrent = () => (__dvLastSnapshot && __dvLastSnapshotAbs === primaryAbs ? __dvLastSnapshot : null);
+    const cachedForCurrent = () => (__dvLastSnapshot && (__dvLastSnapshotAbs === primaryAbs || __dvLastSnapshotAbs === "__http__") ? __dvLastSnapshot : null);
+    // 优先经后端同源 HTTP 路由直读 index.json（无需 session.list/wf.read，不受 workspaceFiles roots 与版本签名限制）
+    if (typeof fetch === "function" && typeof document !== "undefined") {
+      try {
+        const u = new URL("plugins/data-voice/index.json", document.baseURI || window.location.href);
+        u.searchParams.set("_t", String(Date.now()));
+        const ac = new AbortController();
+        const tm = setTimeout(() => { try { ac.abort(); } catch { } }, 8000);
+        try {
+          const r = await fetch(u.href, { credentials: "include", cache: "no-store", signal: ac.signal });
+          if (r && r.ok) {
+            const j = await r.json();
+            if (j && Array.isArray(j.sources)) {
+              __dvLastSnapshot = j;
+              __dvLastSnapshotAbs = "__http__";
+              saveIndexCache();
+              return j;
+            }
+          }
+        } finally { clearTimeout(tm); }
+      } catch { /* HTTP 通道不可用时回退 wf.read */ }
+    }
     const sess = typeof ctx.get === "function" ? ctx.get("remote.session") : (ctx.remote && ctx.remote.session);
     const wf = typeof ctx.get === "function" ? ctx.get("remote.workspaceFiles") : (ctx.remote && ctx.remote.workspaceFiles);
     if (!wf || typeof wf.read !== "function") return cachedForCurrent();
@@ -67,7 +88,12 @@ async function loadIndex(ctx) {
     // 单请求直读主数据目录快照（不再扫描工作区目录，也不回退到无关工作区的快照冒充当前目录数据）
     const tryReadAbs = async (sid, abs) => {
       try {
-        const hit = parseOk(await wf.read(sid, abs, {}));
+        let res = null;
+        try { res = await wf.read(sid, abs, {}); } catch { }
+        let hit = parseOk(res);
+        if (!hit) {
+          try { hit = parseOk(await wf.read(sid, { path: abs }, {})); } catch { }
+        }
         if (hit) {
           __dvLastIndexLoc = { sessionId: sid, abs };
           __dvLastSnapshot = hit;
@@ -2868,6 +2894,11 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     );
   };
 
+  // BigQuery 授权反馈与服务账号输入状态
+  const [bqOauthCbUrl, setBqOauthCbUrl] = React.useState("");
+  const [bqSaOpen, setBqSaOpen] = React.useState(false);
+  const [bqSaJson, setBqSaJson] = React.useState("");
+
   // 底部预览区结果
   const cp = (index && index.candidatePreview && curCand && index.candidatePreview.key === curCandKey) ? index.candidatePreview : null;
   const previewBody = pvBusy
@@ -3002,7 +3033,8 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
 
   // 新建数据源视图：三种类型并列 + 公共设置带 + 底部预览与操作栏
   const runCred = async (payload) => {
-    if (!writer || !writer.credAction) { setFormErr("凭据通道未就绪，请刷新页面"); return; }
+    if (!writer || !writer.credAction) { setFormErr("凭据通道未就绪，请刷新页面"); return false; }
+    setFormErr("");
     setCredBusy(true);
     try {
       await writer.credAction(payload);
@@ -3414,22 +3446,97 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   };
   const addBqAccount = () => { setFormErr(""); void runCred({ action: "start-google-oauth", purpose: "bigquery", newAccount: true }); };
 
-  const bqStatusView = bqAuthorizing
-    ? React.createElement("div", { style: { marginBottom: "8px", padding: "9px 10px", borderRadius: "9px", background: "rgba(59,130,246,0.06)" } },
-        React.createElement("div", { style: { display: "flex", gap: "10px", alignItems: "center" } },
-          renderQr(cs.oauthFlow.qrDataUrl),
-          React.createElement("div", null,
-            React.createElement("div", { style: { fontWeight: 600, fontSize: "11.5px" } }, "请在浏览器完成 Google 账号授权…"),
-            React.createElement("div", { style: { marginTop: "5px", fontSize: "11px" } }, primaryLink(cs.oauthFlow.verificationUrl, "打开授权页")),
-            React.createElement("div", { style: { ...small, fontSize: "10.5px", marginTop: "4px" } }, "只授权 BigQuery 只读权限，不影响其他账号"))))
-    : curAccBqReady
-      ? React.createElement("div", { style: { marginBottom: "8px", padding: "7px 9px", borderRadius: "8px", background: "rgba(34,197,94,0.07)", fontSize: "11px", color: "#15803d", lineHeight: 1.45 } },
-          "✓ 当前账号即可读取 BigQuery（免重复认证）",
-          bqInfo && bqInfo.projects && bqInfo.projects.length ? React.createElement("div", { style: { color: "var(--dsw-alias-label-secondary)", fontSize: "10.5px" } }, "已自动发现 " + bqInfo.projects.length + " 个可访问项目") : null)
-      : React.createElement("div", { style: { marginBottom: "8px", padding: "9px 10px", borderRadius: "9px", background: "rgba(245,158,11,0.08)", fontSize: "11px", lineHeight: 1.5 } },
-          React.createElement("div", { style: { fontWeight: 600 } }, "当前所选账号还缺 BigQuery 读取权限"),
-          React.createElement("div", { style: { ...small, fontSize: "10.5px", margin: "3px 0 6px" } }, "增量授权只给这个账号加上 BigQuery 只读权限，原有其他权限保留"),
-          React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runCred({ action: "start-google-oauth", purpose: "bigquery", keepExistingScopes: true }) }, "一键授权 BigQuery"));
+  // 服务账号验证成功后自动清空输入框并收起折叠区（失败保留原文方便修正）
+  React.useEffect(() => {
+    if (cs && cs.oauthFlow && cs.oauthFlow.status === "success" && cs.oauthFlow.purpose === "bigquery" && bqSaJson) {
+      setBqSaJson(""); setBqSaOpen(false);
+    }
+  }, [cs && cs.oauthFlow && cs.oauthFlow.status, cs && cs.oauthFlow && cs.oauthFlow.purpose]);
+
+  // BQ 账号就绪且尚未填项目时自动填入默认项目/首个可用项目（触发既有自动预览链路）
+  React.useEffect(() => {
+    if (!showForm || draft.mode !== "bq") return;
+    if ((draft.bqProject || "").trim() || !curAccBqReady) return;
+    const p0 = bqProjects[0];
+    const autoP = String((bqInfo && bqInfo.defaultProject) || (typeof p0 === "string" ? p0 : (p0 && p0.projectId) || "") || "").trim();
+    if (!autoP || !/^[A-Za-z0-9:-]+$/.test(autoP)) return;
+    setDraft((prev) => (prev.mode === "bq" && !(prev.bqProject || "").trim() ? Object.assign({}, prev, { bqProject: autoP, ...fillName("BQ-" + autoP, prev) }) : prev));
+  }, [showForm, draft.mode, draft.bqProject, curAccBqReady, bqInfo && bqInfo.defaultProject, bqProjects.length]);
+
+  const bqOauthFlow = cs && cs.oauthFlow ? cs.oauthFlow : null;
+  const bqShowFlowBanner = !!(bqOauthFlow && bqOauthFlow.status !== "idle" && (!bqOauthFlow.purpose || bqOauthFlow.purpose === "bigquery"));
+  const bqSubmitCallbackUrl = () => {
+    const u = bqOauthCbUrl.trim();
+    if (!u || credBusy) return;
+    setBqOauthCbUrl("");
+    void runCred({ action: "complete-google-oauth", callbackUrl: u });
+  };
+  const bqCallbackInputRow = React.createElement("div", { style: { marginTop: "8px", display: "flex", gap: "6px", alignItems: "stretch", flexWrap: "wrap" } },
+    React.createElement("input", {
+      type: "text", value: bqOauthCbUrl, onChange: (e) => setBqOauthCbUrl(e.target.value),
+      placeholder: "粘贴浏览器跳转后的完整网址（http://127.0.0.1:...?code=...）",
+      onKeyDown: (e) => { if (e.key === "Enter") { e.preventDefault(); bqSubmitCallbackUrl(); } },
+      style: { flex: 1, minWidth: "200px", boxSizing: "border-box", border: "1px solid rgba(15,23,42,0.16)", borderRadius: "6px", padding: "6px 8px", fontSize: "11px", background: "#fff" },
+    }),
+    React.createElement(Btn, { variant: "primary", size: "sm", disabled: !bqOauthCbUrl.trim() || credBusy, onClick: bqSubmitCallbackUrl }, "提交并完成授权")
+  );
+
+  let bqFlowBanner = null;
+  if (bqShowFlowBanner && bqOauthFlow) {
+    if (bqOauthFlow.status === "error") {
+      bqFlowBanner = React.createElement(
+        "div",
+        { style: { marginBottom: "8px", padding: "10px 12px", borderRadius: "9px", background: "rgba(239,68,68,0.07)", border: "1px solid rgba(239,68,68,0.22)", fontSize: "11.5px", color: "#b91c1c", lineHeight: 1.55 } },
+        React.createElement("div", { style: { fontWeight: 600, wordBreak: "break-word" } }, "授权提示：" + (bqOauthFlow.message || "操作未完成")),
+        bqCallbackInputRow,
+        React.createElement("button", { type: "button", className: "dv-link-btn", style: { marginTop: "6px", fontSize: "11px", color: "#dc2626" }, onClick: () => { setBqOauthCbUrl(""); void runCred({ action: "clear-oauth-state" }); } }, "清除此提示")
+      );
+    } else if (bqOauthFlow.status === "authorizing") {
+      bqFlowBanner = React.createElement(
+        "div",
+        { style: { marginBottom: "8px", padding: "10px 12px", borderRadius: "9px", background: "rgba(59,130,246,0.06)", border: "1px solid rgba(59,130,246,0.2)", fontSize: "11.5px", color: "#1e3a8a", lineHeight: 1.55 } },
+        React.createElement("div", { style: { fontWeight: 600 } }, bqOauthFlow.message || "等待 Google 授权…"),
+        bqOauthFlow.verificationUrl ? React.createElement("div", { style: { marginTop: "6px", fontSize: "11.5px" } }, primaryLink(bqOauthFlow.verificationUrl, "点击打开 Google 授权页（新窗口）↗")) : null,
+        bqOauthFlow.qrDataUrl ? React.createElement("div", { style: { marginTop: "6px" } }, renderQr(bqOauthFlow.qrDataUrl)) : null,
+        React.createElement("div", { style: { ...small, fontSize: "10.5px", marginTop: "6px" } }, "提示：在本机电脑浏览器打开授权页可直接自动完成；若通过域名远程访问服务器，授权后页面停在 127.0.0.1 打不开，复制地址栏完整网址粘贴到下方即可。"),
+        bqCallbackInputRow,
+        React.createElement("button", { type: "button", className: "dv-link-btn", style: { marginTop: "6px", fontSize: "11px", color: "#64748b" }, onClick: () => { setBqOauthCbUrl(""); void runCred({ action: "clear-oauth-state" }); } }, "取消本次授权")
+      );
+    } else {
+      bqFlowBanner = React.createElement(
+        "div",
+        { style: { marginBottom: "8px", padding: "9px 11px", borderRadius: "9px", background: "rgba(34,197,94,0.08)", border: "1px solid rgba(34,197,94,0.2)", fontSize: "11.5px", color: "#15803d", lineHeight: 1.5, display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" } },
+        React.createElement("span", { style: { flex: 1, minWidth: "180px" } }, bqOauthFlow.message || "授权已完成"),
+        React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", color: "#15803d" }, onClick: () => void runCred({ action: "clear-oauth-state" }) }, "知道了")
+      );
+    }
+  }
+
+  const bqBaseStatusView = curAccBqReady
+    ? React.createElement("div", { style: { marginBottom: "8px", padding: "8px 10px", borderRadius: "8px", background: "rgba(34,197,94,0.07)", fontSize: "11px", color: "#15803d", lineHeight: 1.45 } },
+        "✓ 当前账号即可读取 BigQuery（免重复认证）",
+        bqInfo && bqInfo.authModeLabel ? React.createElement("div", { style: { color: "#475569", fontSize: "10.5px", marginTop: "2px" } }, bqInfo.authModeLabel) : null,
+        bqInfo && bqInfo.projects && bqInfo.projects.length ? React.createElement("div", { style: { color: "var(--dsw-alias-label-secondary)", fontSize: "10.5px" } }, "已自动发现 " + bqInfo.projects.length + " 个可访问项目" + (draft.bqProject ? "（当前项目 " + draft.bqProject + "）" : "")) : null)
+    : React.createElement("div", { style: { marginBottom: "8px", padding: "9px 10px", borderRadius: "9px", background: "rgba(245,158,11,0.08)", fontSize: "11px", lineHeight: 1.5 } },
+        React.createElement("div", { style: { fontWeight: 600 } }, "当前所选账号还缺 BigQuery 读取权限"),
+        bqInfo && bqInfo.authModeLabel ? React.createElement("div", { style: { ...small, fontSize: "10.5px", marginTop: "2px", color: "#92400e" } }, bqInfo.authModeLabel) : null,
+        React.createElement("div", { style: { ...small, fontSize: "10.5px", margin: "3px 0 6px" } }, "有 OAuth 客户端可点下方一键授权；服务器/无 OAuth 客户端推荐直接粘贴服务账号密钥 JSON 免浏览器直连"),
+        React.createElement("div", { style: { display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap" } },
+          React.createElement(Btn, { variant: "primary", size: "sm", disabled: bqAuthorizing || credBusy, onClick: () => void runCred({ action: "start-google-oauth", purpose: "bigquery", keepExistingScopes: true }) }, bqAuthorizing ? "等待授权中…" : "一键授权 BigQuery"),
+          React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", fontWeight: 600, color: "#2563eb" }, onClick: () => setBqSaOpen((v) => !v) }, bqSaOpen ? "收起服务账号直连 ▲" : "使用服务账号 JSON 直连（免浏览器）▾")),
+        bqSaOpen ? React.createElement("div", { style: { marginTop: "8px", padding: "8px", borderRadius: "8px", background: "#fff", border: "1px solid rgba(37,99,235,0.2)" } },
+          React.createElement("div", { style: { ...small, fontSize: "10.5px", marginBottom: "5px" } }, "粘贴 Google Cloud 服务账号密钥 JSON（含 client_email、private_key）。将自动用 BigQuery 只读权限验证连通后再保存启用："),
+          React.createElement("textarea", { value: bqSaJson, onChange: (e) => setBqSaJson(e.target.value), rows: 4, placeholder: '{"type":"service_account","project_id":"...","private_key":"...","client_email":"..."}', style: { width: "100%", boxSizing: "border-box", fontSize: "10.5px", fontFamily: "monospace", padding: "6px 8px", borderRadius: "6px", border: "1px solid rgba(15,23,42,0.16)", resize: "vertical" } }),
+          React.createElement("div", { style: { marginTop: "6px", display: "flex", alignItems: "center", gap: "8px" } },
+            React.createElement(Btn, { variant: "primary", size: "sm", disabled: !bqSaJson.trim() || credBusy, onClick: () => {
+              autoPrevRef.current.key = ""; setBqPickedTables(null);
+              setDraft((prev) => Object.assign({}, prev, { mode: "bq", bqOptionId: "", bqDataset: "" }));
+              void runCred({ action: "save-google-service-account", json: bqSaJson });
+            } }, "验证并启用服务账号"),
+            React.createElement("span", { style: { ...small, fontSize: "10px" } }, "只申请 BigQuery 只读权限")))
+        : null);
+
+  const bqStatusView = React.createElement("div", null, bqFlowBanner, bqBaseStatusView);
 
   const addColBq = React.createElement("div", { className: "dv-clean-card dv-add-card" + (draft.mode === "bq" ? " dv-add-card-on" : "") },
     React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px", cursor: "pointer" }, onClick: () => { setDraft((prev) => ({ ...prev, mode: "bq" })); setFormErr(""); } },

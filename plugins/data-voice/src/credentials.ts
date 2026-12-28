@@ -4,7 +4,7 @@
 //                ③ 工具自身配置（lark-cli profile list / ~/.lark-cli/config.json / ~/.config/gws/*.json）
 //                ④ 进程环境变量与 shell rc 文件（~/.zshrc ~/.bashrc ~/.zshenv ~/.profile 纯文本解析 export）
 import { readFile, writeFile, mkdir, readdir, chmod } from "node:fs/promises";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, accessSync, constants } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { homedir } from "node:os";
@@ -15,6 +15,121 @@ import { curlJson } from "./http-curl.js";
 
 export const GOOGLE_SCOPE_SHEETS = "https://www.googleapis.com/auth/spreadsheets.readonly";
 export const GOOGLE_SCOPE_BQ = "https://www.googleapis.com/auth/bigquery.readonly";
+
+/** 按用途返回最小只读 OAuth scope：BigQuery 用 bigquery.readonly，其它默认 Sheets 只读 */
+export function googleScopeForPurpose(purpose?: string): string {
+  return purpose === "bigquery" ? GOOGLE_SCOPE_BQ : GOOGLE_SCOPE_SHEETS;
+}
+
+/** 服务账号 JWT 构造与 RS256 签名（纯函数，供单测离线验证签名与 scope） */
+export function buildServiceAccountJwt(clientEmail: string, privateKey: string, scope: string): string {
+  const now = Math.floor(Date.now() / 1000);
+  const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
+  const claim = Buffer.from(JSON.stringify({ iss: clientEmail, scope, aud: "https://oauth2.googleapis.com/token", iat: now, exp: now + 3600 })).toString("base64url");
+  const sig = crypto.sign("RSA-SHA256", Buffer.from(header + "." + claim), String(privateKey).replace(/\\n/g, "\n")).toString("base64url");
+  return header + "." + claim + "." + sig;
+}
+
+/** 查找 gcloud CLI（覆盖 PATH 以及官方 Linux/macOS 常见安装目录，避免服务进程 PATH 不含 google-cloud-sdk/bin） */
+export function findGcloudBin(): string | null {
+  const cands: string[] = [];
+  if (process.env.DATAVOICE_GCLOUD_BIN) cands.push(process.env.DATAVOICE_GCLOUD_BIN);
+  for (const d of String(process.env.PATH || "").split(path.delimiter).filter(Boolean)) cands.push(path.join(d, "gcloud"));
+  const home = homedir();
+  cands.push(
+    path.join(home, "google-cloud-sdk", "bin", "gcloud"),
+    "/usr/local/google-cloud-sdk/bin/gcloud",
+    "/opt/google-cloud-sdk/bin/gcloud",
+    "/usr/lib/google-cloud-sdk/bin/gcloud",
+    path.join(home, ".local", "share", "google-cloud-sdk", "bin", "gcloud"),
+    "/snap/bin/gcloud",
+  );
+  for (const c of cands) {
+    try { accessSync(c, constants.X_OK); return c; } catch { /* 继续找 */ }
+  }
+  return null;
+}
+
+/** 读取本机 gcloud 已登录账号的凭据（legacy_credentials/adc.json → credentials.db），不执行外部命令 */
+export async function readLocalGcloudCredential(): Promise<
+  { kind: "service_account"; clientEmail: string; privateKey: string; source: string } |
+  { kind: "oauth"; clientId: string; clientSecret: string; refreshToken: string; source: string } | null
+> {
+  const gDir = path.join(homedir(), ".config", "gcloud");
+  const toExtracted = (obj: Record<string, unknown>, src: string) => {
+    try {
+      const ex = extractGoogleFromObj(obj);
+      if (ex.kind === "service_account" && ex.client_email && ex.private_key) {
+        return { kind: "service_account", clientEmail: ex.client_email, privateKey: ex.private_key, source: src } as const;
+      }
+      if (ex.kind === "oauth" && ex.client_id && ex.client_secret && ex.refresh_token) {
+        return { kind: "oauth", clientId: ex.client_id, clientSecret: ex.client_secret, refreshToken: ex.refresh_token, source: src } as const;
+      }
+    } catch { /* 非有效凭据记录则跳过 */ }
+    return null;
+  };
+  // 1) legacy_credentials/<account>/adc.json（明文 JSON 文件，跨平台直接可读）
+  try {
+    const lcRoot = path.join(gDir, "legacy_credentials");
+    const subs = (await readdir(lcRoot)).sort();
+    for (const s of subs) {
+      const f = path.join(lcRoot, s, "adc.json");
+      if (!existsSync(f)) continue;
+      try {
+        const r = toExtracted(JSON.parse(await readFile(f, "utf8")), "gcloud legacy_credentials");
+        if (r) return r;
+      } catch { }
+    }
+  } catch { }
+  // 2) ~/.config/gcloud/credentials.db（只读 node:sqlite；加密条目 parse 失败自动跳过交给 CLI 兜底）
+  try {
+    const dbFile = path.join(gDir, "credentials.db");
+    if (existsSync(dbFile)) {
+      const { DatabaseSync } = await import("node:sqlite");
+      const db = new DatabaseSync(dbFile, { readOnly: true });
+      try {
+        const rows = db.prepare("SELECT value FROM credentials").all();
+        for (const row of rows) {
+          const rawV = (row as { value?: unknown }).value;
+          const txt = typeof rawV === "string" ? rawV : (rawV instanceof Uint8Array ? Buffer.from(rawV).toString("utf8") : "");
+          if (!txt || txt.trim()[0] !== "{") continue;
+          try {
+            const r = toExtracted(JSON.parse(txt), "gcloud credentials.db");
+            if (r) return r;
+          } catch { }
+        }
+      } finally { db.close(); }
+    }
+  } catch { }
+  return null;
+}
+
+/** 解析用户粘贴的回调地址或授权码：兼容完整 URL、query 串、前后多余空白换行或纯 code */
+export function parseOAuthCallbackInput(input: string): { code?: string; state?: string; error?: string } {
+  const raw = String(input || "").trim();
+  if (!raw) throw new DataVoiceError("bad-params", "请粘贴浏览器跳转后的完整网址（含 code=...），或直接粘贴授权码 code");
+  const fromParams = (sp: URLSearchParams) => {
+    const code = (sp.get("code") || "").trim();
+    const state = (sp.get("state") || "").trim();
+    const error = (sp.get("error") || "").trim();
+    return { ...(code ? { code } : {}), ...(state ? { state } : {}), ...(error ? { error } : {}) };
+  };
+  if (/^https?:\/\//i.test(raw)) {
+    try { return fromParams(new URL(raw).searchParams); } catch { /* 尝试正则兜底 */ }
+  }
+  if (/[?&]code=|\bcode=/.test(raw)) {
+    const q = raw.includes("?") ? raw.slice(raw.indexOf("?") + 1) : raw.replace(/^.*?code=/, "code=");
+    const cleanQ = q.split("#")[0];
+    try { return fromParams(new URLSearchParams(cleanQ)); } catch { /* 正则兜底 */ }
+    const mCode = /(?:^|[?&])code=([^&\s#]+)/.exec(raw);
+    const mState = /(?:^|[?&])state=([^&\s#]+)/.exec(raw);
+    const mErr = /(?:^|[?&])error=([^&\s#]+)/.exec(raw);
+    const dec = (s?: string) => { if (!s) return undefined; try { return decodeURIComponent(s); } catch { return s; } };
+    return { ...(mCode ? { code: dec(mCode[1])! } : {}), ...(mState ? { state: dec(mState[1]) } : {}), ...(mErr ? { error: dec(mErr[1]) } : {}) };
+  }
+  // 纯 code（去掉末尾可能附带的换行/空格）
+  return { code: raw };
+}
 
 export function tokenScopeText(v: unknown): string { return typeof v === "string" ? v : (Array.isArray(v) ? v.join(" ") : ""); }
 function scopeHasSheets(sc: string): boolean { return sc.includes("spreadsheets") || sc.includes("auth/drive"); }
@@ -447,6 +562,18 @@ export async function discoverCredentials(dataDir?: string, force = false): Prom
   if (existsSync(gcloudAdc)) {
     google.push({ id: "gcloud-adc:default", label: "gcloud 默认应用凭证（ADC）", category: "gcloud-file", categoryLabel: "gcloud ADC 文件", sourceDetail: gcloudAdc + "（其默认 scope 不含 Sheets，选中可读性以测试为准）", filePath: gcloudAdc, hasSheetsScope: false });
   }
+  if (!existsSync(gcloudAdc) && !google.some((g) => g.id === "gcloud-adc:default")) {
+    const lg = await readLocalGcloudCredential().catch(() => null);
+    if (lg) {
+      google.push({
+        id: "gcloud-adc:default",
+        label: lg.kind === "service_account" ? (lg.clientEmail + "（本机 gcloud 服务账号）") : "gcloud 登录态（本机 gcloud）",
+        category: "gcloud-file", categoryLabel: lg.kind === "service_account" ? "gcloud 服务账号密钥" : "gcloud 登录凭据",
+        sourceDetail: lg.source + " · 自动识别免浏览器授权",
+        ...(lg.kind === "service_account" ? { clientEmail: lg.clientEmail } : {}),
+      });
+    }
+  }
   const googleCredsPath = env.vars.GOOGLE_APPLICATION_CREDENTIALS;
   if (googleCredsPath && existsSync(googleCredsPath)) {
     google.push({ id: "env-file:GAPC", label: "环境变量指定的 Google 凭据文件", category: "env-file", categoryLabel: "GOOGLE_APPLICATION_CREDENTIALS", sourceDetail: googleCredsPath, filePath: googleCredsPath });
@@ -560,6 +687,11 @@ export async function resolveGoogleAuth(dataDir: string | undefined, optionId?: 
     if (id === "gcloud-adc:default") {
       const p = path.join(homedir(), ".config", "gcloud", "application_default_credentials.json");
       if (existsSync(p)) return buildFromExtracted(extractGoogleFromObj(readCredentialFileSync(p)), id);
+      const localG = await readLocalGcloudCredential();
+      if (localG) {
+        if (localG.kind === "service_account") return { mode: "service_account", clientEmail: localG.clientEmail, privateKey: localG.privateKey };
+        return { mode: "oauth", clientId: localG.clientId, clientSecret: localG.clientSecret, refreshToken: localG.refreshToken, optionId: id };
+      }
     }
     if (id === "env-file:GAPC" && env.vars.GOOGLE_APPLICATION_CREDENTIALS) {
       const obj = readCredentialFileSync(env.vars.GOOGLE_APPLICATION_CREDENTIALS);
@@ -591,7 +723,7 @@ const feishuTokenCache = new Map<string, { token: string; expiresAt: number }>()
 
 export function clearTokenCaches(): void { tokenCache.clear(); feishuTokenCache.clear(); }
 
-export async function getGoogleAccessToken(dataDir: string | undefined, optionId?: string): Promise<{ accessToken?: string; apiKey?: string; scope?: string; modeLabel: string }> {
+export async function getGoogleAccessToken(dataDir: string | undefined, optionId?: string, opts?: { purpose?: string }): Promise<{ accessToken?: string; apiKey?: string; scope?: string; modeLabel: string }> {
   const auth = await resolveGoogleAuth(dataDir, optionId);
   if (auth.mode === "api-key") return { apiKey: auth.apiKey, modeLabel: "API Key" };
   if (auth.mode === "access-token") return { accessToken: auth.accessToken, modeLabel: "Access Token" };
@@ -613,17 +745,33 @@ export async function getGoogleAccessToken(dataDir: string | undefined, optionId
     return { accessToken: j.access_token, scope: String(j.scope || ""), modeLabel: "OAuth" };
   }
   if (auth.mode === "service_account") {
-    const now = Math.floor(Date.now() / 1000);
-    const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
-    const scope = "https://www.googleapis.com/auth/spreadsheets.readonly";
-    const claim = Buffer.from(JSON.stringify({ iss: auth.clientEmail, scope, aud: "https://oauth2.googleapis.com/token", iat: now, exp: now + 3600 })).toString("base64url");
-    const sig = crypto.sign("RSA-SHA256", Buffer.from(header + "." + claim), auth.privateKey.replace(/\\n/g, "\n")).toString("base64url");
-    const assertion = header + "." + claim + "." + sig;
+    const scope = googleScopeForPurpose(opts && opts.purpose);
+    const cacheKey = "g:sa:" + auth.clientEmail + ":" + scope;
+    const cachedSa = tokenCache.get(cacheKey);
+    if (cachedSa && cachedSa.expiresAt > Date.now() + 30000) return { accessToken: cachedSa.accessToken, scope, modeLabel: "服务账号" };
+    const assertion = buildServiceAccountJwt(auth.clientEmail, auth.privateKey, scope);
     const cr = await curlJson("POST", "https://oauth2.googleapis.com/token", { headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }).toString(), timeoutSec: 20 });
     const j: any = cr.data || {};
     if (cr.status < 200 || cr.status >= 300 || !j.access_token) throw new DataVoiceError("gws-auth", "服务账号换取 token 失败：" + String(j.error_description || j.error || "").slice(0, 140));
-    tokenCache.set("g:sa:" + auth.clientEmail, { accessToken: j.access_token, expiresAt: Date.now() + 3500 * 1000, scope });
+    tokenCache.set(cacheKey, { accessToken: j.access_token, expiresAt: Date.now() + 3500 * 1000, scope });
     return { accessToken: j.access_token, scope, modeLabel: "服务账号" };
+  }
+  // 兜底：本机无插件 OAuth 且无 ADC 文件时，直接复用 gcloud CLI 当前登录态令牌（适配凭据存钥匙串 / CLI 已登录场景）
+  if (optionId === "gcloud-adc:default" || !optionId) {
+    const cachedCli = tokenCache.get("g:cli");
+    if (cachedCli && cachedCli.expiresAt > Date.now() + 30000) return { accessToken: cachedCli.accessToken, scope: cachedCli.scope, modeLabel: "gcloud CLI 登录态" };
+    const bin = findGcloudBin();
+    if (bin) {
+      try {
+        const { stdout } = await execFileP(bin, ["auth", "print-access-token"], { timeout: 10000 });
+        const tok = String(stdout || "").trim();
+        if (tok.length > 20 && !/\s/.test(tok)) {
+          const scope = "https://www.googleapis.com/auth/cloud-platform";
+          tokenCache.set("g:cli", { accessToken: tok, expiresAt: Date.now() + 4 * 60 * 1000, scope });
+          return { accessToken: tok, scope, modeLabel: "gcloud CLI 登录态" };
+        }
+      } catch { /* CLI 未登录或失败则返回未配置 */ }
+    }
   }
   return { modeLabel: "未配置" };
 }

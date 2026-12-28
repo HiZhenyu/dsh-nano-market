@@ -8,11 +8,11 @@
 
 ## 安装与要求
 
-当前版本：`@oh-summy/data-voice@0.3.0`（请使用精确版本安装，不使用 latest 浮动版本）。
+当前版本：`@oh-summy/data-voice@0.3.1`（请使用精确版本安装，不使用 latest 浮动版本）。
 
 - **CLI 安装**：
   ```bash
-  dsh plugin --profile web add @oh-summy/data-voice@0.3.0
+  dsh plugin --profile web add @oh-summy/data-voice@0.3.1
   ```
 - **市场（Discover）安装**：在 DSH「插件 → Discover」的默认市场 oh-summy's DSH Nano Market 中搜索「数说」或 `data-voice` 安装对应版本。
 
@@ -116,6 +116,12 @@
 | `datavoice_add_source` | 测试连接通过后登记数据源（支持 `tags` 标签写入） |
 | `datavoice_remove_source` | 从注册表注销数据源（保留磁盘上已生成的档案目录） |
 
+## BigQuery 与 Google 授权（本机与远程服务器均可用）
+
+- **服务器优先免浏览器直连**：BigQuery 认证会自动识别本机 `gcloud` 登录态与服务账号（含 `~/.config/gcloud/application_default_credentials.json`、`legacy_credentials/*/adc.json`、`credentials.db` 中的 `service_account` 密钥，以及 `gcloud auth print-access-token` 兜底，自动查找 `~/google-cloud-sdk/bin/gcloud`）。服务账号按用途签发 `bigquery.readonly` 最小只读 JWT token，服务器无需打开浏览器。
+- **服务账号 JSON 直连入口**：在「添加数据源 → BigQuery」卡片中点「使用服务账号 JSON 直连（免浏览器）」，粘贴 `service_account` JSON 密钥，后端会先实测换取 `bigquery.readonly` token 验证连通后才保存启用，失败会在卡片内明确显示原因。
+- **远程 OAuth 粘贴回调**：OAuth 授权会话为非阻塞（不占用凭据指令队列，重试/取消立即生效）。通过公网域名访问远程服务器时，点击授权链接在本地浏览器登录后，若跳转地址 `http://127.0.0.1:...` 打不开，复制地址栏完整网址粘贴回面板「提交并完成授权」即可完成换 token。
+
 ## 按需安装的可选组件与第三方库说明
 
 - **核心原则（必要时才安装）**：插件默认 dependencies 只有宿主已内置的 `@deepseek-ai/cosmokit` 与 `@deepseek-ai/schemastery`（合计约 0.2 MB）。`xlsx`（Excel 解析，约 7 MB）、`mysql2`（MySQL 连接器，约 2 MB）、`hyparquet`（Parquet 解析，约 0.3 MB）**一律不随生产包装入**（仅声明在 `devDependencies` 中供 CI 与开发者跑离线测试，`npm install @oh-summy/data-voice` 不会安装 `devDependencies`），绝不静默后台下载安装。
@@ -134,7 +140,7 @@
 
 ## 路线图
 
-数据档案核心模型、统一规则与自定义类型、双通道审批、渐进式找表、@ 预读规则注入、AI 概述优化与回溯自进化均已交付（v0.3.0）。后续演进方向：数据档案版本对比与回滚、团队级共享审批协作流、跨源语义层指标目录。
+数据档案核心模型、统一规则与自定义类型、双通道审批、渐进式找表、@ 预读规则注入、AI 概述优化与回溯自进化均已交付（v0.3.1 修复服务器 BigQuery 认证与非阻塞授权流程）。后续演进方向：数据档案版本对比与回滚、团队级共享审批协作流、跨源语义层指标目录。
 
 ## 许可
 
