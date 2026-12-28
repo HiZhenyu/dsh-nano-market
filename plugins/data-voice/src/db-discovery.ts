@@ -55,7 +55,7 @@ function binIn(dirs: string[], name: string): string | null {
   return null;
 }
 
-export function tcpOpen(host: string, port: number, timeoutMs = 350): Promise<boolean> {
+function tcpOpen(host: string, port: number, timeoutMs = 350): Promise<boolean> {
   return new Promise((resolve) => {
     const s = new net.Socket();
     let done = false;
@@ -73,7 +73,7 @@ async function psqlRaw(_psqlBin: string, user: string, port: number, db: string,
 }
 
 /** 确保插件托管的本地 PG 集群在运行（有 postgres 二进制才启动）；返回端口号（未启动则 0）。 */
-export async function ensureLocalPgCluster(dataDir: string): Promise<number> {
+async function ensureLocalPgCluster(dataDir: string): Promise<number> {
   const dirs = pgDirs(dataDir);
   const initdb = binIn(dirs, 'initdb');
   const pgCtl = binIn(dirs, 'pg_ctl');

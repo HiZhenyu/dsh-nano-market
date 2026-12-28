@@ -35,19 +35,4 @@ export function createSqliteFile(dir, tableName = "items", rowCount = 5) {
   return dbPath;
 }
 
-export const PROFILE_BASE = {
-  source: "demo",
-  table: "orders",
-  updatedAt: "2026-12-25T12:00:00.000Z",
-  schemaSnapshot: {
-    columns: [
-      { name: "id", type: "int", nullable: false, sample: "1" },
-      { name: "amount", type: "float", nullable: true, sample: "12.5" },
-    ],
-    probedAt: "2026-12-25T12:00:00.000Z",
-  },
-  tags: ["订单", "财务"],
-  access: "adapter:demo（内置示例数据，只读）",
-  freshness: "2026-12-25T12:00:00.000Z",
-  rules: [],
-};
+

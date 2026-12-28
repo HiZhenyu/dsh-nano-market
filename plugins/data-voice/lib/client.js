@@ -6,9 +6,8 @@ window.__ModuleLoader__.load({
 		Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
 		const React = require("react");
 		// data-voice client v2：左侧栏入口 + 数据源面板 + @ 引用浮层。
-try { window.__DV_LOAD__ = (window.__DV_LOAD__ || 0) + 1; } catch { }
 // 数据通道（DESIGN.md「client 通道实测」）：
-//   host 把索引快照写 <dataDir>/index.json + 每个注册工作区根 .datavoice/index.json；
+//   host 只在宿主数据目录写单一 <dataDir>/index.json（默认 ~/.datavoice/index.json），绝不写用户工作区目录；
 //   client 经 ctx.remote.session.list() 找会话 → 其 cwd → ctx.remote.workspaceFiles.read(
 //   sessionId, 宿主绝对路径) 读取。remote.session/workspaceFiles 软读（ctx.get），老宿主缺失时降级。
 // 写操作（登记/删除/刷新）走 agent 工具（datavoice_add_source 等）——面板只做浏览与引导。
@@ -17,7 +16,6 @@ const inject = ["slots", "locale", "remote", "remote.directoryPicker", "configFo
 
 const NS = "data-voice.panel";
 const PANEL_ID = "dataVoice";
-const ENTRY = "data-voice"; // cordis.patch.yml 的 entry id（configForms 写通道定位用）
 
 const zh = {
   panel: "数据源",
@@ -29,29 +27,43 @@ const en = {
   saveFail: "Save failed: ",
 };
 
-// 模块级快照与位置缓存（含 sessionStorage 持久化）：刷新页面后再进面板第一帧即渲染，绝不闪骨架黑框
+// 模块级快照与位置缓存（绑定快照来源绝对路径，切换 dataDir 后绝不混用旧目录缓存）
 let __dvLastIndexLoc = null;
 let __dvLastSnapshot = null;
+let __dvLastSnapshotAbs = "";
+let __dvSavedGen = null;
 try {
   const rawL = window.sessionStorage.getItem("datavoice:loc:v1");
   if (rawL) { const l = JSON.parse(rawL); if (l && l.sessionId && l.abs) __dvLastIndexLoc = l; }
   const rawS = window.sessionStorage.getItem("datavoice:snap:v1");
-  if (rawS) { const s = JSON.parse(rawS); if (s && Array.isArray(s.sources)) __dvLastSnapshot = s; }
+  if (rawS) { const s = JSON.parse(rawS); if (s && s.data && Array.isArray(s.data.sources) && s.abs) { __dvLastSnapshot = s.data; __dvLastSnapshotAbs = s.abs; } }
 } catch { }
 function saveIndexCache() {
   try {
     if (__dvLastIndexLoc) window.sessionStorage.setItem("datavoice:loc:v1", JSON.stringify(__dvLastIndexLoc));
-    if (__dvLastSnapshot) window.sessionStorage.setItem("datavoice:snap:v1", JSON.stringify(__dvLastSnapshot));
+    const gen = __dvLastSnapshot ? String(__dvLastSnapshot.generatedAt || "") : "";
+    if (__dvLastSnapshot && gen !== __dvSavedGen) { window.sessionStorage.setItem("datavoice:snap:v1", JSON.stringify({ abs: __dvLastSnapshotAbs, data: __dvLastSnapshot })); __dvSavedGen = gen; }
   } catch { }
 }
 
 async function loadIndex(ctx) {
+  let primaryAbs = "~/.datavoice/index.json";
   try {
+    // 从 configForms 同步读取 dataDir 配置（若用户自定义了数据目录则读对应目录，否则读默认 ~/.datavoice）
+    let dataDir = "";
+    try {
+      const cf = typeof ctx.get === "function" ? ctx.get("configForms") : null;
+      const form = cf && typeof cf.get === "function" ? cf.get("data-voice") : null;
+      const snap = form && typeof form.getSnapshot === "function" ? form.getSnapshot() : null;
+      if (snap && snap.value && typeof snap.value.dataDir === "string") dataDir = snap.value.dataDir.trim().replace(/\/+$/, "");
+    } catch { }
+    primaryAbs = dataDir ? (dataDir + "/index.json") : "~/.datavoice/index.json";
+    const cachedForCurrent = () => (__dvLastSnapshot && __dvLastSnapshotAbs === primaryAbs ? __dvLastSnapshot : null);
     const sess = typeof ctx.get === "function" ? ctx.get("remote.session") : (ctx.remote && ctx.remote.session);
     const wf = typeof ctx.get === "function" ? ctx.get("remote.workspaceFiles") : (ctx.remote && ctx.remote.workspaceFiles);
-    if (!wf || typeof wf.read !== "function") return __dvLastSnapshot || null;
+    if (!wf || typeof wf.read !== "function") return cachedForCurrent();
     const parseOk = (res) => {
-      if (res && res.ok && res.value && typeof res.value.text === "string" && res.value.text.trim()) {
+      if (res && res.ok && res.value && res.value.eof !== false && typeof res.value.text === "string" && res.value.text.trim()) {
         try {
           const j = JSON.parse(res.value.text);
           if (j && Array.isArray(j.sources)) return j;
@@ -59,37 +71,36 @@ async function loadIndex(ctx) {
       }
       return null;
     };
-    if (__dvLastIndexLoc) {
+    // 单请求直读主数据目录快照（不再扫描工作区目录，也不回退到无关工作区的快照冒充当前目录数据）
+    const tryReadAbs = async (sid, abs) => {
       try {
-        const hit = parseOk(await wf.read(__dvLastIndexLoc.sessionId, __dvLastIndexLoc.abs, {}));
-        if (hit) { __dvLastSnapshot = hit; saveIndexCache(); return hit; }
+        const hit = parseOk(await wf.read(sid, abs, {}));
+        if (hit) {
+          __dvLastIndexLoc = { sessionId: sid, abs };
+          __dvLastSnapshot = hit;
+          __dvLastSnapshotAbs = abs;
+          saveIndexCache();
+          return hit;
+        }
       } catch { }
-      __dvLastIndexLoc = null;
+      return null;
+    };
+    if (__dvLastIndexLoc && __dvLastIndexLoc.abs === primaryAbs) {
+      const hit = await tryReadAbs(__dvLastIndexLoc.sessionId, primaryAbs);
+      if (hit) return hit;
     }
-    if (!sess || typeof sess.list !== "function") return __dvLastSnapshot || null;
+    if (!sess || typeof sess.list !== "function") return cachedForCurrent();
     const listed = await sess.list({});
-    if (!listed || !listed.ok || !Array.isArray(listed.value && listed.value.items)) return __dvLastSnapshot || null;
-    const items = listed.value.items.filter((s) => s && s.sessionId && typeof s.cwd === "string" && s.cwd);
-    if (items.length === 0) return __dvLastSnapshot || null;
+    if (!listed || !listed.ok || !Array.isArray(listed.value && listed.value.items)) return cachedForCurrent();
+    const items = listed.value.items.filter((s) => s && s.sessionId);
+    if (items.length === 0) return cachedForCurrent();
     items.sort((a, b) => ((b.agentAvailable ? 1 : 0) - (a.agentAvailable ? 1 : 0)) || ((b.updatedAt || 0) - (a.updatedAt || 0)));
-    const seenCwd = new Set();
-    const probes = [];
-    for (const s of items) {
-      const cwdKey = s.cwd.replace(/\/+$/, "");
-      if (seenCwd.has(cwdKey)) continue;
-      seenCwd.add(cwdKey);
-      const abs = cwdKey + "/.datavoice/index.json";
-      probes.push(wf.read(s.sessionId, abs, {}).then((res) => ({ s, abs, data: parseOk(res) })).catch(() => null));
-      if (probes.length >= 8) break;
+    for (const s of items.slice(0, 4)) {
+      const hit = await tryReadAbs(s.sessionId, primaryAbs);
+      if (hit) return hit;
     }
-    const results = (await Promise.all(probes)).filter((r) => r && r.data);
-    if (!results.length) return __dvLastSnapshot || null;
-    results.sort((a, b) => String(b.data.generatedAt || "").localeCompare(String(a.data.generatedAt || "")));
-    __dvLastIndexLoc = { sessionId: results[0].s.sessionId, abs: results[0].abs };
-    __dvLastSnapshot = results[0].data;
-    saveIndexCache();
-    return __dvLastSnapshot;
-  } catch { return __dvLastSnapshot || null; }
+    return cachedForCurrent();
+  } catch { return __dvLastSnapshot && __dvLastSnapshotAbs === primaryAbs ? __dvLastSnapshot : null; }
 }
 // ---- 侧边栏入口图标（logo 迷你版：三递进条 + 琥珀火花）----
 function DataVoiceIcon(props) {
@@ -118,49 +129,71 @@ function createSourcesWriter(ctx) {
       return s && typeof s.update === "function" ? s : null;
     } catch { return null; }
   };
-  const dbg = (m) => { try { window.__DV_WRITER_DBG__ = (window.__DV_WRITER_DBG__ || []).concat(m); } catch { } };
   const settings = getSettings();
-  if (!settings) { dbg("remote.settings.update 不可用"); return null; }
-  dbg("writer ready (settings.update)");
+  if (!settings) return null;
+  let lastNotifyNeedAt = 0;
+  // 单调递增 nonce：避免同毫秒两次操作生成相同 nonce 被后端判为未变化而丢弃
+  let lastNonce = 0;
+  const nextNonce = () => { lastNonce = Math.max(Date.now(), lastNonce + 1); return lastNonce; };
+  const mustOk = (res, fallbackMsg) => { if (res && res.ok === false) throw new Error((res.error && res.error.message) || fallbackMsg); return res; };
   return {
-    async save(next) {
-      const res = await settings.update("data-voice", { sources: next }, undefined);
-      if (res && res.ok === false) throw new Error(res.error && res.error.message || "settings.update 被拒绝");
+    async notifyNeed() {
+      const now = Date.now();
+      if (now - lastNotifyNeedAt < 25000) return;
+      lastNotifyNeedAt = now;
+      lastNonce = Math.max(lastNonce + 1, now);
+      try { await settings.update("data-voice", { uiNeedNonce: lastNonce }, undefined); } catch { }
+    },
+    async saveTagPresets(arr) {
+      const clean = Array.from(new Set((Array.isArray(arr) ? arr : []).map((x) => String(x).trim()).filter(Boolean).map((x) => x.slice(0, 20)))).slice(0, 60);
+      const res = await settings.update("data-voice", { tagPresets: JSON.stringify(clean) }, undefined);
+      if (res && res.ok === false) throw new Error((res.error && res.error.message) || "保存预设标签失败");
+      return clean;
+    },
+    async sourceConfigAction(payload) {
+      const nonce = nextNonce();
+      const res = await settings.update("data-voice", { sourceConfigAction: JSON.stringify(payload || {}), sourceConfigNonce: nonce }, undefined);
+      if (res && res.ok === false) throw new Error((res.error && res.error.message) || "源配置保存失败");
+      return nonce;
     },
     async scan() {
-      await settings.update("data-voice", { scanNonce: Date.now() }, undefined);
+      mustOk(await settings.update("data-voice", { scanNonce: nextNonce() }, undefined), "扫描请求发送失败");
     },
-    async probeTest(sourceId) {
-      await settings.update("data-voice", { probeSourceId: sourceId, probeTableKey: "probe-test", probeNonce: Date.now() }, undefined);
-    },
-    async probeTables(sourceId) {
-      const res = await settings.update("data-voice", { probeSourceId: sourceId, probeTableKey: "", probeNonce: Date.now() }, undefined);
-      try { window.__DV_LAST_WR__ = { res, at: Date.now() }; } catch { }
-      if (res && res.ok === false) throw new Error((res.error && res.error.message) || "probe settings.update 被拒绝");
+    async saveQueryTemplate(jsonStr) {
+      const res = await settings.update("data-voice", { queryTemplate: String(jsonStr || "") }, undefined);
+      if (res && res.ok === false) throw new Error((res.error && res.error.message) || "保存提问模板配置失败");
       return res;
     },
+    async profileAction(payload) {
+      mustOk(await settings.update("data-voice", { profileAction: JSON.stringify(payload), profileNonce: nextNonce() }, undefined), "档案操作指令发送失败");
+    },
+    async probeTest(sourceId) {
+      mustOk(await settings.update("data-voice", { probeSourceId: sourceId, probeTableKey: "probe-test", probeNonce: nextNonce() }, undefined), "测试连接指令发送失败");
+    },
     async refreshTable(sourceId, tableId) {
-      await settings.update("data-voice", { probeSourceId: sourceId, probeTableKey: sourceId + "||" + tableId, probeNonce: Date.now() }, undefined);
+      mustOk(await settings.update("data-voice", { probeSourceId: sourceId, probeTableKey: sourceId + "||" + tableId, probeNonce: nextNonce() }, undefined), "刷新表指令发送失败");
     },
     async fsAction(action, param, nonceOverride) {
-      const nonce = nonceOverride || Date.now();
+      const nonce = nonceOverride || nextNonce();
       const patch = { fsAction: action, fsParam: param || '', fsNonce: nonce };
-      await settings.update('data-voice', patch, undefined);
+      mustOk(await settings.update('data-voice', patch, undefined), "文件操作指令发送失败");
       return nonce;
     },
     async credAction(payload) {
-      const nonce = Date.now();
+      const nonce = nextNonce();
       const res = await settings.update("data-voice", { credAction: JSON.stringify(payload || {}), credNonce: nonce }, undefined);
       if (res && res.ok === false) throw new Error((res.error && res.error.message) || "凭据设置请求失败");
       return nonce;
     },
-    async previewCandidate(kind, params) {
-      const res = await settings.update("data-voice", { previewCandidate: JSON.stringify({ kind, params }), previewNonce: Date.now() }, undefined);
+    async previewCandidate(kind, params, tableId) {
+      const spec = { kind, params };
+      if (tableId) spec.tableId = String(tableId);
+      const res = await settings.update("data-voice", { previewCandidate: JSON.stringify(spec), previewNonce: nextNonce() }, undefined);
       if (res && res.ok === false) throw new Error((res.error && res.error.message) || "preview settings.update 失败");
     },
     async resolveLink(url) {
-      const nonce = Date.now();
-      await settings.update("data-voice", { resolveUrl: url, resolveNonce: nonce }, undefined);
+      const nonce = nextNonce();
+      mustOk(await settings.update("data-voice", { resolveUrl: url, resolveNonce: nonce }, undefined), "链接识别请求发送失败");
       return nonce;
     },
   };
@@ -244,6 +277,1438 @@ function BqSelect(props) {
     ) : null,
   );
 }
+
+function dpKindStyle(kind) {
+  const map = {
+    "业务规则": { bg: "#eff6ff", fg: "#1d4ed8", bd: "#dbeafe" },
+    "计算公式": { bg: "#f5f3ff", fg: "#6d28d9", bd: "#ede9fe" },
+    "枚举场景": { bg: "#ecfeff", fg: "#0e7490", bd: "#cffafe" },
+    "反问规则": { bg: "#fffbeb", fg: "#b45309", bd: "#fef3c7" },
+    "连表规则": { bg: "#f0fdf4", fg: "#15803d", bd: "#dcfce7" },
+    "示例 SQL": { bg: "#f1f5f9", fg: "#334155", bd: "#e2e8f0" },
+  };
+  if (map[kind]) return map[kind];
+  const extra = [
+    { bg: "#fdf4ff", fg: "#a21caf", bd: "#fae8ff" },
+    { bg: "#eef2ff", fg: "#4338ca", bd: "#e0e7ff" },
+    { bg: "#f0fdfa", fg: "#0f766e", bd: "#ccfbf1" },
+  ];
+  let hcode = 0;
+  const s = String(kind || "");
+  for (let i = 0; i < s.length; i++) hcode = (hcode * 31 + s.charCodeAt(i)) >>> 0;
+  return extra[hcode % extra.length];
+}
+
+function dpKindTag(kind) {
+  const ks = String(kind || "业务规则");
+  const c = dpKindStyle(ks);
+  return React.createElement("span", { style: { display: "inline-flex", alignItems: "center", height: "22px", padding: "0 8px", borderRadius: "6px", fontSize: "11.5px", fontWeight: 500, background: c.bg, color: c.fg, border: "1px solid " + c.bd, flexShrink: 0, whiteSpace: "nowrap" } }, ks);
+}
+
+function dpSparkleIcon(size) {
+  return React.createElement("svg", { width: size || 16, height: size || 16, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "1.8", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
+    React.createElement("path", { d: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z" }),
+    React.createElement("path", { d: "M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z" }));
+}
+
+function proposalTargetText(p) {
+  if (!p) return "";
+  const k = p.kind || (p.bucket ? ({ ask_users: "反问规则", business_rules: "业务规则", metrics: "计算公式", enum_scenarios: "枚举场景", join_rules: "连表规则", example_sql: "示例 SQL" }[p.bucket] || p.bucket) : "业务规则");
+  if (p.action === "update_overview") return "生效位置：更新上方「概述」（保存后即对找表判断生效）";
+  if (p.action === "update_rule") return "生效位置：更新已有规则 #" + p.target_id + "（保留原编号不变）";
+  return "生效位置：追加为一条正式规则 · 类型「" + k + "」（批准后分配正式编号）";
+}
+
+const PRESET_KIND_LIST = ["业务规则", "计算公式", "枚举场景", "反问规则", "连表规则", "示例 SQL"];
+
+function KindSelect(props) {
+  const h = React.createElement;
+  const [open, setOpen] = React.useState(false);
+  const [customMode, setCustomMode] = React.useState(false);
+  const isCustom = props.value && !PRESET_KIND_LIST.includes(props.value);
+  return h("div", { style: { position: "relative", width: "100%", boxSizing: "border-box" } },
+    props.label ? h("span", { style: { fontSize: "12px", fontWeight: 500, color: "var(--dsw-alias-label-secondary, #475569)", marginBottom: "5px", display: "block" } }, props.label) : null,
+    (customMode || isCustom)
+      ? h("div", { style: { display: "flex", gap: "6px" } },
+          h("input", {
+            autoFocus: customMode, value: props.value, placeholder: "输入自定义类型，如 A 规则",
+            style: { flex: 1, minWidth: 0, boxSizing: "border-box", border: "1px solid rgba(15,23,42,0.14)", borderRadius: "8px", padding: "6px 10px", fontSize: "12.5px", background: "#fff", outline: "none", height: "32px" },
+            onChange: (e) => props.onChange(e.target.value),
+            onKeyDown: (e) => { if (e.key === "Enter") { e.preventDefault(); setCustomMode(false); } },
+          }),
+          h("button", { type: "button", title: "从预设类型选择", style: { width: "32px", flexShrink: 0, border: "1px solid rgba(15,23,42,0.14)", borderRadius: "8px", background: "#fff", cursor: "pointer", color: "#475569", fontSize: "12px" }, onClick: () => { setCustomMode(false); setOpen(!open); } }, "▾"),
+        )
+      : h("button", {
+          type: "button", className: "dv-kind-select-btn",
+          style: { width: "100%", height: "32px", padding: "0 10px", display: "flex", alignItems: "center", justifyContent: "space-between", border: "1px solid " + (open ? "rgba(59,130,246,0.6)" : "rgba(15,23,42,0.14)"), borderRadius: "8px", background: "#fff", fontSize: "12.5px", color: "var(--dsw-alias-label-primary, #0f172a)", cursor: "pointer" },
+          onClick: () => setOpen(!open),
+        },
+          h("span", null, props.value || "业务规则"),
+          h("svg", { width: "12", height: "12", viewBox: "0 0 24 24", fill: "none", stroke: "#64748b", strokeWidth: "2.2", strokeLinecap: "round", strokeLinejoin: "round", style: { transform: open ? "rotate(180deg)" : "none" } }, h("path", { d: "M6 9l6 6 6-6" })),
+        ),
+    open ? [
+      h("div", { key: "mask", style: { position: "fixed", inset: 0, zIndex: 9998, background: "transparent" }, onClick: () => setOpen(false) }),
+      h("div", { key: "menu", style: { position: "absolute", top: "calc(100% + 5px)", left: 0, right: 0, width: "100%", minWidth: 0, maxWidth: "100%", boxSizing: "border-box", zIndex: 9999, background: "#fff", border: "1px solid rgba(15,23,42,0.1)", borderRadius: "10px", boxShadow: "0 10px 28px rgba(15,23,42,0.15)", padding: "5px", maxHeight: "225px", overflowY: "auto", overflowX: "hidden" } },
+        PRESET_KIND_LIST.map((k) => {
+          const active = props.value === k;
+          return h("button", { type: "button", key: k, className: "dv-kind-opt", style: { width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", padding: "6px 9px", border: 0, borderRadius: "6px", background: active ? "#eff6ff" : "#fff", color: active ? "#2563eb" : "#1e293b", fontSize: "12px", fontWeight: active ? 500 : 400, cursor: "pointer", textAlign: "left" }, onClick: (e) => { e.stopPropagation(); props.onChange(k); setCustomMode(false); setOpen(false); } },
+            h("span", null, k), active ? h("span", null, "✓") : null);
+        }),
+        h("div", { key: "sep", style: { height: "1px", background: "rgba(15,23,42,0.08)", margin: "4px 3px" } }),
+        h("button", { type: "button", className: "dv-kind-opt", style: { width: "100%", padding: "6px 9px", border: 0, borderRadius: "6px", background: "#fff", color: "#475569", fontSize: "12px", cursor: "pointer", textAlign: "left" }, onClick: (e) => { e.stopPropagation(); setCustomMode(true); setOpen(false); } }, "+ 自定义类型…"),
+      ),
+    ] : null,
+  );
+}
+
+function ConfirmDeleteBtn(props) {
+  const h = React.createElement;
+  const [open, setOpen] = React.useState(false);
+  return h("span", { style: { position: "relative", display: "inline-flex" } },
+    h("button", {
+      type: "button", onClick: (e) => { e.stopPropagation(); setOpen(!open); },
+      style: { border: "1px solid transparent", borderRadius: "6px", background: open ? "rgba(239,68,68,0.08)" : "transparent", color: open ? "#dc2626" : "#94a3b8", fontSize: "11.5px", padding: "2px 7px", cursor: "pointer", lineHeight: 1.4 },
+    }, props.label || "删除"),
+    open ? [
+      h("div", { key: "m", style: { position: "fixed", inset: 0, zIndex: 9998 }, onClick: (e) => { e.stopPropagation(); setOpen(false); } }),
+      h("div", {
+        key: "c",
+        style: { position: "absolute", right: 0, top: "calc(100% + 6px)", width: "212px", zIndex: 9999, background: "#fff", border: "1px solid rgba(15,23,42,0.1)", borderRadius: "10px", boxShadow: "0 10px 28px rgba(15,23,42,0.16)", padding: "11px 12px", textAlign: "left" },
+        onClick: (e) => e.stopPropagation(),
+      },
+        h("div", { style: { fontSize: "12px", fontWeight: 500, color: "#1e293b", lineHeight: 1.45 } }, props.title || "确认删除这条规则？"),
+        h("div", { style: { fontSize: "11px", color: "#94a3b8", marginTop: "3px" } }, props.sub || "删除后将从档案中移除（其他规则编号不变）"),
+        h("div", { style: { display: "flex", justifyContent: "flex-end", gap: "6px", marginTop: "10px" } },
+          h("button", { type: "button", style: { height: "24px", padding: "0 10px", borderRadius: "6px", border: "1px solid #e2e8f0", background: "#fff", color: "#475569", fontSize: "11.5px", cursor: "pointer" }, onClick: () => setOpen(false) }, "取消"),
+          h("button", { type: "button", style: { height: "24px", padding: "0 10px", borderRadius: "6px", border: 0, background: "#ef4444", color: "#fff", fontSize: "11.5px", fontWeight: 500, cursor: "pointer" }, onClick: () => { setOpen(false); props.onConfirm(); } }, props.confirmLabel || "确认删除"),
+        ),
+      ),
+    ] : null,
+  );
+}
+
+const DEFAULT_QTEMPLATE = {
+  fields: [
+    { key: "背景", label: "背景" },
+    { key: "目标", label: "目标" },
+    { key: "要求", label: "要求" },
+    { key: "输出", label: "输出" },
+  ],
+  templates: [
+    {
+      name: "数据概况与质量",
+      values: {
+        "背景": "{source} 中的 {table} 表。",
+        "目标": "全面了解这张表的数据概况、核心指标分布与数据质量。",
+        "要求": "先读取这张表的数据档案规则并严格按口径执行；检查重复记录、空值和异常值；列出 3 个值得关注的业务发现。",
+        "输出": "Markdown 表格 + 简要结论",
+      },
+    },
+    {
+      name: "指标维度拆解",
+      values: {
+        "背景": "基于 {table} 表做业务经营分析。",
+        "目标": "按主要维度拆解核心指标表现，找出差异点和驱动因素。",
+        "要求": "严格遵守数据档案中的计算公式、过滤条件与连表规则；指标口径不明确时先向我确认。",
+        "输出": "Markdown 表格 + 要点总结",
+      },
+    },
+    {
+      name: "异常口径核查",
+      values: {
+        "背景": "分析 {table} 表前先做数据口径核查。",
+        "目标": "排查数据异常、口径歧义与潜在统计陷阱。",
+        "要求": "结合数据档案中的反问规则与业务规则，列出必须先确认的口径问题并先向我提问，确认后再计算。",
+        "输出": "",
+      },
+    },
+  ],
+};
+
+function resolveQueryTemplate(raw) {
+  const def = JSON.parse(JSON.stringify(DEFAULT_QTEMPLATE));
+  try {
+    const j = typeof raw === "string" && raw.trim() ? JSON.parse(raw) : (raw && typeof raw === "object" ? raw : null);
+    if (!j || typeof j !== "object") return def;
+    const fields = Array.isArray(j.fields) ? j.fields.filter((f) => f && String(f.label || f.key || "").trim()).map((f) => ({ key: String(f.label || f.key).trim(), label: String(f.label || f.key).trim() })) : def.fields;
+    const templates = Array.isArray(j.templates) ? j.templates.filter((t) => t && String(t.name || "").trim()).map((t) => ({ name: String(t.name).trim(), values: t.values && typeof t.values === "object" ? t.values : {} })) : def.templates;
+    return { fields: fields.length ? fields : [], templates };
+  } catch { return def; }
+}
+
+function fmtRelTime(ts) {
+  if (!ts) return "";
+  const diff = Math.max(0, Date.now() - Number(ts));
+  if (diff < 60 * 1000) return "刚刚";
+  if (diff < 3600 * 1000) return Math.floor(diff / 60000) + " 分钟前";
+  const d = new Date(Number(ts));
+  const p = (n) => (n < 10 ? "0" + n : "" + n);
+  if (diff < 86400 * 1000) return p(d.getHours()) + ":" + p(d.getMinutes());
+  return p(d.getMonth() + 1) + "-" + p(d.getDate());
+}
+
+function QueryTemplateSettingsModal(props) {
+  const h = React.createElement;
+  const [draft, setDraft] = React.useState(null);
+  const [saving, setSaving] = React.useState(false);
+  const [err, setErr] = React.useState("");
+  const [savedOk, setSavedOk] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!props.open) return;
+    setDraft(JSON.parse(JSON.stringify(props.initialConfig || DEFAULT_QTEMPLATE)));
+    setErr("");
+    setSaving(false);
+    setSavedOk(false);
+  }, [props.open]);
+
+  if (!props.open || !draft) return null;
+
+  const setFieldLabel = (idx, val) => {
+    const fields = draft.fields.slice();
+    fields[idx] = { key: val, label: val };
+    setDraft(Object.assign({}, draft, { fields }));
+  };
+  const moveField = (idx, delta) => {
+    const to = idx + delta;
+    if (to < 0 || to >= draft.fields.length) return;
+    const fields = draft.fields.slice();
+    const tmp = fields[idx]; fields[idx] = fields[to]; fields[to] = tmp;
+    setDraft(Object.assign({}, draft, { fields }));
+  };
+  const delField = (idx) => {
+    const removedLabel = draft.fields[idx] ? String(draft.fields[idx].label || "").trim() : "";
+    const fields = draft.fields.filter((_, i) => i !== idx);
+    const templates = draft.templates.map((t) => {
+      const values = Object.assign({}, t.values);
+      if (removedLabel && Object.prototype.hasOwnProperty.call(values, removedLabel)) delete values[removedLabel];
+      return { name: t.name, values };
+    });
+    setDraft(Object.assign({}, draft, { fields, templates }));
+  };
+  const addField = () => setDraft(Object.assign({}, draft, { fields: draft.fields.concat([{ key: "", label: "" }]) }));
+
+  const save = async () => {
+    setErr("");
+    const cleanFields = draft.fields.map((f) => ({ key: String(f.label || "").trim(), label: String(f.label || "").trim() })).filter((f) => f.label);
+    const seen = new Set();
+    for (const f of cleanFields) {
+      if (seen.has(f.label)) { setErr("字段名「" + f.label + "」重复了，请改成不同的名字"); return; }
+      seen.add(f.label);
+    }
+    const cleanTpls = draft.templates.map((t) => {
+      const vals = {};
+      for (const f of cleanFields) vals[f.label] = (t.values && t.values[f.label] !== undefined) ? String(t.values[f.label]) : "";
+      return { name: String(t.name || "").trim(), values: vals };
+    }).filter((t) => t.name);
+    setSaving(true);
+    try {
+      await props.onSave(JSON.stringify({ fields: cleanFields, templates: cleanTpls }), { fields: cleanFields, templates: cleanTpls });
+      setSaving(false);
+      setSavedOk(true);
+    } catch (e) {
+      setErr("保存失败：" + String((e && e.message) || e));
+      setSaving(false);
+    }
+  };
+
+  const inp = { boxSizing: "border-box", border: "1px solid rgba(15,23,42,0.14)", borderRadius: "8px", padding: "7px 10px", fontSize: "12.5px", background: "#fff", outline: "none", width: "100%" };
+
+  const formContent = h("div", null,
+    h("div", { style: { fontSize: "12px", color: "#64748b", marginBottom: "14px", lineHeight: 1.6, background: "#f8fafc", padding: "9px 12px", borderRadius: "8px" } },
+      "配置「用这张表查数据」弹窗里的默认字段和模板按钮（保存在宿主配置中，重启不丢）。字段名可改成「维度指标」等你习惯的叫法；提问时留空或删除的字段不会写进提示词。可用 {table} / {source} 代表表名和源名。"),
+    h("div", { style: { fontSize: "13.5px", fontWeight: 600, color: "#0f172a", marginBottom: "8px" } }, "1. 输入字段列表（字段名可修改，可调顺序）"),
+    h("div", { style: { display: "flex", flexDirection: "column", gap: "8px", marginBottom: "10px" } },
+      draft.fields.map((f, idx) => h("div", { key: idx, style: { display: "flex", alignItems: "center", gap: "8px", padding: "8px 10px", background: "#f8fafc", borderRadius: "9px", border: "1px solid rgba(15,23,42,0.07)" } },
+        h("span", { style: { fontSize: "11.5px", color: "#94a3b8", width: "22px" } }, "#" + (idx + 1)),
+        h("input", { value: f.label, placeholder: "输入字段名，如：背景 / 维度指标", onChange: (e) => setFieldLabel(idx, e.target.value), style: Object.assign({}, inp, { maxWidth: "260px", fontWeight: 500 }) }),
+        h("div", { style: { marginLeft: "auto", display: "flex", gap: "4px" } },
+          h("button", { type: "button", title: "上移", onClick: () => moveField(idx, -1), style: { width: "26px", height: "26px", borderRadius: "6px", border: "1px solid #e2e8f0", background: "#fff", cursor: "pointer", color: "#475569" } }, "↑"),
+          h("button", { type: "button", title: "下移", onClick: () => moveField(idx, 1), style: { width: "26px", height: "26px", borderRadius: "6px", border: "1px solid #e2e8f0", background: "#fff", cursor: "pointer", color: "#475569" } }, "↓"),
+          h("button", { type: "button", onClick: () => delField(idx), style: { height: "26px", padding: "0 9px", borderRadius: "6px", border: "1px solid rgba(239,68,68,0.2)", background: "#fff", color: "#ef4444", fontSize: "11.5px", cursor: "pointer" } }, "删除"),
+        ),
+      )),
+    ),
+    h("button", { type: "button", onClick: addField, style: { height: "30px", padding: "0 12px", borderRadius: "8px", border: "1px dashed rgba(59,130,246,0.35)", background: "#f8fbff", color: "#2563eb", fontSize: "12px", cursor: "pointer" } }, "+ 新增一个字段"),
+
+    h("div", { style: { fontSize: "13.5px", fontWeight: 600, color: "#0f172a", marginTop: "20px", marginBottom: "10px" } }, "2. 快捷模板按钮（点击后自动填入各字段，用户可再改）"),
+    h("div", { style: { display: "flex", flexDirection: "column", gap: "12px" } },
+      draft.templates.map((t, ti) => h("div", { key: ti, style: { border: "1px solid rgba(15,23,42,0.1)", borderRadius: "10px", padding: "12px 14px" } },
+        h("div", { style: { display: "flex", alignItems: "center", gap: "10px", marginBottom: "10px" } },
+          h("span", { style: { fontSize: "12px", color: "#475569", fontWeight: 500, flexShrink: 0 } }, "按钮名称"),
+          h("input", { value: t.name, onChange: (e) => { const arr = draft.templates.slice(); arr[ti] = Object.assign({}, t, { name: e.target.value }); setDraft(Object.assign({}, draft, { templates: arr })); }, style: Object.assign({}, inp, { maxWidth: "240px", fontWeight: 500 }) }),
+          h("button", { type: "button", onClick: () => setDraft(Object.assign({}, draft, { templates: draft.templates.filter((_, i) => i !== ti) })), style: { marginLeft: "auto", height: "26px", padding: "0 9px", borderRadius: "6px", border: "1px solid rgba(239,68,68,0.2)", background: "#fff", color: "#ef4444", fontSize: "11.5px", cursor: "pointer" } }, "删除模板"),
+        ),
+        draft.fields.filter((f) => String(f.label || "").trim()).map((f, fi) => {
+          const fname = String(f.label).trim();
+          return h("div", { key: fi + "_" + fname, style: { display: "grid", gridTemplateColumns: "100px 1fr", alignItems: "center", gap: "8px", marginTop: "6px" } },
+            h("span", { style: { fontSize: "12px", color: "#475569", fontWeight: 500 } }, fname),
+            h("input", { value: (t.values && t.values[fname] !== undefined) ? t.values[fname] : "", placeholder: "自动填入内容（可留空）", onChange: (e) => { const arr = draft.templates.slice(); const vals = Object.assign({}, t.values); vals[fname] = e.target.value; arr[ti] = Object.assign({}, t, { values: vals }); setDraft(Object.assign({}, draft, { templates: arr })); }, style: Object.assign({}, inp, { fontSize: "12px", padding: "6px 9px" }) }),
+          );
+        }),
+      )),
+    ),
+    h("button", { type: "button", onClick: () => setDraft(Object.assign({}, draft, { templates: draft.templates.concat([{ name: "新模板", values: {} }]) })), style: { marginTop: "10px", height: "30px", padding: "0 12px", borderRadius: "8px", border: "1px dashed rgba(59,130,246,0.35)", background: "#f8fbff", color: "#2563eb", fontSize: "12px", cursor: "pointer" } }, "+ 新增模板按钮"),
+  );
+
+  const actionBar = h("div", { style: { display: "flex", alignItems: "center", gap: "10px", marginTop: "18px", borderTop: "1px solid rgba(15,23,42,0.07)", paddingTop: "14px" } },
+    h("button", { type: "button", onClick: () => setDraft(JSON.parse(JSON.stringify(DEFAULT_QTEMPLATE))), style: { height: "32px", padding: "0 12px", borderRadius: "8px", border: "1px solid #e2e8f0", background: "#fff", color: "#64748b", fontSize: "12px", cursor: "pointer" } }, "恢复默认"),
+    h("div", { style: { marginLeft: "auto", display: "flex", alignItems: "center", gap: "10px" } },
+      savedOk ? h("span", { style: { fontSize: "12px", color: "#16a34a" } }, "✓ 已保存生效") : null,
+      err ? h("span", { style: { fontSize: "12px", color: "#dc2626", maxWidth: "320px" } }, err) : null,
+      h("button", { type: "button", disabled: saving, onClick: save, className: "dv-primary-btn", style: { height: "34px", padding: "0 18px", fontSize: "12.5px" } }, saving ? "保存中…" : "保存配置"),
+    ),
+  );
+
+  if (props.inline) {
+    return h("div", { style: { padding: "16px 22px 20px" } }, formContent, actionBar);
+  }
+  return h("div", { style: { position: "fixed", inset: 0, zIndex: 10050, background: "rgba(15,23,42,0.36)", display: "flex", alignItems: "center", justifyContent: "center" }, onClick: props.onClose },
+    h("div", { style: { width: "680px", maxWidth: "94vw", maxHeight: "88vh", overflowY: "auto", background: "#fff", borderRadius: "16px", boxShadow: "0 24px 64px rgba(15,23,42,0.24)" }, onClick: (e) => e.stopPropagation() },
+      h("div", { style: { padding: "18px 22px 14px", borderBottom: "1px solid rgba(15,23,42,0.06)", display: "flex", alignItems: "center" } },
+        h("span", { style: { fontSize: "16px", fontWeight: 600, color: "#0f172a" } }, "提问字段与快捷模板配置"),
+        h("button", { type: "button", onClick: props.onClose, style: { marginLeft: "auto", border: 0, background: "transparent", fontSize: "22px", color: "#94a3b8", cursor: "pointer" } }, "×"),
+      ),
+      h("div", { style: { padding: "16px 22px 20px" } }, formContent, actionBar),
+    ),
+  );
+}
+
+function QuerySessionModal(props) {
+  const h = React.createElement;
+  const tpl = props.tplConfig || DEFAULT_QTEMPLATE;
+  const [wsItems, setWsItems] = React.useState([]);
+  const [sessItems, setSessItems] = React.useState([]);
+  const [wsChoice, setWsChoice] = React.useState("default");
+  const [newWsOpen, setNewWsOpen] = React.useState(false);
+  const [dirPath, setDirPath] = React.useState("");
+  const [sessionChoice, setSessionChoice] = React.useState("new");
+  const [fieldRows, setFieldRows] = React.useState([]);
+  const [plainMode, setPlainMode] = React.useState(true);
+  const [plainText, setPlainText] = React.useState("");
+  const [previewOpen, setPreviewOpen] = React.useState(false);
+  const [activeTplName, setActiveTplName] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+  const [errMsg, setErrMsg] = React.useState("");
+  const [sessTitleMap, setSessTitleMap] = React.useState({});
+
+  const refreshSessions = async () => {
+    try {
+      const sStore = props.ctx.get("sessions");
+      if (!sStore || !sStore.list) return;
+      if (sStore.refresh) await sStore.refresh().catch(() => {});
+      const snap = sStore.list.getSnapshot();
+      if (snap && snap.byId) {
+        const rows = Object.keys(snap.byId).map((k) => snap.byId[k]).filter(Boolean).map((r) => Object.assign({}, r, { sessionId: r.sessionId || r.id }));
+        setSessItems(rows);
+      }
+    } catch { }
+  };
+
+  React.useEffect(() => {
+    if (!props.open) return;
+    let arr = [];
+    try {
+      const ws = props.ctx.get("workspaces");
+      const snap = ws && ws.list && ws.list.getSnapshot ? ws.list.getSnapshot() : null;
+      arr = snap && Array.isArray(snap.items) ? snap.items.slice() : [];
+      arr.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      setWsItems(arr);
+    } catch { }
+    void refreshSessions();
+    setFieldRows((tpl.fields || []).map((f, i) => ({ uid: "f" + i + "_" + Date.now(), label: f.label, value: "" })));
+    setPlainMode(true);
+    setPlainText("");
+    // 默认选中最近使用的一个工作区（wsItems 按 updatedAt 最新排第一个）
+    setWsChoice(arr.length ? arr[0].workspaceId : "default");
+    setSessionChoice("new");
+    setNewWsOpen(false);
+    setDirPath("");
+    setActiveTplName("");
+    setPreviewOpen(false);
+    setErrMsg("");
+    setBusy(false);
+  }, [props.open, props.tableInfo && props.tableInfo.tableId]);
+
+  // 订阅客户端会话列表更新，确保新建会话/标题生成后实时刷新
+  React.useEffect(() => {
+    if (!props.open) return undefined;
+    let unsub = null;
+    let timer = null;
+    try {
+      const sStore = props.ctx.get("sessions");
+      if (sStore && sStore.list && sStore.list.subscribe) {
+        unsub = sStore.list.subscribe(() => {
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(() => { refreshSessions(); }, 500);
+        });
+      }
+    } catch (e) { }
+    return () => { if (timer) clearTimeout(timer); if (typeof unsub === "function") unsub(); };
+  }, [props.open]);
+
+  // 批量为当前工作区下的候选会话拉取标题投影（refreshProjections 从服务器拉真实 title），过滤空会话与内部子会话
+  React.useEffect(() => {
+    if (!props.open) return;
+    let cancelled = false;
+    const loadTitles = async () => {
+      try {
+        const sStore = props.ctx.get("sessions");
+        if (!sStore || !sStore.refreshProjections) return;
+        const curPath = wsChoice === "default" ? ((wsItems[0] && wsItems[0].path) || "") : ((wsItems.find((w) => w.workspaceId === wsChoice) || {}).path || "");
+        if (!curPath) return;
+        const normP = (x) => String(x || "").replace(/\/+$/, "");
+        const cand = sessItems.filter((s) => s && s.id && !s.blank && !s.parentId && s.origin !== "subagent" && normP(s.cwd) === normP(curPath))
+          .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 20);
+        await Promise.all(cand.map((s) => sStore.refreshProjections(s.id).catch(() => {})));
+        if (cancelled) return;
+        const snap = sStore.list.getSnapshot();
+        const byId = (snap && snap.byId) || {};
+        const map = {};
+        for (const s of cand) { if (byId[s.id] && byId[s.id].title) map[s.id] = byId[s.id].title; }
+        setSessTitleMap(map);
+        setSessItems(Object.keys(byId).map((k) => byId[k]).filter(Boolean).map((r) => Object.assign({}, r, { sessionId: r.sessionId || r.id })));
+      } catch (e) { }
+    };
+    void loadTitles();
+    return () => { cancelled = true; };
+  }, [props.open, wsChoice, sessItems.length]);
+
+  if (!props.open || !props.tableInfo) return null;
+  const tinfo = props.tableInfo;
+  const unwrap = (r) => (r && typeof r === "object" && r.value !== undefined) ? r.value : r;
+
+  const currentTargetWsPath = (() => {
+    if (wsChoice === "new") return "";
+    if (wsChoice === "default") return (wsItems[0] && wsItems[0].path) || "";
+    const w = wsItems.find((x) => x.workspaceId === wsChoice);
+    return w ? w.path : "";
+  })();
+
+  const normPath = (p) => String(p || "").replace(/\/+$/, "");
+  const wsSessions = sessItems
+    .filter((s) => {
+      if (!s || !s.id || s.blank || s.parentId || s.origin === "subagent") return false;
+      if (!currentTargetWsPath || normPath(s.cwd) !== normPath(currentTargetWsPath)) return false;
+      const t = String(sessTitleMap[s.id] || s.title || "").trim();
+      return !!t && !t.startsWith("You are a third-person note-taker") && t !== currentTargetWsPath.split("/").pop();
+    })
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .slice(0, 12);
+  const sessionTitleOf = (s) => sessTitleMap[s.id] || s.title || "会话";
+
+  // 动态最近工作区（每次打开实时按 updatedAt 最新排前 3 个；用户最近用的是 A、B 就显示 A、B，变成 C、D 就显示 C、D）
+  const recentChips = wsItems.slice(0, 3);
+
+  const applyTemplate = (t) => {
+    const sub = (str) => String(str || "").replace(/\{table\}/g, String(tinfo.label || tinfo.tableId)).replace(/\{source\}/g, String(tinfo.sourceName || tinfo.sourceId));
+    setActiveTplName(t.name);
+    // 纯文本模式：把模板字段按「字段：内容」拼成纯文本填入大输入框，方便用户直接手改
+    if (plainMode) {
+      const lines = [];
+      for (const f of (tpl.fields || [])) {
+        const k = String(f.label || "").trim();
+        if (t.values && t.values[k] && String(t.values[k]).trim()) lines.push(k + "：" + sub(t.values[k]).trim());
+      }
+      setPlainText(lines.join("\n"));
+      return;
+    }
+    setFieldRows((prev) => prev.map((row) => {
+      const key = String(row.label || "").trim();
+      return (t.values && Object.prototype.hasOwnProperty.call(t.values, key)) ? Object.assign({}, row, { value: sub(t.values[key]) }) : row;
+    }));
+  };
+
+  const toggleOutputFormat = (fmt) => {
+    setFieldRows((prev) => prev.map((row) => {
+      if (String(row.label).trim() !== "输出") return row;
+      const cur = String(row.value || "").trim();
+      if (!cur) return Object.assign({}, row, { value: fmt });
+      const parts = cur.split(/[,，、]/).map((x) => x.trim()).filter(Boolean);
+      const next = parts.includes(fmt) ? parts.filter((x) => x !== fmt) : parts.concat([fmt]);
+      return Object.assign({}, row, { value: next.join("、") });
+    }));
+  };
+
+  const placeholderForLabel = (lbl) => {
+    const k = String(lbl || "").trim();
+    if (k === "背景") return "在这里输入你想要查询这个数据的背景（例如：这是某电商平台的订单与客户数据）";
+    if (k === "目标") return "输入你想查询这个数据做什么、想达成什么目标（例如：了解各渠道成交额表现）";
+    if (k === "要求") return "输入具体要求、口径限制或注意事项（可留空，留空则不写入提示词）";
+    if (k === "输出") return "输入希望交付的输出格式（可不指定，留空则不写入提示词）";
+    return "输入「" + (k || "该字段") + "」的内容（可留空，留空则不写入提示词）";
+  };
+
+  const buildPromptBody = () => {
+    if (plainMode) return String(plainText || "").trim();
+    const lines = [];
+    for (const r of fieldRows) {
+      const v = String(r.value || "").trim();
+      if (!v) continue;
+      const k = String(r.label || "").trim();
+      lines.push(k ? (k + "：" + v) : v);
+    }
+    if (!lines.length && String(plainText || "").trim()) return String(plainText).trim();
+    return lines.join("\n");
+  };
+
+  const escAttr = (s) => String(s || "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const refTag = '<data_source sourceId="' + escAttr(tinfo.sourceId) + '"' + (tinfo.tableId ? (' tableId="' + escAttr(tinfo.tableId) + '"') : '') + ' label="' + escAttr(tinfo.label || tinfo.tableId || tinfo.sourceName) + '" />';
+  const fullPreviewText = (() => {
+    const body = buildPromptBody();
+    return (body ? body + "\n\n" : "") + "数据表引用：" + refTag;
+  })();
+
+  const launch = async () => {
+    if (busy) return;
+    setErrMsg("");
+    if (newWsOpen) { setErrMsg("请先在上方文件夹选择器里点击「使用此文件夹作为工作区」，或点右上角取消新建"); return; }
+    setBusy(true);
+    try {
+      const ctx = props.ctx;
+      const sessionsSvc = ctx.get("sessions");
+      const uw = ctx.get("uiWorkspace");
+      const content = [{ type: "text", text: fullPreviewText }];
+      let sid = "";
+
+      if (sessionChoice !== "new" && !newWsOpen) {
+        sid = sessionChoice;
+      } else {
+        const wsSvc = ctx.get("workspaces");
+        let targetWsId = wsChoice;
+        if (targetWsId === "default") {
+          let did = "";
+          try { const d = unwrap(await wsSvc.initializeDefault()); did = d && (d.workspaceId || (d.workspace && d.workspace.workspaceId)) || ""; } catch (e) { }
+          targetWsId = did || (wsItems[0] && wsItems[0].workspaceId) || "";
+        }
+        if (!targetWsId) throw new Error("请先选择目标工作区");
+
+        // 关键修复：使用客户端会话管理器 sessions.create（内部同步写入 placeholder 到本地列表并返回 sessionId），
+        // 不再直接用 remote.session.create（后者会让本地 sessions.retain 找不到刚建的会话而报 unknown session）。
+        sid = await sessionsSvc.create({ workspaceId: targetWsId });
+      }
+      if (!sid) throw new Error("未能获取会话 ID");
+
+      // 通过官方 sessions.using 等待会话在 Agent 侧打开就绪（reference.ready）后发送首条提示词，确保 100% 送达并触发标题生成
+      const pres = await sessionsSvc.using(sid, { source: "dataVoiceQuery", facets: { conversation: true } }, (reference) => reference.binding.session.prompt(content, "queue"));
+      if (pres && pres.ok === false) throw new Error("发送提问失败：" + ((pres.error && pres.error.message) || "未知错误"));
+
+      // 切换主界面到该会话查看 AI 回答（若客户端列表尚未同步，refresh 后重试一次）
+      if (uw && typeof uw.openSession === "function") {
+        try { uw.openSession(sid); }
+        catch (e1) {
+          try { if (sessionsSvc.refresh) await sessionsSvc.refresh(); } catch (e2) { }
+          uw.openSession(sid);
+        }
+      } else {
+        try { ctx.get("layout").selectPanel(null); } catch (e) { }
+      }
+      props.onClose();
+    } catch (e) {
+      setErrMsg("提问失败：" + String((e && e.message) || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const overlay = { position: "fixed", inset: 0, zIndex: 10000, background: "rgba(15,23,42,0.34)", display: "flex", alignItems: "center", justifyContent: "center", backdropFilter: "blur(2px)", padding: "12px", boxSizing: "border-box" };
+  const modal = { width: "880px", maxWidth: "96vw", maxHeight: "calc(100vh - 24px)", display: "flex", flexDirection: "column", overflow: "hidden", background: "#fff", borderRadius: "18px", boxShadow: "0 28px 80px rgba(15,23,42,0.26)", border: "1px solid rgba(15,23,42,0.08)" };
+  const secLbl = { fontSize: "12.5px", fontWeight: 600, color: "#1e293b", marginBottom: "6px", display: "block" };
+  const chipStyle = (on) => ({ height: "27px", padding: "0 11px", borderRadius: "7px", border: "1px solid " + (on ? "rgba(59,130,246,0.5)" : "rgba(15,23,42,0.12)"), background: on ? "#eff6ff" : "#f8fafc", color: on ? "#2563eb" : "#334155", fontSize: "12px", fontWeight: on ? 500 : 400, cursor: "pointer", display: "inline-flex", alignItems: "center", gap: "5px", maxWidth: "200px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" });
+
+  const safeClose = () => { if (!busy) props.onClose(); };
+  return h("div", { style: overlay, onClick: safeClose },
+    h("div", { style: modal, onClick: (e) => e.stopPropagation() },
+      // 弹窗标题
+      h("div", { style: { padding: "12px 22px 11px", borderBottom: "1px solid rgba(15,23,42,0.06)", display: "flex", alignItems: "center", gap: "8px", flexShrink: 0, minWidth: 0 } },
+        h("span", { style: { color: "#2563eb", display: "inline-flex", flexShrink: 0 } }, dpSparkleIcon(18)),
+        h("span", { style: { fontSize: "15.5px", fontWeight: 600, color: "#0f172a", whiteSpace: "nowrap", flexShrink: 0 } }, (tinfo.tableId ? "用这张表查询分析" : "用这个数据源查询分析")),
+        h("span", { style: { fontSize: "11.5px", padding: "2px 9px", borderRadius: "6px", background: "#eff6ff", color: "#2563eb", fontWeight: 500, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, title: tinfo.tableId ? (tinfo.label || tinfo.tableId) : (tinfo.sourceName || tinfo.sourceId) }, tinfo.tableId ? (tinfo.label || tinfo.tableId) : ((tinfo.sourceName || tinfo.sourceId) + "（整个数据源）")),
+        h("button", { type: "button", title: "自定义字段与模板", onClick: props.onOpenSettings, style: { marginLeft: "auto", height: "26px", padding: "0 9px", borderRadius: "7px", border: "1px solid #e2e8f0", background: "#fff", color: "#475569", fontSize: "11px", cursor: "pointer", whiteSpace: "nowrap", flexShrink: 0 } }, "⚙ 自定义字段/模板"),
+        h("button", { type: "button", onClick: safeClose, title: "关闭", style: { border: 0, background: "transparent", fontSize: "20px", color: "#94a3b8", cursor: "pointer", lineHeight: 1, flexShrink: 0 } }, "×"),
+      ),
+
+      h("div", { className: "dv-pv-scroll-x", style: { flex: 1, minHeight: 0, overflowY: "auto", overflowX: "hidden", padding: "12px 22px 10px" } },
+        // 顶部：最近使用的工作区（动态展示最近 2~3 个）
+        h("div", { style: { display: "flex", alignItems: "center", marginBottom: "6px", gap: "8px" } },
+          h("label", { style: { ...secLbl, marginBottom: 0 } }, "最近使用的工作区"),
+          h("span", { style: { fontSize: "11.5px", color: "#94a3b8" } }, "（随最近使用动态变化）"),
+          h("button", { type: "button", onClick: () => { setWsChoice("default"); setNewWsOpen(false); setSessionChoice("new"); }, style: { marginLeft: "auto", height: "24px", padding: "0 8px", borderRadius: "6px", border: 0, background: "transparent", color: wsChoice === "default" && !newWsOpen ? "#2563eb" : "#64748b", fontSize: "11.5px", fontWeight: wsChoice === "default" && !newWsOpen ? 600 : 400, cursor: "pointer" } }, "默认工作区"),
+        ),
+        h("div", { style: { display: "flex", flexWrap: "wrap", gap: "6px", marginBottom: "10px" } },
+          recentChips.map((w) => {
+            const on = !newWsOpen && wsChoice === w.workspaceId;
+            return h("button", { type: "button", key: w.workspaceId, title: w.path || "", onClick: () => { setWsChoice(w.workspaceId); setNewWsOpen(false); setSessionChoice("new"); }, style: chipStyle(on) },
+              h("span", { style: { width: "6px", height: "6px", borderRadius: "50%", background: on ? "#3b82f6" : "#cbd5e1", flexShrink: 0 } }),
+              h("span", { className: "dv-ellipsis" }, w.title || w.workspaceId));
+          }),
+          h("button", { type: "button", onClick: () => {
+            const next = !newWsOpen;
+            setNewWsOpen(next); setSessionChoice("new");
+            if (next && props.writer) {
+              props.writer.profileAction({ action: "list_workspace_dirs", path: "~" });
+            }
+          }, style: chipStyle(newWsOpen) }, newWsOpen ? "× 取消新建" : "+ 选择文件夹新建工作区"),
+        ),
+
+        // 中部：新建文件夹选择器 或 左右并列选择工作区与对话
+        newWsOpen ? h("div", { style: { border: "1px solid rgba(59,130,246,0.3)", borderRadius: "12px", background: "#fff", marginBottom: "12px", overflow: "hidden" } },
+          h("div", { style: { padding: "12px 16px", background: "#f8fbff", borderBottom: "1px solid rgba(15,23,42,0.07)", display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap", gap: "8px" } },
+            h("span", { style: { fontSize: "13px", fontWeight: 600, color: "#1e3a8a" } }, "选择文件夹作为工作区"),
+            h("span", { style: { fontSize: "11.5px", color: "#64748b" } }, "（选择一个本地文件夹作为工作区）"),
+            props.dirBrowse && props.dirBrowse.shortcuts ? props.dirBrowse.shortcuts.map((sc) => h("button", {
+              type: "button", key: sc.path,
+              onClick: () => { if (props.writer) props.writer.profileAction({ action: "list_workspace_dirs", path: sc.path }); },
+              style: { height: "24px", padding: "0 8px", borderRadius: "6px", border: "1px solid rgba(15,23,42,0.12)", background: "#fff", color: "#475569", fontSize: "11px", cursor: "pointer" },
+            }, sc.label)) : null,
+          ),
+          h("div", { style: { display: "flex", alignItems: "center", gap: "8px", padding: "10px 16px", borderBottom: "1px solid rgba(15,23,42,0.06)", fontSize: "12px" } },
+            h("button", { type: "button", onClick: () => { if (props.dirBrowse && props.writer) props.writer.profileAction({ action: "list_workspace_dirs", path: props.dirBrowse.parent }); }, style: { height: "26px", padding: "0 10px", borderRadius: "6px", border: "1px solid rgba(15,23,42,0.14)", background: "#fff", color: "#334155", fontSize: "11.5px", cursor: "pointer" } }, "↑ 上级目录"),
+            h("span", { style: { fontFamily: "ui-monospace, Menlo, monospace", color: "#1e293b", fontSize: "12px" } }, props.dirBrowse ? props.dirBrowse.path : "读取文件夹中…"),
+          ),
+          h("div", { style: { maxHeight: "128px", overflowY: "auto", padding: "5px" } },
+            (props.dirBrowse && props.dirBrowse.dirs || []).map((d) => {
+              const isPicked = dirPath === d.path;
+              return h("div", { key: d.path, style: { display: "flex", alignItems: "center", gap: "8px", padding: "7px 10px", borderRadius: "7px", background: isPicked ? "#eff6ff" : "#fff", marginBottom: "2px" } },
+                h("input", { type: "radio", checked: isPicked, onChange: () => setDirPath(d.path), style: { margin: 0 } }),
+                h("span", { style: { display: "flex", alignItems: "center", gap: "7px", fontSize: "12.5px", color: isPicked ? "#1d4ed8" : "#1e293b", fontWeight: isPicked ? 600 : 400, cursor: "pointer", flex: 1, minWidth: 0 }, onClick: () => setDirPath(d.path) },
+                  React.createElement("svg", { width: "14", height: "14", viewBox: "0 0 24 24", fill: "none", stroke: isPicked ? "#2563eb" : "#64748b", strokeWidth: "1.8", strokeLinecap: "round", strokeLinejoin: "round", style: { flexShrink: 0 } }, React.createElement("path", { d: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" })),
+                  h("span", { className: "dv-ellipsis" }, d.name),
+                ),
+                h("button", { type: "button", onClick: () => { setDirPath(d.path); if (props.writer) props.writer.profileAction({ action: "list_workspace_dirs", path: d.path }); }, style: { marginLeft: "auto", height: "23px", padding: "0 8px", borderRadius: "5px", border: "1px solid rgba(15,23,42,0.12)", background: "#fff", color: "#475569", fontSize: "11px", cursor: "pointer" } }, "打开"),
+              );
+            }),
+            !props.dirBrowse || !(props.dirBrowse.dirs && props.dirBrowse.dirs.length) ? h("div", { style: { padding: "18px", textAlign: "center", fontSize: "12px", color: "#94a3b8" } }, "该文件夹下没有子文件夹（也可直接用当前文件夹作为工作区）") : null,
+          ),
+          h("div", { style: { padding: "10px 16px", borderTop: "1px solid rgba(15,23,42,0.06)", background: "#fafafa", display: "flex", alignItems: "center", gap: "10px" } },
+            h("span", { style: { fontSize: "11.5px", color: "#475569", flex: 1 } }, "将使用文件夹：", h("strong", { style: { color: "#0f172a" } }, dirPath || (props.dirBrowse ? props.dirBrowse.path : "…"))),
+            h("button", { type: "button", disabled: busy || !(dirPath || (props.dirBrowse && props.dirBrowse.path)), onClick: async () => {
+              const targetDir = dirPath || (props.dirBrowse && props.dirBrowse.path);
+              if (!targetDir) return;
+              setErrMsg("");
+              setBusy(true);
+              try {
+                const wsSvc = props.ctx.get("workspaces");
+                const res = await wsSvc.create({ path: targetDir });
+                const wObj = res && (res.workspace || res);
+                const wid = wObj && (wObj.workspaceId || wObj.id);
+                if (!wid) throw new Error("未能添加该文件夹为工作区");
+                try { const snap = wsSvc.list.getSnapshot(); if (snap && Array.isArray(snap.items)) setWsItems(snap.items.slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))); } catch (e) { }
+                setNewWsOpen(false);
+                setWsChoice(wid);
+                setSessionChoice("new");
+              } catch (e) { setErrMsg("添加工作区失败：" + String((e && e.message) || e)); }
+              finally { setBusy(false); }
+            }, className: "dv-primary-btn", style: { height: "30px", fontSize: "12px", padding: "0 14px" } }, "使用此文件夹作为工作区"),
+          ),
+        ) : h("div", { style: { display: "grid", gridTemplateColumns: "1fr 1.15fr", gap: "12px", marginBottom: "12px" } },
+          h("div", { style: { border: "1px solid rgba(15,23,42,0.1)", borderRadius: "10px", overflow: "hidden", display: "flex", flexDirection: "column", height: "166px" } },
+            h("div", { style: { padding: "7px 12px", background: "#f8fafc", borderBottom: "1px solid rgba(15,23,42,0.07)", fontSize: "12px", fontWeight: 600, color: "#475569", flexShrink: 0 } }, "选择工作区"),
+            h("div", { className: "dv-pv-scroll-x", style: { flex: 1, minHeight: 0, overflowY: "auto", padding: "4px" } },
+              wsItems.map((w) => {
+                const on = wsChoice === w.workspaceId;
+                return h("button", {
+                  type: "button", key: w.workspaceId, title: w.path || "",
+                  onClick: () => { setWsChoice(w.workspaceId); setSessionChoice("new"); },
+                  style: { width: "100%", textAlign: "left", padding: "6px 9px", border: 0, borderRadius: "7px", background: on ? "#eff6ff" : "transparent", cursor: "pointer", display: "flex", alignItems: "center", gap: "8px", marginBottom: "1px" },
+                },
+                  h("span", { style: { width: "14px", height: "14px", borderRadius: "50%", border: "1.5px solid " + (on ? "#3b82f6" : "#cbd5e1"), background: on ? "#3b82f6" : "transparent", boxShadow: on ? "inset 0 0 0 2.5px #fff" : "none", flexShrink: 0 } }),
+                  h("div", { style: { minWidth: 0, flex: 1 } },
+                    h("div", { className: "dv-ellipsis", style: { fontSize: "12.5px", fontWeight: on ? 600 : 500, color: on ? "#1d4ed8" : "#1e293b" } }, w.title || w.workspaceId),
+                    h("div", { className: "dv-ellipsis", style: { fontSize: "10.5px", color: "#94a3b8", marginTop: "1px" } }, w.path || ""),
+                  ),
+                );
+              }),
+            ),
+          ),
+          h("div", { style: { border: "1px solid rgba(15,23,42,0.1)", borderRadius: "10px", overflow: "hidden", display: "flex", flexDirection: "column", height: "166px" } },
+            h("div", { style: { padding: "7px 12px", background: "#f8fafc", borderBottom: "1px solid rgba(15,23,42,0.07)", fontSize: "12px", fontWeight: 600, color: "#475569", flexShrink: 0 } },
+              "选择对话 ", h("span", { style: { fontWeight: 400, color: "#94a3b8", fontSize: "11px" } }, "（默认新建，或选已有对话继续探索）")),
+            h("div", { className: "dv-pv-scroll-x", style: { flex: 1, minHeight: 0, overflowY: "auto", padding: "4px" } },
+              h("button", {
+                type: "button", onClick: () => setSessionChoice("new"),
+                style: { width: "100%", textAlign: "left", padding: "6px 9px", border: 0, borderRadius: "7px", background: sessionChoice === "new" ? "#eff6ff" : "transparent", cursor: "pointer", display: "flex", alignItems: "center", gap: "8px", marginBottom: "1px" },
+              },
+                h("span", { style: { width: "14px", height: "14px", borderRadius: "50%", border: "1.5px solid " + (sessionChoice === "new" ? "#3b82f6" : "#cbd5e1"), background: sessionChoice === "new" ? "#3b82f6" : "transparent", boxShadow: sessionChoice === "new" ? "inset 0 0 0 2.5px #fff" : "none", flexShrink: 0 } }),
+                h("span", { style: { fontSize: "12.5px", fontWeight: 600, color: sessionChoice === "new" ? "#1d4ed8" : "#334155", flex: 1 } }, "+ 新建对话"),
+                h("span", { style: { fontSize: "11px", color: "#94a3b8" } }, "默认"),
+              ),
+              wsSessions.map((s) => {
+                const sid = s.sessionId || s.id;
+                const on = sessionChoice !== "new" && sessionChoice === sid;
+                return h("button", {
+                  type: "button", key: sid, onClick: () => setSessionChoice(sid),
+                  style: { width: "100%", textAlign: "left", padding: "6px 9px", border: 0, borderRadius: "7px", background: on ? "#eff6ff" : "transparent", cursor: "pointer", display: "flex", alignItems: "center", gap: "8px", marginBottom: "1px" },
+                },
+                  h("span", { style: { width: "14px", height: "14px", borderRadius: "50%", border: "1.5px solid " + (on ? "#3b82f6" : "#cbd5e1"), background: on ? "#3b82f6" : "transparent", boxShadow: on ? "inset 0 0 0 2.5px #fff" : "none", flexShrink: 0 } }),
+                  h("span", { className: "dv-ellipsis", style: { flex: 1, minWidth: 0, fontSize: "12.5px", color: on ? "#1d4ed8" : "#334155", fontWeight: on ? 500 : 400 } }, sessionTitleOf(s)),
+                  h("span", { style: { fontSize: "11px", color: "#94a3b8", flexShrink: 0 } }, fmtRelTime(s.updatedAt)),
+                );
+              }),
+            ),
+          ),
+        ),
+
+        // 提问内容（默认纯文本大输入框；也可切换为字段模板或点击预制模板快速填入）
+        h("div", { style: { display: "flex", alignItems: "center", marginBottom: "7px", gap: "6px", flexWrap: "wrap" } },
+          h("label", { style: { ...secLbl, marginBottom: 0 } }, "提问内容"),
+          (tpl.templates || []).map((t) => h("button", {
+            type: "button", key: t.name, title: "点击将预制模板填入输入框（填入后可随意修改）",
+            onClick: () => applyTemplate(t),
+            style: { fontSize: "12px", padding: "4px 11px", borderRadius: "14px", border: "1px solid " + (activeTplName === t.name ? "rgba(59,130,246,0.45)" : "rgba(15,23,42,0.14)"), background: activeTplName === t.name ? "#eff6ff" : "#f8fafc", color: "#2563eb", cursor: "pointer", fontWeight: 500, lineHeight: "20px", display: "inline-flex", alignItems: "center" },
+          }, t.name)),
+          // 纯文本 / 字段模板 切换开关（小胶囊右对齐）
+          h("div", { style: { marginLeft: "auto", display: "inline-flex", background: "#f1f5f9", borderRadius: "8px", padding: "2px", gap: "2px" } },
+            [["纯文本", true], ["字段模板", false]].map(([lblTxt, isPlain]) => h("button", {
+              type: "button", key: lblTxt,
+              onClick: () => {
+                if (isPlain === plainMode) return;
+                if (isPlain) {
+                  // 切回纯文本：把当前非空字段行拼成纯文本
+                  const lines = [];
+                  for (const r of fieldRows) { if (String(r.value || "").trim()) lines.push(String(r.label || "").trim() + "：" + String(r.value).trim()); }
+                  if (lines.length) setPlainText(lines.join("\n"));
+                  setPlainMode(true);
+                } else {
+                  // 切到字段模板：按字段名把纯文本行简单回填（不强行拆分，保留现有值）
+                  setPlainMode(false);
+                }
+              },
+              style: { height: "24px", padding: "0 10px", borderRadius: "6px", border: 0, background: plainMode === isPlain ? "#fff" : "transparent", color: plainMode === isPlain ? "#2563eb" : "#64748b", fontSize: "11.5px", fontWeight: plainMode === isPlain ? 600 : 400, cursor: "pointer", display: "inline-flex", alignItems: "center" },
+            }, lblTxt)),
+          ),
+        ),
+
+        plainMode
+          ? h("div", { className: "dv-prompt-box", style: { border: "1.5px solid rgba(15,23,42,0.14)", borderRadius: "12px", background: "#fff", padding: "4px 6px", transition: "border-color .15s, box-shadow .15s" } },
+              h("textarea", {
+                rows: 3, value: plainText, placeholder: "直接输入你的查询需求或分析目标…（也可以直接点击上方预制模板自动填入）",
+                onChange: (e) => { setPlainText(e.target.value); setActiveTplName(""); },
+                onKeyDown: (e) => { const ne = e.nativeEvent || e; if (ne.isComposing || ne.keyCode === 229) return; if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); if (!busy) void launch(); } },
+                style: { width: "100%", boxSizing: "border-box", border: 0, outline: "none", background: "transparent", fontSize: "13px", lineHeight: 1.55, color: "#0f172a", padding: "8px 11px", height: "84px", minHeight: "64px", resize: "vertical", fontFamily: "inherit", display: "block" },
+              }),
+            )
+          : h("div", {
+              className: "dv-prompt-box",
+              style: { border: "1.5px solid rgba(15,23,42,0.14)", borderRadius: "12px", background: "#fff", padding: "2px 12px", maxHeight: "132px", overflowY: "auto", transition: "border-color .15s" },
+            },
+              fieldRows.map((row, idx) => {
+                const lbl = String(row.label || "").trim() || "字段";
+                return h("div", {
+                  key: row.uid, className: "dv-sub-input-row",
+                  style: { display: "flex", alignItems: "center", gap: "4px", padding: "3px 0", borderBottom: idx < fieldRows.length - 1 ? "1px solid rgba(15,23,42,0.06)" : "none" },
+                },
+                  h("div", { style: { display: "flex", alignItems: "center", flexShrink: 0, width: "84px" } },
+                    h("input", {
+                      value: row.label, title: "字段名（可直接修改）",
+                      onChange: (e) => setFieldRows((prev) => prev.map((x) => (x.uid === row.uid ? Object.assign({}, x, { label: e.target.value }) : x))),
+                      style: { width: Math.max(34, Array.from(lbl).length * 14 + 2) + "px", border: 0, background: "transparent", fontSize: "13px", fontWeight: 600, color: "#1e293b", padding: "6px 0", outline: "none", fontFamily: "inherit" },
+                    }),
+                    h("span", { style: { fontSize: "13px", fontWeight: 600, color: "#1e293b" } }, "："),
+                  ),
+                  h("input", {
+                    type: "text", value: row.value, placeholder: placeholderForLabel(lbl),
+                    onChange: (e) => setFieldRows((prev) => prev.map((x) => (x.uid === row.uid ? Object.assign({}, x, { value: e.target.value }) : x))),
+                    style: { flex: 1, minWidth: 0, border: 0, outline: "none", background: "transparent", fontSize: "13px", lineHeight: 1.5, color: "#0f172a", padding: "7px 4px", fontFamily: "inherit", boxShadow: "none" },
+                  }),
+                  h("button", {
+                    type: "button", title: "删除这一行（不写入提示词）", className: "dv-row-del-btn",
+                    onClick: () => setFieldRows((prev) => prev.filter((x) => x.uid !== row.uid)),
+                    style: { border: 0, background: "transparent", color: "#cbd5e1", fontSize: "14px", cursor: "pointer", padding: "4px 2px", flexShrink: 0 },
+                  }, "×"),
+                );
+              }),
+              fieldRows.some((r) => String(r.label).trim() === "输出") ? h("div", { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px", padding: "6px 0 8px", borderTop: "1px dashed rgba(15,23,42,0.07)" } },
+                h("span", { style: { fontSize: "11px", color: "#94a3b8", marginRight: "2px" } }, "格式参考（可不选）："),
+                ["HTML", "Markdown", "CSV", "飞书云文档", "Google Docs", "Google Sheet", "PPT"].map((fmt) => {
+                  const outRow = fieldRows.find((r) => String(r.label).trim() === "输出");
+                  const on = outRow && String(outRow.value || "").indexOf(fmt) >= 0;
+                  return h("button", { type: "button", key: fmt, onClick: () => toggleOutputFormat(fmt), style: { fontSize: "11px", padding: "1px 7px", borderRadius: "5px", border: "1px solid " + (on ? "rgba(59,130,246,0.45)" : "rgba(15,23,42,0.1)"), background: on ? "#eff6ff" : "#f8fafc", color: on ? "#2563eb" : "#475569", cursor: "pointer" } }, fmt);
+                }),
+              ) : null,
+            ),
+
+        h("div", { style: { display: "flex", alignItems: "center", marginTop: "5px", minHeight: "24px" } },
+          !plainMode ? h("button", { type: "button", onClick: () => setFieldRows((prev) => prev.concat([{ uid: "f_new_" + Date.now() + Math.random(), label: "维度指标", value: "" }])), style: { height: "28px", padding: "0 10px", borderRadius: "7px", border: "1px dashed rgba(59,130,246,0.35)", background: "#fff", color: "#2563eb", fontSize: "12px", cursor: "pointer", display: "inline-flex", alignItems: "center" } }, "+ 添加字段行") : null,
+          h("button", { type: "button", onClick: () => setPreviewOpen(!previewOpen), style: { marginLeft: "auto", border: 0, background: "transparent", color: "#64748b", fontSize: "12px", cursor: "pointer", display: "inline-flex", alignItems: "center" } }, previewOpen ? "收起提示词预览 ▴" : "预览最终发出的提示词 ▾"),
+        ),
+        previewOpen ? h("pre", { style: { marginTop: "8px", padding: "12px 14px", borderRadius: "9px", background: "#0f172a", color: "#e2e8f0", fontSize: "12px", lineHeight: 1.65, fontFamily: "ui-monospace, Menlo, monospace", whiteSpace: "pre-wrap", maxHeight: "128px", overflowY: "auto" } }, fullPreviewText) : null,
+
+      ),
+      errMsg ? h("div", { style: { margin: "0 22px 8px", padding: "7px 11px", borderRadius: "8px", background: "rgba(239,68,68,0.08)", color: "#dc2626", fontSize: "12px", flexShrink: 0 } }, errMsg) : null,
+      // 底部操作栏固定吸底：无论上方如何展开，取消/开始提问始终在屏幕内可见可点
+      h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", padding: "10px 22px", borderTop: "1px solid rgba(15,23,42,0.07)", background: "#fafbfc", flexShrink: 0 } },
+        h("span", { style: { fontSize: "11px", color: "#94a3b8" } }, "提示：在输入框按 Ctrl/⌘ + Enter 也可快速开始提问"),
+        h("div", { style: { display: "flex", alignItems: "center", gap: "10px", flexShrink: 0 } },
+          h("button", { type: "button", disabled: busy, onClick: props.onClose, style: { height: "33px", padding: "0 16px", borderRadius: "8px", border: "1px solid #e2e8f0", background: "#fff", color: "#475569", fontSize: "12.5px", cursor: "pointer" } }, "取消"),
+          h("button", {
+            type: "button", className: "dv-primary-btn", disabled: busy, onClick: () => launch(),
+            title: (sessionChoice === "new" || newWsOpen) ? "在所选工作区新建一个对话，并连同数据档案引用发送上方提问" : "在你选中的已有对话中追加发送上方提问，继续探索",
+            style: { height: "33px", padding: "0 18px", fontSize: "12.5px", fontWeight: 600, borderRadius: "8px" },
+          }, busy ? "正在创建并发送…" : ((sessionChoice === "new" || newWsOpen) ? "开始提问（新建对话）" : "在此对话中继续提问")),
+        )
+      ),
+    ),
+  );
+}
+function PreviewSampleTable(props) {
+  const initW = props.initialWidths && typeof props.initialWidths === "object" ? props.initialWidths : {};
+  const [widths, setWidths] = React.useState(function () { return Object.assign({}, initW); });
+  const [wrapAll, setWrapAll] = React.useState(false);
+  const [hoverCol, setHoverCol] = React.useState("");
+  const cols = props.columns || [];
+  const rows = props.sampleRows || [];
+  const hdrs = [];
+  for (const k of cols) if (hdrs.indexOf(k) < 0) hdrs.push(k);
+  for (const r of rows) for (const k of Object.keys(r || {})) if (hdrs.indexOf(k) < 0) hdrs.push(k);
+  const sizedKeys = Object.keys(widths).filter((k) => hdrs.indexOf(k) >= 0);
+  const pstCleanupRef = React.useRef(null);
+  React.useEffect(() => () => { if (pstCleanupRef.current) pstCleanupRef.current(); }, []);
+  // 默认自适应宽度：按表头与样本内容长度估算，夹在 [92, 240] px 区间（保证默认不超过最大宽度）
+  const defaultColWidth = (h) => {
+    let maxUnits = String(h).length * 0.65;
+    for (const r of rows) {
+      const raw = r && r[h] !== undefined && r[h] !== null ? String(r[h]) : "";
+      const sample = raw.slice(0, 60);
+      let units = 0;
+      for (let i = 0; i < sample.length; i++) units += sample.charCodeAt(i) > 255 ? 1 : 0.58;
+      if (units > maxUnits) maxUnits = units;
+    }
+    return Math.min(240, Math.max(92, Math.ceil(maxUnits * 12 + 38)));
+  };
+  const colWidthOf = (h) => (typeof widths[h] === "number" ? widths[h] : defaultColWidth(h));
+  const totalW = hdrs.reduce((acc, h) => acc + colWidthOf(h), 0);
+  const commit = (next) => { setWidths(next); if (props.onPersist) props.onPersist(next); };
+  const handleWidthChange = (col, w) => {
+    const next = Object.assign({}, widths);
+    if (typeof w === "number") next[col] = w; else delete next[col];
+    commit(next);
+  };
+  const resetWidths = () => commit({});
+  const onHandleDown = (col) => (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const th = e.currentTarget && e.currentTarget.parentElement;
+    if (pstCleanupRef.current) pstCleanupRef.current();
+    const startW = th ? th.getBoundingClientRect().width : colWidthOf(col);
+    const startX = e.clientX;
+    let draft = Object.assign({}, widths);
+    let rafId = 0;
+    const commitFrame = () => {
+      rafId = 0;
+      setWidths(draft);
+    };
+    const move = (ev) => {
+      const nextW = Math.min(900, Math.max(64, Math.round(startW + (ev.clientX - startX))));
+      draft = Object.assign({}, draft, { [col]: nextW });
+      if (typeof requestAnimationFrame === "function") {
+        if (!rafId) rafId = requestAnimationFrame(commitFrame);
+      } else setWidths(draft);
+    };
+    const cleanup = () => {
+      pstCleanupRef.current = null;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      try { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); window.removeEventListener("pointercancel", up); } catch { }
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+    };
+    const up = () => {
+      cleanup();
+      setWidths(draft);
+      setHoverCol("");
+      if (props.onPersist) props.onPersist(draft);
+    };
+    pstCleanupRef.current = cleanup;
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
+    setHoverCol(col);
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+  };
+  const cellStyle = (col, isHead) => {
+    const w = colWidthOf(col);
+    const wrap = wrapAll || typeof widths[col] === "number";
+    if (wrap) {
+      return { width: w + "px", maxWidth: w + "px", whiteSpace: "pre-wrap", wordBreak: "break-word", overflowWrap: "anywhere", overflow: "visible", textOverflow: "clip", verticalAlign: isHead ? "middle" : "top" };
+    }
+    return { width: w + "px", maxWidth: w + "px", whiteSpace: "nowrap", wordBreak: "normal", overflow: "hidden", textOverflow: "ellipsis", verticalAlign: "middle" };
+  };
+  const thNodes = [];
+  for (const h of hdrs) {
+    const thStyle = Object.assign({}, cellStyle(h, true), { position: "sticky", top: 0, zIndex: 2, paddingRight: "14px", background: "var(--dsw-alias-bg-layer-2, #f8fafc)" });
+    const thTitle = h + (typeof widths[h] === "number" ? "（已调宽 " + widths[h] + "px，双击分隔线恢复）" : "") + " · 右缘可拖拽调宽";
+    const bar = React.createElement("span", { style: { width: hoverCol === h ? "3px" : "1px", background: hoverCol === h ? "#3b82f6" : "rgba(148,163,184,0.35)", margin: "6px 0", borderRadius: "2px", pointerEvents: "none" } });
+    const handle = React.createElement("span", {
+      title: "左右拖动调整列宽；双击恢复该列自适应",
+      onPointerDown: onHandleDown(h),
+      onDoubleClick: (e) => { e.preventDefault(); e.stopPropagation(); handleWidthChange(h, null); },
+      onClick: (e) => e.stopPropagation(),
+      onMouseEnter: () => setHoverCol(h),
+      onMouseLeave: () => setHoverCol(""),
+      style: { position: "absolute", right: 0, top: 0, bottom: 0, width: "10px", cursor: "col-resize", zIndex: 4, display: "flex", justifyContent: "center", alignItems: "stretch" },
+    }, bar);
+    thNodes.push(React.createElement("th", { key: h, title: thTitle, style: thStyle }, React.createElement("span", { style: { pointerEvents: "none" } }, h), handle));
+  }
+  let bodyNode;
+  if (rows.length === 0) {
+    bodyNode = React.createElement("tbody", null, React.createElement("tr", null, React.createElement("td", { colSpan: Math.max(1, hdrs.length), style: { color: "#64748b" } }, "该表暂无样本行")));
+  } else {
+    const trNodes = [];
+    rows.forEach((row, ri) => {
+      const tds = [];
+      for (const h of hdrs) {
+        const v = row ? row[h] : undefined;
+        const isEmpty = v === undefined || v === null || v === "";
+        const txt = isEmpty ? "" : String(v);
+        tds.push(React.createElement("td", { key: h, title: txt, style: cellStyle(h, false) }, isEmpty ? React.createElement("span", { style: { color: "#94a3b8" } }, "NULL") : txt));
+      }
+      trNodes.push(React.createElement("tr", { key: ri }, tds));
+    });
+    bodyNode = React.createElement("tbody", null, trNodes);
+  }
+  return React.createElement("div", { style: { minWidth: 0 } },
+    React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap", marginBottom: "6px", fontSize: "11px", color: "var(--dsw-alias-label-tertiary, #64748b)" } },
+      React.createElement("span", null, "拖动列头分隔线调列宽（双击恢复自适应） · 表内可左右滑动"),
+      React.createElement("span", { style: { marginLeft: "auto", display: "inline-flex", gap: "10px" } },
+        React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", padding: 0 }, onClick: () => setWrapAll((v) => !v) }, wrapAll ? "切回紧凑单行" : "自动换行"),
+        sizedKeys.length > 0 ? React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", padding: 0 }, onClick: resetWidths }, "重置列宽(" + sizedKeys.length + ")") : null
+      )
+    ),
+    React.createElement("div", { className: "dv-preview-scroll dv-pv-scroll-x", style: { overflowX: "auto", overflowY: "auto", maxHeight: "300px", width: "100%", borderRadius: "8px", border: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.07))" } },
+      React.createElement("table", { className: "dv-preview-table", style: { tableLayout: "fixed", width: totalW + "px", minWidth: "100%" } },
+        React.createElement("colgroup", null, hdrs.map((h) => React.createElement("col", { key: h, style: { width: colWidthOf(h) + "px" } }))),
+        React.createElement("thead", null, React.createElement("tr", null, thNodes)),
+        bodyNode
+      )
+    )
+  );
+}
+function ColResizer(props) {
+  const h = React.createElement;
+  const [hover, setHover] = React.useState(false);
+  const cleanupRef = React.useRef(null);
+  React.useEffect(() => () => { if (cleanupRef.current) cleanupRef.current(); }, []);
+  const onDown = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (cleanupRef.current) cleanupRef.current();
+    const startX = e.clientX;
+    const startW = props.currentWidth;
+    let rafId = 0, pendingW = null, lastW = null;
+    const flush = () => {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      if (pendingW !== null) { const v = pendingW; pendingW = null; lastW = v; props.onChange(v); }
+    };
+    const move = (ev) => {
+      const next = Math.min(props.max, Math.max(props.min, Math.round(startW + (ev.clientX - startX))));
+      if (next === lastW || next === pendingW) return;
+      pendingW = next;
+      if (!rafId && typeof requestAnimationFrame === "function") {
+        rafId = requestAnimationFrame(() => { rafId = 0; if (pendingW !== null) { lastW = pendingW; props.onChange(pendingW); pendingW = null; } });
+      } else if (!rafId) {
+        props.onChange(next); lastW = next; pendingW = null;
+      }
+    };
+    const up = () => {
+      flush();
+      cleanup();
+    };
+    const cleanup = () => {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      cleanupRef.current = null;
+      try {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+        window.removeEventListener("pointercancel", up);
+      } catch { }
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+    };
+    cleanupRef.current = cleanup;
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+  };
+  return h("div", {
+    role: "separator", "aria-orientation": "vertical", title: "左右拖拽调整列宽（双击恢复默认宽度）",
+    onPointerDown: onDown, onDoubleClick: () => props.onChange(props.defaultWidth),
+    onMouseEnter: () => setHover(true), onMouseLeave: () => setHover(false),
+    style: { width: "13px", flexShrink: 0, alignSelf: "stretch", cursor: "col-resize", display: "flex", justifyContent: "center", touchAction: "none" },
+  },
+    h("div", { style: { width: hover ? "3px" : "1px", height: "100%", borderRadius: "2px", background: hover ? "rgba(59,130,246,0.55)" : "rgba(15,23,42,0.07)", transition: "background .12s" } }),
+  );
+}
+
+function DataProfileView(props) {
+  const h = React.createElement;
+  const profile = props.profile;
+  const isTable = props.scope === "table";
+  const [editOv, setEditOv] = React.useState(false);
+  const [aiOvOpen, setAiOvOpen] = React.useState(false);
+  const [helpOpen, setHelpOpen] = React.useState(false);
+  const [aiBoxOpen, setAiBoxOpen] = React.useState(false);
+  const [aiOvText, setAiOvText] = React.useState("");
+  const [ovForm, setOvForm] = React.useState({ summary: "", when_to_use: "", when_not_to_use: "", grain: "", keywordsText: "" });
+  const [showManual, setShowManual] = React.useState(false);
+  const [ruleForm, setRuleForm] = React.useState({ kind: "业务规则", rules_name: "", content: "", sql: "", origin: "business" });
+  const [kindFilter, setKindFilter] = React.useState("");
+  const [editingRule, setEditingRule] = React.useState(null);
+  React.useEffect(() => { setEditingRule(null); }, [props.sourceId, props.tableId]);
+  const [rawText, setRawText] = React.useState("");
+  const [instruction, setInstruction] = React.useState("");
+  const taRef = React.useRef(null);
+
+  const aiBusy = !!props.aiBusy;
+  const notice = props.notice;
+  const noticeMatches = notice && String(notice.sourceId || "") === String(props.sourceId || "") && String(notice.tableId || "") === String(props.tableId || "");
+
+  const fillOvForm = () => {
+    const ov = (profile && profile.overview) || {};
+    setOvForm({
+      summary: ov.summary || "", when_to_use: ov.when_to_use || "", when_not_to_use: ov.when_not_to_use || "",
+      grain: ov.grain || "", keywordsText: Array.isArray(ov.keywords) ? ov.keywords.join(", ") : "",
+    });
+  };
+  React.useEffect(() => { setKindFilter(""); setEditOv(false); setAiOvOpen(false); setAiOvText(""); }, [props.sourceId, props.tableId]);
+
+  const cardBase = { background: "var(--dsw-alias-bg-layer-1, #ffffff)", border: "1px solid rgba(15,23,42,0.08)", borderRadius: "12px", marginBottom: "14px" };
+  const inpStyle = { width: "100%", boxSizing: "border-box", border: "1px solid rgba(15,23,42,0.14)", borderRadius: "8px", padding: "8px 11px", fontSize: "12.5px", lineHeight: 1.5, background: "var(--dsw-alias-bg-layer-1, #fff)", color: "var(--dsw-alias-label-primary, #0f172a)", outline: "none", fontFamily: "inherit" };
+  const lblStyle = { fontSize: "12px", fontWeight: 500, color: "var(--dsw-alias-label-secondary, #475569)", marginBottom: "5px", display: "block" };
+
+  if (!profile) {
+    return h("div", { style: { ...cardBase, padding: "28px 24px", textAlign: "center" } },
+      h("div", { style: { fontSize: "14px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, isTable ? "这张表还没有生成数据档案" : "这个数据源还没有生成数据源档案"),
+      h("div", { style: { fontSize: "12.5px", color: "var(--dsw-alias-label-secondary)", marginTop: "6px" } }, "生成后会自动根据表结构建立草稿，之后可以让 AI 根据资料或表结构帮你补全规则。"),
+      h("div", { style: { marginTop: "14px" } },
+        h("button", { type: "button", className: "dv-primary-btn", disabled: aiBusy || props.busy, onClick: () => props.onAction({ action: "ai_parse", text: "请为 " + (isTable ? ("表 " + props.tableId) : ("数据源 " + props.sourceId)) + " 生成基础数据档案概述" , useSchema: isTable }) }, isTable ? "生成数据档案草稿" : "生成数据源档案草稿")),
+    );
+  }
+
+  const rules = Array.isArray(profile.rules) ? profile.rules.slice().sort((a, b) => (a.rules_id || 0) - (b.rules_id || 0)) : [];
+  const pending = Array.isArray(profile.pending) ? profile.pending : [];
+  const kinds = [];
+  for (const r of rules) { const k = String(r.kind || "业务规则"); if (!kinds.includes(k)) kinds.push(k); }
+  const visibleRules = kindFilter ? rules.filter((r) => String(r.kind || "业务规则") === kindFilter) : rules;
+  const ov = profile.overview || {};
+  const ready = profile.overview_status === "ready";
+  const hasOvContent = Boolean(String(ov.summary || "").trim()) && ready;
+  const ovAiBusy = aiBusy && props.aiTag === "overview_optimize";
+  const topAiBusy = aiBusy && props.aiTag !== "overview_optimize";
+  // 尚未建档（草稿且无规则）默认展开引导首次建档；已有档案默认收起不占屏；解析中/刚出结果时强制保持展开可见反馈
+  const recentNotice = noticeMatches && notice && Date.now() - new Date(notice.at || 0).getTime() < 10000;
+  const aiBoxVisible = aiBoxOpen || (!hasOvContent && rules.length === 0) || topAiBusy || !!recentNotice;
+
+  const submitAiParse = (opts) => {
+    if (aiBusy) return;
+    const text = opts && opts.text !== undefined ? opts.text : rawText;
+    const inst = opts && opts.instruction !== undefined ? opts.instruction : instruction;
+    const useSchema = Boolean(opts && opts.useSchema);
+    if (!useSchema && String(text || "").trim().length < 5) {
+      if (taRef.current) taRef.current.focus();
+      return;
+    }
+    props.onAction({ action: "ai_parse", text: String(text || ""), instruction: String(inst || ""), useSchema });
+  };
+
+  return h("div", { style: { minWidth: 0 } },
+
+    h("div", { style: { marginBottom: "12px", fontSize: "12px", lineHeight: 1.65, color: "var(--dsw-alias-label-secondary, #475569)" } },
+      h("button", {
+        type: "button", onClick: () => setHelpOpen((v) => !v),
+        style: { border: 0, background: "transparent", padding: "2px 0", cursor: "pointer", color: "#64748b", fontSize: "11.5px", display: "inline-flex", alignItems: "center", gap: "5px" },
+      }, h("span", { style: { color: "#3b82f6" } }, helpOpen ? "▾" : "▸"), helpOpen ? "收起「数据档案如何被 AI 使用」说明" : "数据档案如何被 AI 使用？（查看说明）"),
+      helpOpen ? h("div", { style: { marginTop: "8px", padding: "10px 13px", borderRadius: "10px", background: "rgba(59,130,246,0.05)", border: "1px solid rgba(59,130,246,0.14)" } },
+        isTable
+          ? h("div", null,
+              h("div", null, h("strong", { style: { color: "var(--dsw-alias-label-primary)" } }, "1. 选表时："), "AI 读下方「概述」判断这张表适不适合你的问题（适用 / 不适用场景、关键词在这里起作用）。"),
+              h("div", null, h("strong", { style: { color: "var(--dsw-alias-label-primary)" } }, "2. 查数时："), "AI 选定这张表后读下方全部「正式规则」来写查询，并会自动连同所属「数据源档案」的源级规则一起遵守。只有批准生效的规则和概述才会生效。"),
+            )
+          : h("div", null,
+              h("div", null, "数据源档案挂在整个数据源上：AI 找表时先读它的「概述」决定去哪个源找数据；查这个源里的任何一张表时，这里的「正式规则」都会自动附加给 AI 一起执行。"),
+            ),
+      ) : null,
+    ),
+
+    h("div", { style: { ...cardBase, overflow: "hidden", borderColor: "rgba(59,130,246,0.22)" } },
+      h("button", {
+        type: "button", onClick: () => setAiBoxOpen((v) => !v),
+        style: { width: "100%", textAlign: "left", border: 0, borderBottom: aiBoxVisible ? "1px solid rgba(59,130,246,0.12)" : "0", background: "linear-gradient(90deg, rgba(59,130,246,0.08), rgba(139,92,246,0.05))", padding: aiBoxVisible ? "12px 16px" : "10px 16px", display: "flex", alignItems: "center", gap: "8px", cursor: "pointer" },
+      },
+        h("span", { style: { color: "#3b82f6", display: "inline-flex" } }, dpSparkleIcon(16)),
+        h("span", { style: { fontSize: "13px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "让 AI 帮你写档案"),
+        h("span", { style: { fontSize: "11.5px", color: "var(--dsw-alias-label-tertiary)", marginLeft: "2px" } }, "粘贴资料或大白话即可"),
+        h("span", { style: { marginLeft: "auto", fontSize: "11.5px", color: "#2563eb" } }, aiBoxVisible ? "收起 ▾" : "展开 ▸"),
+      ),
+      aiBoxVisible ? h("div", { style: { padding: "14px 16px 15px" } },
+        h("textarea", {
+          ref: taRef, rows: 4, value: rawText,
+          placeholder: (() => {
+            const rawTn = String(props.displayName || (profile && profile.display_name) || (profile && profile.table_name) || props.tableId || "当前表");
+            const tn = /^\d+$/.test(rawTn) && props.displayName ? String(props.displayName) : rawTn;
+            const cols = Array.isArray(props.sampleColumns) && props.sampleColumns.length ? props.sampleColumns.slice(0, 3).join("、") : "金额、状态、时间";
+            if (!isTable) {
+              return "直接在这里粘贴或输入内容，AI 会自动解析整理成概述和规则。例如：\n「这个库所有时间字段都是 UTC，展示时要转北京时间；库里的测试数据统一排除 customer_id 带 test_ 的记录；帮我整理成业务规则类型。」";
+            }
+            return "直接在这里粘贴或输入关于「" + tn + "」的任何内容（字段举例：" + cols + "），AI 会自动解析整理。例如：\n「" + tn + " 是业务主表，统计时剔除测试数据；金额字段单位是元。请把测试数据剔除设为业务规则，时间口径那条归为「A 规则」类型。」";
+          })(),
+          onChange: (e) => { setRawText(e.target.value); setInstruction(""); },
+          style: { ...inpStyle, resize: "vertical", minHeight: "104px", fontFamily: "inherit", lineHeight: 1.65 },
+        }),
+        noticeMatches ? h("div", {
+          style: { marginTop: "10px", padding: "8px 11px", borderRadius: "8px", fontSize: "12px", lineHeight: 1.55, background: notice.ok ? "rgba(34,197,94,0.08)" : "rgba(239,68,68,0.08)", color: notice.ok ? "#15803d" : "#dc2626", border: "1px solid " + (notice.ok ? "rgba(34,197,94,0.2)" : "rgba(239,68,68,0.2)") },
+        }, notice.message) : null,
+        h("div", { style: { display: "flex", alignItems: "center", marginTop: "10px", gap: "10px" } },
+          h("span", { style: { fontSize: "11.5px", color: "var(--dsw-alias-label-tertiary)" } }, "把规则要求或说明资料写进上面输入框，AI 解析后先给你确认"),
+          h("button", {
+            type: "button", className: "dv-primary-btn", disabled: aiBusy || String(rawText || "").trim().length < 5,
+            style: { marginLeft: "auto", minWidth: "126px", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "6px", opacity: String(rawText || "").trim().length < 5 ? 0.55 : 1 },
+            onClick: () => submitAiParse(),
+          }, topAiBusy ? "AI 解析中…" : "AI 解析"),
+        ),
+      ) : null,
+    ),
+
+    pending.length > 0 ? h("div", { style: { ...cardBase, borderColor: "rgba(245,158,11,0.35)", background: "rgba(255,251,235,0.35)" } },
+      h("div", { style: { display: "flex", alignItems: "center", gap: "8px", padding: "12px 16px", borderBottom: "1px solid rgba(245,158,11,0.2)" } },
+        h("span", { style: { width: "8px", height: "8px", borderRadius: "50%", background: "#f59e0b", flexShrink: 0 } }),
+        h("span", { style: { fontSize: "13.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "待确认提案"),
+        h("span", { style: { fontSize: "11.5px", fontWeight: 600, padding: "1px 7px", borderRadius: "10px", background: "#fef3c7", color: "#b45309" } }, String(pending.length)),
+        h("span", { style: { fontSize: "11.5px", color: "var(--dsw-alias-label-tertiary)", marginLeft: "2px" } }, "你批准后才正式生效并分配编号"),
+        pending.length > 1 ? h("button", { type: "button", disabled: props.busy || aiBusy, className: "dv-sub-btn", style: { marginLeft: "auto", height: "28px", fontSize: "12px", fontWeight: 500, background: "#fff", color: "#2563eb", borderColor: "rgba(59,130,246,0.3)", display: "inline-flex", alignItems: "center", lineHeight: 1 }, onClick: () => props.onAction({ action: "approve_all" }) }, "一键全部批准") : null,
+      ),
+      h("div", { style: { padding: "10px 12px 4px" } },
+        pending.map((p) => {
+          const isOv = p.action === "update_overview";
+          const kind = p.kind || (p.bucket ? ({ ask_users: "反问规则", business_rules: "业务规则", metrics: "计算公式", enum_scenarios: "枚举场景", join_rules: "连表规则", example_sql: "示例 SQL" }[p.bucket] || p.bucket) : "业务规则");
+          return h("div", { key: p.pending_id, style: { background: "#fff", border: "1px solid rgba(15,23,42,0.08)", borderRadius: "10px", padding: "12px 14px", marginBottom: "8px", boxShadow: "0 1px 2px rgba(15,23,42,0.03)" } },
+            h("div", { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+              isOv ? dpKindTag("概述更新") : dpKindTag(kind),
+              h("strong", { style: { fontSize: "13px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, isOv ? "优化概述说明" : p.rules_name),
+              
+            ),
+            isOv
+              ? h("div", { style: { marginTop: "8px", fontSize: "12.5px", lineHeight: 1.6, color: "var(--dsw-alias-label-secondary)" } },
+                  p.overview && p.overview.summary ? h("div", null, h("strong", { style: { color: "var(--dsw-alias-label-primary)" } }, "一句话："), p.overview.summary) : null,
+                  p.overview && p.overview.when_to_use ? h("div", null, h("strong", { style: { color: "var(--dsw-alias-label-primary)" } }, "何时使用："), p.overview.when_to_use) : null,
+                  p.overview && p.overview.keywords && p.overview.keywords.length ? h("div", { style: { fontSize: "11.5px", marginTop: "2px" } }, "关键词：" + p.overview.keywords.join("、")) : null,
+                )
+              : h("div", { style: { marginTop: "6px", fontSize: "12.5px", lineHeight: 1.65, color: "var(--dsw-alias-label-primary)" } }, p.content),
+            !isOv && p.sql ? h("pre", { style: { margin: "8px 0 0", padding: "8px 10px", borderRadius: "6px", background: "#f8fafc", border: "1px solid rgba(15,23,42,0.06)", fontSize: "11.5px", lineHeight: 1.5, fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", whiteSpace: "pre-wrap", overflowX: "auto", color: "#334155" } }, p.sql) : null,
+            !isOv && Array.isArray(p.cases) && p.cases.length ? h("div", { style: { marginTop: "6px", display: "flex", flexDirection: "column", gap: "4px" } },
+              p.cases.map((c, i) => h("div", { key: i, style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } },
+                h("span", { style: { fontWeight: 500, color: "var(--dsw-alias-label-primary)" } }, "· " + c.scene + "："), (c.values || []).join("、"))),
+            ) : null,
+            h("div", { style: { marginTop: "10px", paddingTop: "9px", borderTop: "1px dashed rgba(15,23,42,0.08)", display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+              h("span", { style: { fontSize: "11.5px", color: "var(--dsw-alias-label-tertiary)", flex: 1, minWidth: "200px" }, title: p.rationale || "" },
+                proposalTargetText(p) + (p.rationale ? "  ·  理由：" + p.rationale : "")),
+              h("button", { type: "button", className: "dv-sub-btn", disabled: props.busy || aiBusy, style: { height: "28px", padding: "0 12px", fontSize: "12px" }, onClick: () => props.onAction({ action: "reject", pendingId: p.pending_id }) }, "驳回"),
+              h("button", { type: "button", className: "dv-primary-btn", disabled: props.busy || aiBusy, style: { height: "28px", padding: "0 14px", fontSize: "12px", fontWeight: 500 }, onClick: () => props.onAction({ action: "approve", pendingId: p.pending_id }) }, "批准写入"),
+            ),
+          );
+        }),
+      ),
+    ) : null,
+
+    h("div", { style: cardBase },
+      h("div", { style: { display: "flex", alignItems: "center", gap: "8px", padding: "12px 16px", borderBottom: (editOv || aiOvOpen) ? "1px solid rgba(15,23,42,0.06)" : "none", flexWrap: "wrap" } },
+        h("span", { style: { fontSize: "13.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, isTable ? "表概述" : "数据源概述"),
+        h("span", { style: { display: "inline-flex", alignItems: "center", gap: "5px", fontSize: "11px", padding: "2px 8px", borderRadius: "10px", background: ready ? "rgba(34,197,94,0.1)" : "rgba(148,163,184,0.15)", color: ready ? "#15803d" : "#64748b", fontWeight: 500 } },
+          h("span", { style: { width: "5px", height: "5px", borderRadius: "50%", background: ready ? "#22c55e" : "#94a3b8" } }), ready ? "已生效" : "草稿待完善"),
+        h("div", { style: { marginLeft: "auto", display: "flex", gap: "8px" } },
+          h("button", {
+            type: "button", disabled: aiBusy, className: "dv-sub-btn dv-inline-btn",
+            style: { height: "28px", padding: "0 12px", fontSize: "12px", fontWeight: 500, lineHeight: 1, borderColor: aiOvOpen ? "rgba(59,130,246,0.4)" : undefined, background: aiOvOpen ? "#eff6ff" : undefined, color: aiOvOpen || ovAiBusy ? "#2563eb" : undefined },
+            title: hasOvContent ? "粘贴一段说明资料或要求，让 AI 结合现有概述帮你优化（先出提案，确认后才生效）" : "粘贴一段说明资料或要求，让 AI 帮你总结成概述",
+            onClick: () => { setEditOv(false); setAiOvOpen(!aiOvOpen); },
+          }, ovAiBusy ? "AI 整理中…" : (hasOvContent ? "✦ 让 AI 优化" : "✦ AI 生成概述")),
+          h("button", {
+            type: "button", className: "dv-sub-btn dv-inline-btn",
+            style: { height: "28px", padding: "0 12px", fontSize: "12px", lineHeight: 1 },
+            onClick: () => { setAiOvOpen(false); if (!editOv) fillOvForm(); setEditOv(!editOv); },
+          }, editOv ? "取消编辑" : (hasOvContent ? "手动微调" : "手动填写")),
+        ),
+      ),
+
+      aiOvOpen ? h("div", { style: { padding: "14px 16px 15px", background: "#f8fbff", borderBottom: "1px solid rgba(15,23,42,0.06)" } },
+        h("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "#1e3a8a", marginBottom: "8px", display: "flex", alignItems: "center", gap: "8px" } },
+          h("span", null, hasOvContent ? ("粘贴说明或要求，让 AI 帮你优化" + (isTable ? "这张表的" : "这个数据源的") + "概述") : "粘贴一段资料，让 AI 帮你总结概述"),
+          h("button", { type: "button", onClick: () => setAiOvOpen(false), style: { marginLeft: "auto", border: 0, background: "transparent", color: "#94a3b8", fontSize: "16px", cursor: "pointer", lineHeight: 1 } }, "×"),
+        ),
+        h("textarea", {
+          rows: 5, value: aiOvText, disabled: ovAiBusy,
+          placeholder: hasOvContent
+            ? ("直接把说明文档、业务背景、聊天记录或你的要求粘贴到这里，例如：「" + (isTable ? "这张表是给渠道运营看的，重点看大促成交和退款；统计成交时要排除内部测试店铺" : "这个库主要给财务和销售团队看，日常经营分析优先看这几个主题，测试数据仅用于演示") + "」——AI 会结合现有概述和这段内容重新提炼，只改概述、不动规则")
+            : "直接粘贴一大段说明文档、字段笔记或你的要求，AI 会帮你提炼成：一句话概述、适用场景、不适用场景和检索关键词…",
+          onChange: (e) => setAiOvText(e.target.value),
+          style: { width: "100%", boxSizing: "border-box", border: "1px solid rgba(59,130,246,0.24)", borderRadius: "9px", padding: "10px 12px", fontSize: "12.5px", lineHeight: 1.65, background: "#fff", color: "#0f172a", outline: "none", resize: "vertical", fontFamily: "inherit" },
+        }),
+        h("div", { style: { display: "flex", alignItems: "center", marginTop: "10px", gap: "8px", flexWrap: "wrap" } },
+          h("span", { style: { fontSize: "11.5px", color: "#64748b", flex: 1, minWidth: "180px" } }, "生成后放入下方「待确认提案」，你点「批准写入」后才覆盖生效"),
+          (isTable && aiOvText.trim().length < 2) ? h("button", {
+            type: "button", disabled: aiBusy,
+            onClick: () => props.onAction({ action: "ai_parse", aiTag: "overview_optimize", overviewOnly: true, useSchema: true, text: "", instruction: "用户要求仅参考当前字段结构生成概述（只输出概述，不生成规则）" }),
+            style: { border: 0, background: "transparent", color: "#2563eb", fontSize: "11.5px", cursor: "pointer", padding: "4px 4px" },
+            title: "没材料粘贴时，也可让 AI 仅参考字段结构生成概述",
+          }, "或参考字段结构生成") : null,
+          h("button", {
+            type: "button", className: "dv-primary-btn", disabled: aiBusy || aiOvText.trim().length < 2,
+            style: { height: "30px", padding: "0 14px", fontSize: "12px", fontWeight: 600, borderRadius: "8px" },
+            onClick: () => props.onAction({
+              action: "ai_parse", aiTag: "overview_optimize", overviewOnly: true, useSchema: false,
+              text: aiOvText.trim(),
+              instruction: hasOvContent
+                ? "用户明确要求基于粘贴的资料/提示词优化更新当前概述（保留原有仍准确的内容并融合新材料）"
+                : "用户明确要求基于粘贴的资料/提示词生成完整概述",
+            }),
+          }, ovAiBusy ? "AI 正在总结…" : "AI 总结成概述"),
+        ),
+      ) : null,
+      editOv
+        ? h("div", { style: { padding: "14px 16px 16px" } },
+            h("div", { style: { display: "grid", gridTemplateColumns: isTable ? "1fr 1fr" : "1fr", gap: "10px" } },
+              h("div", null, h("span", { style: lblStyle }, "一句话说明"), h("input", { style: inpStyle, value: ovForm.summary, placeholder: isTable ? "例：线上零售订单主表，记录每笔订单的金额与状态" : "例：零售业务生产库，包含订单、客户、退款核心表", onChange: (e) => setOvForm(Object.assign({}, ovForm, { summary: e.target.value })) })),
+              isTable ? h("div", null, h("span", { style: lblStyle }, "数据粒度（可选）"), h("input", { style: inpStyle, value: ovForm.grain, placeholder: "例：一行 = 一笔订单", onChange: (e) => setOvForm(Object.assign({}, ovForm, { grain: e.target.value })) })) : null,
+            ),
+            h("div", { style: { marginTop: "10px" } }, h("span", { style: lblStyle }, "适用场景（什么时候用）"), h("textarea", { rows: 2, style: { ...inpStyle, resize: "vertical" }, value: ovForm.when_to_use, onChange: (e) => setOvForm(Object.assign({}, ovForm, { when_to_use: e.target.value })) })),
+            h("div", { style: { marginTop: "10px" } }, h("span", { style: lblStyle }, "不适用场景（什么时候不用，可选）"), h("input", { style: inpStyle, value: ovForm.when_not_to_use, placeholder: isTable ? "例如：查退款明细时不要只用本表" : "例如：正式对外经营汇报不要使用本演示库", onChange: (e) => setOvForm(Object.assign({}, ovForm, { when_not_to_use: e.target.value })) })),
+            h("div", { style: { marginTop: "10px" } }, h("span", { style: lblStyle }, "检索关键词（逗号分隔，帮 AI 更快找到它）"), h("input", { style: inpStyle, value: ovForm.keywordsText, placeholder: isTable ? "订单, 成交额, 客单价" : "零售, 销售, 经营分析", onChange: (e) => setOvForm(Object.assign({}, ovForm, { keywordsText: e.target.value })) })),
+            h("div", { style: { marginTop: "12px", textAlign: "right" } },
+              h("button", {
+                type: "button", className: "dv-primary-btn", style: { height: "30px", fontSize: "12.5px" }, disabled: props.busy,
+                onClick: () => {
+                  const payload = { summary: ovForm.summary, when_to_use: ovForm.when_to_use, keywords: ovForm.keywordsText.split(/[,，、]/).map((x) => x.trim()).filter(Boolean) };
+                  if (ovForm.when_not_to_use.trim()) payload.when_not_to_use = ovForm.when_not_to_use.trim();
+                  if (isTable && ovForm.grain.trim()) payload.grain = ovForm.grain.trim();
+                  props.onAction({ action: "save_overview", overview: payload });
+                  setEditOv(false);
+                },
+              }, "保存并立即生效"),
+            ),
+          )
+        : h("div", { style: { padding: "0 16px 15px" } },
+            h("div", { style: { fontSize: "14px", fontWeight: 600, color: "var(--dsw-alias-label-primary)", lineHeight: 1.5 } }, ov.summary || "—"),
+            h("div", { style: { marginTop: "7px", fontSize: "12.5px", color: "var(--dsw-alias-label-secondary)", lineHeight: 1.6 } },
+              h("span", { style: { color: "var(--dsw-alias-label-tertiary)", marginRight: "6px" } }, "适用场景"), ov.when_to_use || "—"),
+            ov.when_not_to_use ? h("div", { style: { marginTop: "4px", fontSize: "12.5px", color: "#b45309", lineHeight: 1.6 } },
+              h("span", { style: { color: "#d97706", marginRight: "6px" } }, "不适用"), ov.when_not_to_use) : null,
+            ov.grain ? h("div", { style: { marginTop: "4px", fontSize: "12px", color: "var(--dsw-alias-label-tertiary)" } }, "粒度：" + ov.grain) : null,
+            Array.isArray(ov.keywords) && ov.keywords.length
+              ? h("div", { style: { display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "10px" } }, ov.keywords.map((k) => h("span", { key: k, style: { fontSize: "11px", padding: "2px 8px", borderRadius: "6px", background: "rgba(148,163,184,0.13)", color: "#475569" } }, k)))
+              : null,
+          ),
+    ),
+
+    props.overviewExtra || null,
+
+    h("div", { style: cardBase },
+      h("div", { style: { display: "flex", alignItems: "center", gap: "8px", padding: "12px 16px", borderBottom: "1px solid rgba(15,23,42,0.06)", flexWrap: "wrap" } },
+        h("span", { style: { fontSize: "13.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "生效规则"),
+        h("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-tertiary)" } }, rules.length + " 条"),
+        h("button", { type: "button", className: "dv-sub-btn", style: { marginLeft: "auto", height: "28px", fontSize: "12px", fontWeight: 500, display: "inline-flex", alignItems: "center", lineHeight: 1 }, onClick: () => { setShowManual(!showManual); } }, showManual ? "收起" : "+ 新增规则"),
+      ),
+
+      showManual ? h("div", { style: { margin: "12px 16px 6px", padding: "14px 16px", borderRadius: "12px", background: "#f8fafc", border: "1px solid rgba(15,23,42,0.08)" } },
+        h("div", { style: { display: "grid", gridTemplateColumns: "210px minmax(0, 1fr)", gap: "12px", alignItems: "start" } },
+          h(KindSelect, { label: "规则类型", value: ruleForm.kind, onChange: (k) => setRuleForm(Object.assign({}, ruleForm, { kind: k })) }),
+          h("div", null,
+            h("span", { style: lblStyle }, "规则名称"),
+            h("input", { style: Object.assign({}, inpStyle, { height: "32px", padding: "6px 10px", background: "#fff" }), placeholder: "例如：剔除测试订单 / 暗号使用约定", value: ruleForm.rules_name, onChange: (e) => setRuleForm(Object.assign({}, ruleForm, { rules_name: e.target.value })) }),
+          ),
+        ),
+        h("div", { style: { marginTop: "10px" } },
+          h("span", { style: lblStyle }, "规则内容（AI 执行时会严格遵守）"),
+          h("textarea", { rows: 3, style: Object.assign({}, inpStyle, { background: "#fff", resize: "vertical", lineHeight: 1.6 }), placeholder: "写清楚什么条件下、必须做什么或不能做什么", value: ruleForm.content, onChange: (e) => setRuleForm(Object.assign({}, ruleForm, { content: e.target.value })) }),
+        ),
+        (ruleForm.kind === "示例 SQL" || ruleForm.sql) ? h("div", { style: { marginTop: "10px" } },
+          h("span", { style: lblStyle }, "SQL 代码" + (ruleForm.kind === "示例 SQL" ? "（示例 SQL 类型必填）" : "（可选）")),
+          h("textarea", { rows: 3, style: Object.assign({}, inpStyle, { background: "#0f172a", color: "#e2e8f0", fontFamily: "ui-monospace, Menlo, monospace", fontSize: "12px", lineHeight: 1.6, resize: "vertical" }), placeholder: "SELECT ... FROM ... WHERE ...", value: ruleForm.sql, onChange: (e) => setRuleForm(Object.assign({}, ruleForm, { sql: e.target.value })) }),
+        ) : h("div", { style: { marginTop: "6px" } },
+          h("button", { type: "button", onClick: () => setRuleForm(Object.assign({}, ruleForm, { sql: " " })), style: { border: 0, background: "transparent", color: "#2563eb", fontSize: "11.5px", cursor: "pointer", padding: "2px 0", display: "inline-flex", alignItems: "center" } }, "+ 附带 SQL 代码（可选）"),
+        ),
+        h("div", { style: { display: "flex", alignItems: "center", marginTop: "12px", gap: "8px" } },
+          h("span", { style: { fontSize: "11.5px", color: "var(--dsw-alias-label-tertiary)" } }, "规则类型默认「业务规则」，也可自定义命名"),
+          h("div", { style: { marginLeft: "auto", display: "flex", gap: "8px" } },
+            h("button", { type: "button", className: "dv-sub-btn", style: { height: "30px", padding: "0 12px", fontSize: "12px" }, onClick: () => setShowManual(false) }, "取消"),
+            h("button", {
+              type: "button", className: "dv-primary-btn", disabled: props.busy || !ruleForm.rules_name.trim() || !ruleForm.content.trim(), style: { height: "30px", padding: "0 14px", fontSize: "12px" },
+              onClick: () => {
+                const cmd = { action: "add_rule", kind: ruleForm.kind.trim() || "业务规则", rules_name: ruleForm.rules_name.trim(), content: ruleForm.content.trim(), origin: ruleForm.origin };
+                if (ruleForm.sql.trim()) cmd.sql = ruleForm.sql.trim();
+                props.onAction(cmd);
+                setRuleForm({ kind: ruleForm.kind.trim() || "业务规则", rules_name: "", content: "", sql: "", origin: "business" });
+                setShowManual(false);
+              },
+            }, "保存立即生效"),
+          ),
+        ),
+      ) : null,
+
+      kinds.length > 1 ? h("div", { style: { display: "flex", alignItems: "center", gap: "6px", padding: "10px 16px 2px", flexWrap: "wrap" } },
+        h("button", { type: "button", onClick: () => setKindFilter(""), style: { height: "24px", padding: "0 9px", borderRadius: "12px", border: "1px solid " + (kindFilter === "" ? "rgba(59,130,246,0.4)" : "rgba(15,23,42,0.1)"), background: kindFilter === "" ? "#eff6ff" : "#fff", color: kindFilter === "" ? "#2563eb" : "#64748b", fontSize: "11.5px", cursor: "pointer" } }, "全部 " + rules.length),
+        kinds.map((k) => h("button", { type: "button", key: k, onClick: () => setKindFilter(kindFilter === k ? "" : k), style: { height: "24px", padding: "0 9px", borderRadius: "12px", border: "1px solid " + (kindFilter === k ? "rgba(59,130,246,0.4)" : "rgba(15,23,42,0.1)"), background: kindFilter === k ? "#eff6ff" : "#fff", color: kindFilter === k ? "#2563eb" : "#64748b", fontSize: "11.5px", cursor: "pointer" } }, k + " " + rules.filter((r) => String(r.kind || "业务规则") === k).length)),
+      ) : null,
+
+      h("div", { style: { padding: "6px 16px 10px" } },
+        rules.length === 0
+          ? h("div", { style: { padding: "16px 4px 12px", fontSize: "12.5px", color: "var(--dsw-alias-label-tertiary)", textAlign: "center", lineHeight: 1.7 } },
+              "还没有正式规则。推荐直接在上方粘贴业务说明点「AI 解析」，或点右上角「+ 新增规则」。")
+          : visibleRules.map((r) => {
+              const rid = r.rules_id;
+              const isEditing = !!(editingRule && editingRule.id === rid);
+              if (isEditing) {
+                return h("div", { key: rid, style: { margin: "10px 0", padding: "13px 14px", borderRadius: "11px", background: "#f8fbff", border: "1.5px solid rgba(59,130,246,0.42)", boxShadow: "0 2px 8px rgba(59,130,246,0.06)" } },
+                  h("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px" } },
+                    h("span", { style: { fontSize: "11.5px", fontWeight: 600, color: "#fff", background: "#3b82f6", borderRadius: "5px", padding: "1px 7px" } }, "编辑 #" + rid),
+                    h("span", { style: { fontSize: "11.5px", color: "#2563eb" } }, "修改后保留原编号，保存即刻对所有新会话生效"),
+                  ),
+                  h("div", { style: { display: "grid", gridTemplateColumns: "170px 1fr", gap: "10px" } },
+                    h(KindSelect, { label: "规则类型", value: editingRule.kind, onChange: (k) => setEditingRule(Object.assign({}, editingRule, { kind: k })) }),
+                    h("div", null,
+                      h("span", { style: lblStyle }, "规则名称"),
+                      h("input", { style: Object.assign({}, inpStyle, { background: "#fff", height: "32px", padding: "5px 10px" }), value: editingRule.rules_name, onChange: (e) => setEditingRule(Object.assign({}, editingRule, { rules_name: e.target.value })) }),
+                    ),
+                  ),
+                  h("div", { style: { marginTop: "9px" } },
+                    h("span", { style: lblStyle }, "规则内容"),
+                    h("textarea", { rows: 2, style: Object.assign({}, inpStyle, { background: "#fff", resize: "vertical", lineHeight: 1.6 }), value: editingRule.content, onChange: (e) => setEditingRule(Object.assign({}, editingRule, { content: e.target.value })) }),
+                  ),
+                  editingRule.hasSqlField ? h("div", { style: { marginTop: "10px" } },
+                    h("div", { style: { display: "flex", alignItems: "center", marginBottom: "5px" } },
+                      h("span", { style: { fontSize: "11.5px", fontWeight: 600, fontFamily: "ui-monospace, Menlo, monospace", color: "#334155", background: "#e2e8f0", borderRadius: "4px", padding: "1px 6px" } }, "SQL"),
+                      h("span", { style: { fontSize: "11px", color: "#64748b", marginLeft: "7px" } }, "可直接编辑 SQL 代码（只读 SELECT 查询）"),
+                      editingRule.kind !== "示例 SQL" ? h("button", { type: "button", style: { marginLeft: "auto", border: 0, background: "transparent", fontSize: "11px", color: "#64748b", cursor: "pointer" }, onClick: () => setEditingRule(Object.assign({}, editingRule, { sql: "", hasSqlField: false })) }, "移除 SQL") : null,
+                    ),
+                    h("textarea", {
+                      rows: 4, value: editingRule.sql, spellCheck: false, className: "dv-sql-editor",
+                      placeholder: "SELECT ... FROM ... WHERE ...",
+                      onChange: (e) => setEditingRule(Object.assign({}, editingRule, { sql: e.target.value })),
+                      style: { width: "100%", boxSizing: "border-box", background: "#0f172a", color: "#e2e8f0", border: "1px solid #1e293b", borderRadius: "8px", padding: "10px 12px", fontSize: "12.5px", lineHeight: 1.65, fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", resize: "vertical", outline: "none" },
+                    }),
+                  ) : h("div", { style: { marginTop: "6px" } },
+                    h("button", { type: "button", style: { border: 0, background: "transparent", color: "#2563eb", fontSize: "11.5px", cursor: "pointer", padding: "2px 0" }, onClick: () => setEditingRule(Object.assign({}, editingRule, { hasSqlField: true })) }, "+ 给这条规则添加 SQL 代码模板"),
+                  ),
+                  h("div", { style: { display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "12px" } },
+                    h("button", { type: "button", className: "dv-sub-btn", style: { height: "30px", padding: "0 12px", fontSize: "12px", background: "#fff" }, onClick: () => setEditingRule(null) }, "取消"),
+                    h("button", {
+                      type: "button", className: "dv-primary-btn", style: { height: "30px", padding: "0 15px", fontSize: "12px" },
+                      disabled: props.busy || !editingRule.rules_name.trim() || !editingRule.content.trim() || (editingRule.kind === "示例 SQL" && !editingRule.sql.trim()),
+                      onClick: () => {
+                        props.onAction({ action: "update_rule", targetId: rid, kind: editingRule.kind.trim() || "业务规则", rules_name: editingRule.rules_name.trim(), content: editingRule.content.trim(), origin: editingRule.origin || "business", sql: editingRule.hasSqlField ? editingRule.sql.trim() : "" });
+                        setEditingRule(null);
+                      },
+                    }, "保存修改"),
+                  ),
+                );
+              }
+              return h("div", { key: rid, className: "dv-rule-item", style: { padding: "11px 2px", borderBottom: "1px solid rgba(15,23,42,0.055)" } },
+                h("div", { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+                  h("span", { style: { fontSize: "11.5px", fontWeight: 600, fontFamily: "ui-monospace, Menlo, monospace", color: "#64748b", background: "#f1f5f9", borderRadius: "5px", padding: "1px 6px" } }, "#" + rid),
+                  dpKindTag(r.kind || "业务规则"),
+                  h("span", { style: { fontSize: "13px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, r.rules_name),
+                  
+                  h("div", { style: { marginLeft: "auto", display: "flex", alignItems: "center", gap: "4px" } },
+                    h("button", { type: "button", title: "编辑这条规则", onClick: () => setEditingRule({ id: rid, kind: r.kind || "业务规则", rules_name: r.rules_name || "", content: r.content || "", sql: r.sql || "", origin: r.origin || "business", hasSqlField: !!r.sql || r.kind === "示例 SQL" }), style: { border: 0, borderRadius: "6px", background: "transparent", color: "#2563eb", fontSize: "11.5px", padding: "2px 7px", cursor: "pointer" } }, "编辑"),
+                    h(ConfirmDeleteBtn, { onConfirm: () => props.onAction({ action: "delete_rule", rulesId: rid }) }),
+                  ),
+                ),
+                h("div", { style: { marginTop: "6px", fontSize: "12.5px", lineHeight: 1.65, color: "var(--dsw-alias-label-secondary, #334155)", whiteSpace: "pre-wrap" } }, r.content),
+                r.sql ? h("pre", { style: { margin: "7px 0 0", padding: "8px 10px", borderRadius: "7px", background: "#f8fafc", border: "1px solid rgba(15,23,42,0.06)", fontSize: "11.5px", lineHeight: 1.55, fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", whiteSpace: "pre-wrap", overflowX: "auto", color: "#334155" } }, r.sql) : null,
+                Array.isArray(r.cases) && r.cases.length ? h("div", { style: { marginTop: "6px", display: "flex", flexDirection: "column", gap: "3px" } },
+                  r.cases.map((c, i) => h("div", { key: i, style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary)" } },
+                    h("span", { style: { fontWeight: 500, color: "var(--dsw-alias-label-primary)" } }, "· " + c.scene + "："), (c.values || []).join("、"))),
+                ) : null,
+              );
+            }),
+      ),
+    ),
+  );
+}
+
+const DEFAULT_PRESET_TAGS = ["订单", "客户", "财务", "商品", "营销", "供应链", "运营", "用户", "人力", "风控"];
+function cleanTagTokens(text) {
+  return String(text || "").split(/[,，]+/).map((s) => s.trim()).filter(Boolean).map((s) => s.slice(0, 20));
+}
+/* PURE_FACET_UTILS_START */
+const FACET_TAG_GROUPS = [
+  { key: "num", label: "数字开头" },
+  { key: "alpha", label: "字母开头" },
+  { key: "cjk", label: "汉字开头" },
+  { key: "other", label: "其它" },
+];
+function classifyTagGroupKey(label) {
+  const s = String(label || "").trim();
+  if (!s) return "other";
+  const code = s.charCodeAt(0);
+  if ((code >= 48 && code <= 57) || (code >= 0xff10 && code <= 0xff19)) return "num";
+  if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 0xff21 && code <= 0xff3a) || (code >= 0xff41 && code <= 0xff5a)) return "alpha";
+  if ((code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3400 && code <= 0x4dbf)) return "cjk";
+  return "other";
+}
+function sortFacetItems(arr, sortCfg) {
+  const list = Array.isArray(arr) ? arr.slice() : [];
+  const by = sortCfg && sortCfg.by === "count" ? "count" : "name";
+  const dir = sortCfg && sortCfg.dir === "desc" ? "desc" : "asc";
+  list.sort((a, b) => {
+    const tie = String(a.label).localeCompare(String(b.label), "zh-CN", { numeric: true, sensitivity: "base" });
+    if (by === "count") {
+      const ca = Number(a.count) || 0, cb = Number(b.count) || 0;
+      if (ca !== cb) return dir === "desc" ? cb - ca : ca - cb;
+      return tie;
+    }
+    return dir === "desc" ? -tie : tie;
+  });
+  return list;
+}
+const BROWSE_RESIZER_W = 13;
+const BROWSE_MIN_DETAIL_W = 380;
+function computeBrowseLayout(panelW, pref) {
+  const w = Math.max(0, Number(panelW) || 1000);
+  const p = pref || {};
+  const clamp = (v, lo, hi, dflt) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.min(hi, Math.max(lo, n)) : dflt; };
+  const showFacet = w >= 1060;
+  const minF = 128, minS = 196, minT = 180;
+  const resizers = showFacet ? BROWSE_RESIZER_W * 3 : BROWSE_RESIZER_W * 2;
+  const budgetLeft = w - BROWSE_MIN_DETAIL_W - resizers;
+  const dF = showFacet ? clamp(p.facet, minF, 230, 164) : 0;
+  const dS = clamp(p.src, minS, 360, 252);
+  const dT = clamp(p.tbl, minT, 330, 220);
+  const sumD = dF + dS + dT;
+  const minSum = (showFacet ? minF : 0) + minS + minT;
+  let f = dF, s = dS, t = dT, tooNarrow = false;
+  if (sumD > budgetLeft) {
+    if (budgetLeft >= minSum) {
+      // 精确扣减多余像素：只在各列可缩余量（不低于最小宽度）内轮流扣减，绝不重复扣减或扣破下限
+      let toCut = Math.max(0, sumD - budgetLeft);
+      while (toCut > 0.001) {
+        let cutAny = false;
+        if (t > minT) { const d = Math.min(1, t - minT, toCut); t = Math.round((t - d) * 10) / 10; toCut -= d; cutAny = true; if (toCut <= 0.001) break; }
+        if (s > minS) { const d = Math.min(1, s - minS, toCut); s = Math.round((s - d) * 10) / 10; toCut -= d; cutAny = true; if (toCut <= 0.001) break; }
+        if (showFacet && f > minF) { const d = Math.min(1, f - minF, toCut); f = Math.round((f - d) * 10) / 10; toCut -= d; cutAny = true; }
+        if (!cutAny) break;
+      }
+    } else {
+      f = showFacet ? minF : 0; s = minS; t = minT;
+      tooNarrow = true;
+    }
+  }
+  const leftSum = f + s + t;
+  const detailW = Math.max(BROWSE_MIN_DETAIL_W, w - resizers - leftSum);
+  const slackMax = Math.max(0, budgetLeft - leftSum);
+  return {
+    showFacet, facet: f, src: s, tbl: t, detailW, minDetailW: BROWSE_MIN_DETAIL_W,
+    resizersW: resizers, tooNarrow,
+    maxes: {
+      facet: showFacet ? Math.min(230, f + slackMax) : minF,
+      src: Math.min(360, s + slackMax),
+      tbl: Math.min(330, t + slackMax),
+    },
+  };
+}
+/* PURE_FACET_UTILS_END */
+
 function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const t = ctx.locale.bind(NS);
   const Btn = (props) => React.createElement("button", { type: "button", className: props.variant === "primary" ? "dv-primary-btn" : ("dv-sub-btn" + (props.size === "sm" ? " dv-sub-sm" : "")), onClick: props.onClick, disabled: props.disabled, style: props.style, title: props.title }, props.children);
@@ -284,9 +1749,20 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     return t;
   };
   // 统一的快照轮询刷新：在指定延迟点读取 index.json 并更新 UI，组件卸载时统一清理（消除 8 处散落的裸 setTimeout 与硬编码数组）
+  const refreshSlotsRef = React.useRef(new Map());
+  React.useEffect(() => {
+    const slots = refreshSlotsRef.current;
+    return () => { for (const t of slots.values()) clearTimeout(t); slots.clear(); };
+  }, []);
   const scheduleIndexRefresh = (delays = [900, 2200, 4500, 8000]) => {
     for (const ms of delays) {
-      uiLater(() => { loadIndex(ctx).then((idx) => { if (idx) setIndex(idx); }).catch(() => {}); }, ms);
+      if (refreshSlotsRef.current.has(ms)) continue; // 同槽位已有待执行刷新则合并，杜绝计时器与磁盘读取风暴
+      const t = setTimeout(() => {
+        refreshSlotsRef.current.delete(ms);
+        pollTimersRef.current.delete(t);
+        loadIndex(ctx).then((idx) => { if (idx) setIndex((prev) => (prev && prev.generatedAt === idx.generatedAt ? prev : idx)); }).catch(() => {});
+      }, ms);
+      refreshSlotsRef.current.set(ms, t);
       pollTimersRef.current.add(t);
     }
   };
@@ -305,33 +1781,58 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   const [formErr, setFormErr] = React.useState("");
   const [saveState, setSaveState] = React.useState("idle");
   const [confirmId, setConfirmId] = React.useState(null);
-  const [scanningSrc, setScanningSrc] = React.useState(false);
   const [refreshingTbl, setRefreshingTbl] = React.useState(false);
   const [draft, setDraft] = React.useState(blankDraft);
   const [pickOpen, setPickOpen] = React.useState(false);
-  const [tagInput, setTagInput] = React.useState("");
   const [scanning, setScanning] = React.useState(false);
   const [linkMeta, setLinkMeta] = React.useState(null);
   const [linkResolving, setLinkResolving] = React.useState(false);
-  const [linkExpectNonce, setLinkExpectNonce] = React.useState(0);
-  const [fsBusy, setFsBusy] = React.useState(false);
-  const [groupMode, setGroupMode] = React.useState("vis");
+  const [groupMode, setGroupMode] = React.useState("kind");
+  const [tableQ, setTableQ] = React.useState("");
+  const [viewSrcExtraOpen, setViewSrcExtraOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
   const lastLinkKeyRef = React.useRef("");
   const linkTimerRef = React.useRef(null);
-  const recentAddedRef = React.useRef({});
 
-  const PRESET_TAGS = ["订单", "客户", "财务", "商品", "营销", "供应链", "运营", "用户", "人力", "风控"];
+  const presetTags = (() => {
+    const raw = index && typeof index.tagPresets === "string" ? index.tagPresets.trim() : "";
+    if (!raw) return DEFAULT_PRESET_TAGS;
+    try { const a = JSON.parse(raw); if (Array.isArray(a)) return Array.from(new Set(a.map((x) => String(x).trim()).filter(Boolean).map((x) => x.slice(0, 20)))).slice(0, 60); } catch { }
+    return DEFAULT_PRESET_TAGS;
+  })();
   const selectedTags = Array.isArray(draft.tags) ? draft.tags : [];
-  const allTagChips = PRESET_TAGS.concat(selectedTags.filter((x) => !PRESET_TAGS.includes(x)));
+  const allTagChips = presetTags.concat(selectedTags.filter((x) => !presetTags.includes(x)));
+  const [tagInputOpen, setTagInputOpen] = React.useState(false);
+  const [tagInputText, setTagInputText] = React.useState("");
+  const [presetInput, setPresetInput] = React.useState("");
+  const [tagRenameFrom, setTagRenameFrom] = React.useState("");
+  const [tagRenameTo, setTagRenameTo] = React.useState("");
+  const [srcTagAddInputs, setSrcTagAddInputs] = React.useState({});
+  const [tagSettingsNotice, setTagSettingsNotice] = React.useState(null);
+  const [tagEditBusy, setTagEditBusy] = React.useState(false);
+  React.useEffect(() => {
+    if (!tagSettingsNotice) return undefined;
+    const t = setTimeout(() => setTagSettingsNotice(null), 3600);
+    return () => clearTimeout(t);
+  }, [tagSettingsNotice]);
 
+
+  const mountedRef = React.useRef(true);
+  const submitSeqRef = React.useRef(0);
+  const deleteSeqRef = React.useRef(0);
+  React.useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   React.useEffect(() => {
     let alive = true;
-    const pull = () => loadIndex(ctx).then((idx) => {
-      if (!alive) return;
-      if (idx) setIndex(idx);
-      setLoaded(true);
-    });
+    let pulling = false;
+    const pull = () => {
+      if (pulling || (typeof document !== "undefined" && document.hidden)) return;
+      pulling = true;
+      loadIndex(ctx).then((idx) => {
+        if (!alive) return;
+        if (idx) setIndex((prev) => (prev && prev.generatedAt && prev.generatedAt === idx.generatedAt ? prev : idx));
+        setLoaded(true);
+      }).catch(() => {}).finally(() => { pulling = false; });
+    };
     pull();
     const timer = setInterval(pull, 4000);
     return () => { alive = false; clearInterval(timer); };
@@ -358,14 +1859,14 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
 
   const sources = index && Array.isArray(index.sources) ? index.sources : [];
   const tables = index && Array.isArray(index.tables) ? index.tables : [];
+  const tablesBySource = React.useMemo(() => {
+    const m = {};
+    for (const t of tables) { const k = t.sourceId; if (!m[k]) m[k] = []; m[k].push(t); }
+    return m;
+  }, [tables]);
   const dbCandidates = index && Array.isArray(index.dbCandidates) ? index.dbCandidates : [];
   const activeSrc = src ? sources.find((s) => s.id === src) || null : null;
-  const effSrc = activeSrc || (sources.length > 0 ? sources[0] : null);
-  const activeTablesAll = effSrc ? tables.filter((x) => x.sourceId === effSrc.id) : [];
   const q = query.trim().toLowerCase();
-  const activeTables = q
-    ? activeTablesAll.filter((x) => String(x.displayName || "").toLowerCase().includes(q) || String(x.tableId || "").toLowerCase().includes(q) || (x.tags || []).some((tg) => String(tg).toLowerCase().includes(q)))
-    : activeTablesAll;
 
   const basename = (p) => { let s = String(p || ""); while (s.endsWith("/")) s = s.slice(0, -1); return s.split("/").pop() || s; };
   const homePrefix = (() => {
@@ -402,7 +1903,6 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (s.kind === "lark-sheet") return "飞书电子表格";
     return s.kind;
   };
-  const kindShort = (k) => ({ demo: "示例", local: "本地", sqlite: "SQLite", pg: "PG", mysql: "MySQL", clickhouse: "ClickHouse", bq: "BQ", "lark-base": "多维表", "lark-sheet": "飞书表格", "gws-sheet": "Google 表" })[k] || k;
 
   const isDigits = (s) => {
     if (!s) return false;
@@ -477,34 +1977,156 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     scheduleIndexRefresh([1500, 3500, 6500, 10000]);
     uiLater(() => setScanning(false), 10000);
   };
-  const refreshSourceNow = (sourceId) => {
-    if (!writer || scanningSrc) return;
-    setScanningSrc(true);
-    writer.probeTables(sourceId).then(() => {
-      scheduleIndexRefresh([1400, 3500, 6500, 10000]);
-    }).catch(() => undefined).finally(() => uiLater(() => setScanningSrc(false), 3500));
-  };
   const [testingSrc, setTestingSrc] = React.useState("");
+  const testConnSeqRef = React.useRef(0);
   const testConnectionNow = (sourceId) => {
     if (!writer || testingSrc || !writer.probeTest) return;
+    const seq = ++testConnSeqRef.current;
     setTestingSrc(sourceId);
-    writer.probeTest(sourceId).then(() => scheduleIndexRefresh([800, 1800, 3500, 6000])).catch(() => {}).finally(() => uiLater(() => setTestingSrc(""), 4500));
+    setFormErr("");
+    writer.probeTest(sourceId).then(() => scheduleIndexRefresh([800, 1800, 3500, 6000])).catch((e) => {
+      if (seq !== testConnSeqRef.current) return;
+      setFormErr("连接测试指令发送失败：" + String((e && e.message) || e));
+      setTestingSrc("");
+    });
+    uiLater(() => { if (seq === testConnSeqRef.current) setTestingSrc(""); }, 4500);
   };
-  const refreshOneTable = (sourceId, tableId) => {
-    if (!writer || refreshingTbl || !writer.refreshTable) return;
-    setRefreshingTbl(true);
-    writer.refreshTable(sourceId, tableId).then(() => {
-      scheduleIndexRefresh([1500, 3500, 6000]);
-    }).catch(() => undefined).finally(() => uiLater(() => setRefreshingTbl(false), 2500));
+  const [detailTab, setDetailTab] = React.useState("data");
+  const [viewSrcArchive, setViewSrcArchive] = React.useState(false);
+  const [queryModalInfo, setQueryModalInfo] = React.useState(null);
+  const [tplSettingsOpen, setTplSettingsOpen] = React.useState(false);
+  const [settingsTab, setSettingsTab] = React.useState("cred");
+  const [tplOverride, setTplOverride] = React.useState(null);
+  const activeTplConfig = tplOverride || resolveQueryTemplate(index && index.queryTemplate);
+  const saveTplConfig = async (jsonStr, parsed) => {
+    if (!writer || typeof writer.saveQueryTemplate !== "function") throw new Error("配置写入通道不可用");
+    await writer.saveQueryTemplate(jsonStr);
+    setTplOverride(parsed);
+    scheduleIndexRefresh([800, 2000]);
+  };
+  const [rmTblConfirmId, setRmTblConfirmId] = React.useState(null);
+  const [colW, setColW] = React.useState(() => {
+    const def = { facet: 164, src: 252, tbl: 220 };
+    try { const raw = localStorage.getItem("datavoice:colw:v1"); if (raw) { const j = JSON.parse(raw); return { facet: Math.min(230, Math.max(130, Number(j.facet) || def.facet)), src: Math.min(360, Math.max(205, Number(j.src) || def.src)), tbl: Math.min(330, Math.max(175, Number(j.tbl) || def.tbl)) }; } } catch { }
+    return def;
+  });
+  const [panelW, setPanelW] = React.useState(() => (typeof window !== `undefined` ? Math.max(640, window.innerWidth - 300) : 1100));
+  const browseGridRef = React.useRef(null);
+  React.useEffect(() => {
+    try { localStorage.setItem("datavoice:colw:v1", JSON.stringify(colW)); } catch { }
+  }, [colW]);
+  React.useEffect(() => {
+    const measure = () => { const el = browseGridRef.current; const w = el && el.clientWidth ? el.clientWidth : (window.innerWidth || 1200); setPanelW(Math.round(w)); };
+    measure();
+    let ro = null;
+    try { if (typeof ResizeObserver === `function`) { ro = new ResizeObserver(measure); if (browseGridRef.current) ro.observe(browseGridRef.current); } } catch { }
+    window.addEventListener("resize", measure);
+    const t = setTimeout(measure, 400);
+    return () => { clearTimeout(t); window.removeEventListener("resize", measure); if (ro) ro.disconnect(); };
+  }, [sources.length > 0, showForm]);
+  const setColWField = (key, val) => setColW((prev) => Object.assign({}, prev, { [key]: val }));
+  const [addTblOpen, setAddTblOpen] = React.useState(false);
+  const [addTblNames, setAddTblNames] = React.useState("");
+  const [addTblPicked, setAddTblPicked] = React.useState([]);
+  const [addTblQ, setAddTblQ] = React.useState("");
+  const [addTblBusy, setAddTblBusy] = React.useState(false);
+  const runDiscoverTables = (sourceId, force) => {
+    if (!writer || !writer.profileAction) return;
+    setAddTblBusy(true);
+    writer.profileAction({ action: "discover_source_tables", sourceId, force: !!force })
+      .then(() => scheduleIndexRefresh([800, 2200, 4500, 7000]))
+      .catch(() => scheduleIndexRefresh([800]))
+      .finally(() => uiLater(() => setAddTblBusy(false), 5000));
+  };
+  const runAddSelectedTables = (sourceId) => {
+    if (!writer || !writer.profileAction || !addTblPicked.length) return;
+    setAddTblBusy(true);
+    writer.profileAction({ action: "add_selected_tables", sourceId, tableIds: addTblPicked })
+      .then(() => { setAddTblPicked([]); setAddTblOpen(false); scheduleIndexRefresh([1000, 2500, 4500]); })
+      .catch(() => scheduleIndexRefresh([800]))
+      .finally(() => uiLater(() => setAddTblBusy(false), 5000));
+  };
+  const runAddByNames = (sourceId) => {
+    if (!writer || !writer.profileAction || !addTblNames.trim()) return;
+    setAddTblBusy(true);
+    writer.profileAction({ action: "add_tables_by_name", sourceId, namesText: addTblNames })
+      .then(() => { setAddTblNames(""); scheduleIndexRefresh([1200, 3000, 5500]); })
+      .catch(() => scheduleIndexRefresh([800]))
+      .finally(() => uiLater(() => setAddTblBusy(false), 5000));
+  };
+  const openSourceQuery = (srcObj) => {
+    if (!srcObj) return;
+    setQueryModalInfo({ sourceId: srcObj.id, tableId: "", sourceName: srcObj.name || srcObj.id, label: srcObj.name || srcObj.id });
+  };
+  const runRemoveTable = (tableId) => {
+    if (!writer || !writer.profileAction || !viewSrc) return;
+    setRmTblConfirmId(null);
+    writer.profileAction({ action: "remove_table", sourceId: viewSrc.id, tableId })
+      .then(() => { if (wsTable && wsTable.tableId === tableId) setTbl(null); scheduleIndexRefresh([600, 1400, 2600]); })
+      .catch((e) => setFormErr("移除表失败：" + String((e && e.message) || e)));
+  };
+  const [profileUiBusy, setProfileUiBusy] = React.useState(false);
+  const [profileAiBusy, setProfileAiBusy] = React.useState(false);
+  const [profileAiTag, setProfileAiTag] = React.useState("");
+  const lastNoticeAtRef = React.useRef("");
+  const profileUiSeqRef = React.useRef(0);
+  const profileAiSeqRef = React.useRef(0);
+  const profileUiTargetRef = React.useRef(null);
+  const profileAiTargetRef = React.useRef(null);
+  React.useEffect(() => {
+    const n = index && index.profileNotice;
+    if (!n || !n.at) return;
+    const key = String(n.at) + "|" + String(n.sourceId || "") + "|" + String(n.tableId || "") + "|" + (n.ok ? "1" : "0") + "|" + String(n.message || "");
+    if (key === lastNoticeAtRef.current) return;
+    lastNoticeAtRef.current = key;
+    loadIndex(ctx).then((idx) => { if (idx) setIndex((prev) => (prev && prev.generatedAt === idx.generatedAt ? prev : idx)); }).catch(() => {});
+    const targetMatches = (tg) => {
+      if (!tg) return true;
+      return String(n.sourceId || "") === String(tg.sourceId || "") && String(n.tableId || "") === String(tg.tableId || "");
+    };
+    if (targetMatches(profileAiTargetRef.current)) { profileAiTargetRef.current = null; setProfileAiBusy(false); setProfileAiTag(""); }
+    if (targetMatches(profileUiTargetRef.current)) { profileUiTargetRef.current = null; setProfileUiBusy(false); }
+    scheduleIndexRefresh([200, 900, 1800]);
+  }, [index && index.profileNotice && (index.profileNotice.at + "|" + (index.profileNotice.sourceId || "") + "|" + (index.profileNotice.tableId || "") + "|" + (index.profileNotice.ok ? "1" : "0") + "|" + (index.profileNotice.message || ""))]);
+  const runProfileUiAction = (cmd) => {
+    const isAi = cmd && cmd.action === "ai_parse";
+    if (!writer || !writer.profileAction) return;
+    const seqRef = isAi ? profileAiSeqRef : profileUiSeqRef;
+    const targetRef = isAi ? profileAiTargetRef : profileUiTargetRef;
+    if (isAi) { if (profileAiBusy) return; setProfileAiBusy(true); setProfileAiTag(cmd.aiTag || "top_parse"); }
+    else { if (profileUiBusy) return; setProfileUiBusy(true); }
+    const seq = ++seqRef.current;
+    targetRef.current = { sourceId: cmd.sourceId || "", tableId: cmd.tableId || "" };
+    writer.profileAction(cmd)
+      .then(() => scheduleIndexRefresh(isAi ? [2000] : [700, 1600, 3000]))
+      .catch((e) => {
+        if (seq !== seqRef.current) return;
+        setFormErr("档案操作失败：" + String((e && e.message) || e));
+        targetRef.current = null;
+        if (isAi) { setProfileAiBusy(false); setProfileAiTag(""); }
+        else setProfileUiBusy(false);
+      })
+      .finally(() => uiLater(() => { if (!isAi && seq === seqRef.current) setProfileUiBusy(false); }, 2000));
+    if (isAi) uiLater(() => { if (seq === seqRef.current) { targetRef.current = null; setProfileAiBusy(false); setProfileAiTag(""); } }, 120000);
+  };
+  const refreshOneTable = (sourceId, tableId, silent) => {
+    if (!writer || !writer.refreshTable) return;
+    if (!silent && refreshingTbl) return;
+    if (!silent) setRefreshingTbl(true);
+    return writer.refreshTable(sourceId, tableId).then(() => {
+      scheduleIndexRefresh([1200, 3000]);
+    }).catch((e) => { if (!silent) setFormErr("刷新字段失败：" + String((e && e.message) || e)); }).finally(() => {
+      if (!silent) uiLater(() => setRefreshingTbl(false), 2000);
+    });
   };
 
   const triggerLinkResolve = async (u) => {
     const url = String(u || "").trim();
     if (!writer || url.indexOf("http") !== 0) return;
     setLinkResolving(true);
+    uiLater(() => { setLinkResolving(false); }, 30000);
     try {
-      const nonce = await writer.resolveLink(url);
-      setLinkExpectNonce(nonce);
+      await writer.resolveLink(url);
       scheduleIndexRefresh([1800, 4000, 7000]);
     } catch (e) { setLinkResolving(false); }
   };
@@ -520,34 +2142,41 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (!writer || !writer.fsAction) return;
     try {
       await writer.fsAction(action, param || "");
-      if (action === "auth" && param) { setLinkExpectNonce(0); setLinkMeta(null); }
-      setFsBusy(true);
+      if (action === "auth" && param) { setLinkMeta(null); }
       scheduleIndexRefresh([1200, 3000, 6000]);
-      uiLater(() => setFsBusy(false), 8000);
-    } catch (e) { setFsBusy(false); }
+    } catch { /* 飞书授权状态由 index 快照回读刷新 */ }
   };
 
-  const addTag = (raw) => {
-    const v = String(raw || "").trim().slice(0, 20);
-    if (!v) return;
-    setDraft((prev) => { const cur = Array.isArray(prev.tags) ? prev.tags : []; return { ...prev, tags: cur.includes(v) ? cur : cur.concat([v]) }; });
-    setTagInput("");
+  const commitDraftTagTokens = (text) => {
+    const tokens = cleanTagTokens(text);
+    if (!tokens.length) return;
+    const cur = Array.isArray(draft.tags) ? draft.tags.slice() : [];
+    const nextCur = cur.slice();
+    const newForPreset = [];
+    let overflow = false;
+    for (const t of tokens) {
+      if (nextCur.indexOf(t) < 0) {
+        if (nextCur.length >= 20) { overflow = true; continue; }
+        nextCur.push(t);
+      }
+      if (presetTags.indexOf(t) < 0 && newForPreset.indexOf(t) < 0) newForPreset.push(t);
+    }
+    setDraft((prev) => ({ ...prev, tags: nextCur }));
+    if (overflow) setFormErr("单个数据源最多挂 20 个标签，已保留前 20 个"); else setFormErr("");
+    // 自定义新标签同时追加进全局预设，下次添加源可直接点击
+    if (newForPreset.length && writer && writer.saveTagPresets) {
+      const nextPreset = presetTags.slice();
+      for (const t of newForPreset) if (nextPreset.indexOf(t) < 0 && nextPreset.length < 60) nextPreset.push(t);
+      writer.saveTagPresets(nextPreset).then(() => scheduleIndexRefresh([200, 600, 1400])).catch(() => {});
+    }
   };
 
-  const cleanSourceRow = (s) => ({
-    id: s.id, kind: s.kind, name: s.name, visibility: s.visibility,
-    owner: s.owner || "current-user", params: s.params || {}, tags: s.tags || [], createdAt: s.createdAt || "",
-  });
   const submitSource = async () => {
     if (!writer) return;
     const cand = buildDraftCandidate();
     if (!cand) { setFormErr("请先在三栏中选择或填写一项数据源"); return; }
     const dup = draftDupSource();
     if (dup) { setFormErr("该数据源已接入为「" + (dup.name || dup.id) + "」，无需重复添加"); return; }
-    const list = sources.map((s) => ({
-      id: s.id, kind: s.kind, name: s.name, visibility: s.visibility,
-      owner: s.owner || "current-user", params: s.params || {}, tags: s.tags || [], createdAt: s.createdAt || "",
-    }));
     const id = "src-" + Date.now().toString(36);
     const params = Object.assign({}, cand.params);
     const kind = cand.kind;
@@ -562,16 +2191,36 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       tags: selectedTags.slice(), createdAt: new Date().toISOString(),
     };
     setSaveState("saving"); setFormErr("");
+    const opSeq = ++submitSeqRef.current;
+    const prevNoticeAt = (index && index.sourceActionNotice && index.sourceActionNotice.at) || "";
     try {
-      await writer.save(list.concat([entry]));
-      recentAddedRef.current[entry.id] = Date.now();
+      const reqNonce = await writer.sourceConfigAction({ action: "add_source", source: entry });
+      let found = false;
+      for (let i = 0; i < 25; i++) {
+        await new Promise((r) => setTimeout(r, 350));
+        if (!mountedRef.current || opSeq !== submitSeqRef.current) return;
+        const idx = await loadIndex(ctx).catch(() => null);
+        if (idx) {
+          if (!mountedRef.current || opSeq !== submitSeqRef.current) return;
+          setIndex((prev) => (prev && prev.generatedAt === idx.generatedAt ? prev : idx));
+          if (Array.isArray(idx.sources) && idx.sources.some((x) => x.id === entry.id)) { found = true; break; }
+          
+          const n = idx.sourceActionNotice;
+          if (n && n.action === "add_source" && n.ok === false && (n.nonce ? n.nonce === reqNonce : (reqNonce === undefined && n.at !== prevNoticeAt))) throw new Error(n.message || "保存数据源失败");
+        }
+      }
+      if (!found) throw new Error("保存超时（后台未确认写入），请重试");
+      if (!mountedRef.current || opSeq !== submitSeqRef.current) { if (mountedRef.current) scheduleIndexRefresh([800]); return; }
       setSaveState("saved"); setShowForm(false);
       setSrc(entry.id); setTbl(null); setFacet("all");
       setDraft(blankDraft());
       setLinkMeta(null);
+      setBqPickedTables(null);
+      setTagInputOpen(false); setTagInputText("");
       scheduleIndexRefresh([800, 2000, 4000, 7000, 11000]);
       uiLater(() => setSaveState("idle"), 3500);
     } catch (error) {
+      if (!mountedRef.current || opSeq !== submitSeqRef.current) return;
       setSaveState("idle");
       setFormErr(t("saveFail") + ((error && error.message) ? error.message : String(error)));
     }
@@ -580,24 +2229,68 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (!writer) return;
     if (confirmId !== id) { setConfirmId(id); uiLater(() => setConfirmId((c) => (c === id ? null : c)), 3500); return; }
     setConfirmId(null);
+    const opSeq = ++deleteSeqRef.current;
     try {
-      const next = (Array.isArray(sources) ? sources : []).filter((s) => s.id !== id).map((s) => ({
-        id: s.id, kind: s.kind, name: s.name, visibility: s.visibility,
-        owner: s.owner || "current-user", params: s.params || {}, tags: s.tags || [], createdAt: s.createdAt || "",
-      }));
-      await writer.save(next);
-      if (src === id) { setSrc(null); setTbl(null); }
-      scheduleIndexRefresh([800, 2000, 4000]);
-    } catch (error) { setFormErr(t("saveFail") + ((error && error.message) ? error.message : String(error))); }
+      const reqNonce = await writer.sourceConfigAction({ action: "delete_source", sourceId: id });
+      for (let i = 0; i < 25; i++) {
+        await new Promise((r) => setTimeout(r, 350));
+        if (!mountedRef.current || opSeq !== deleteSeqRef.current) return;
+        const idx = await loadIndex(ctx).catch(() => null);
+        if (idx) {
+          if (!mountedRef.current || opSeq !== deleteSeqRef.current) return;
+          setIndex((prev) => (prev && prev.generatedAt === idx.generatedAt ? prev : idx));
+          if (!Array.isArray(idx.sources) || !idx.sources.some((x) => x.id === id)) {
+            if (src === id) { setSrc(null); setTbl(null); }
+            scheduleIndexRefresh([800, 2000, 4000]);
+            return;
+          }
+          const n = idx.sourceActionNotice;
+          if (n && n.action === "delete_source" && n.ok === false && n.nonce && n.nonce === reqNonce) throw new Error(n.message || "删除失败");
+        }
+      }
+      if (mountedRef.current && opSeq === deleteSeqRef.current) setFormErr("移除超时，请稍后刷新查看");
+    } catch (error) { if (mountedRef.current && opSeq === deleteSeqRef.current) setFormErr(t("saveFail") + ((error && error.message) ? error.message : String(error))); }
   };
 
   const small = { fontSize: "12px", color: "var(--dsw-alias-label-tertiary, #94a3b8)" };
   // 过滤与多维度分组（归属 / 类型 / 标签）
   const [facet, setFacet] = React.useState("all");
+  const [facetQ, setFacetQ] = React.useState('');
+  const [facetSort, setFacetSort] = React.useState(() => {
+    try { const raw = localStorage.getItem('datavoice:facetSort:v1'); if (raw) { const j = JSON.parse(raw); if (j && (j.by === 'name' || j.by === 'count') && (j.dir === 'asc' || j.dir === 'desc')) return j; } } catch { }
+    return { by: 'name', dir: 'asc' };
+  });
+  const [tagGroupCollapsed, setTagGroupCollapsed] = React.useState(() => {
+    try { const raw = localStorage.getItem('datavoice:tagGroupsCollapsed:v1'); if (raw) { const j = JSON.parse(raw); if (j && typeof j === 'object' && !Array.isArray(j)) return j; } } catch { }
+    return {};
+  });
+  const changeFacetSort = (by) => {
+    setFacetSort((prev) => {
+      const next = prev.by === by ? { by, dir: prev.dir === 'asc' ? 'desc' : 'asc' } : { by, dir: by === 'count' ? 'desc' : 'asc' };
+      try { localStorage.setItem('datavoice:facetSort:v1', JSON.stringify(next)); } catch { }
+      return next;
+    });
+  };
+  const toggleTagGroupCollapsed = (gk) => {
+    setTagGroupCollapsed((prev) => {
+      const next = Object.assign({}, prev, { [gk]: !prev[gk] });
+      try { localStorage.setItem('datavoice:tagGroupsCollapsed:v1', JSON.stringify(next)); } catch { }
+      return next;
+    });
+  };
   const [pvKey, setPvKey] = React.useState("");
   const [pvBusy, setPvBusy] = React.useState(false);
-  const [pvSelTable, setPvSelTable] = React.useState(0);
-  const previewAskedRef = React.useRef(new Set());
+  const pvReqSeqRef = React.useRef(0);
+  const [pvSelTableId, setPvSelTableId] = React.useState("");
+  const [pvSearch, setPvSearch] = React.useState("");
+  const [pvNameWrap, setPvNameWrap] = React.useState(false);
+  const pvColWidthsRef = React.useRef({});
+  const [pvLoadingTable, setPvLoadingTable] = React.useState("");
+  const [pvTableErrs, setPvTableErrs] = React.useState({});
+  const pvReqGuardRef = React.useRef({});
+  const previewAskedRef = React.useRef(new Map());
+  const autoSampleBusyRef = React.useRef(false);
+  const [sampleFetchVer, setSampleFetchVer] = React.useState(0);
 
   const buildFacets = () => {
     const mk = (key, label, match) => ({ key, label, match, count: sources.filter(match).length });
@@ -630,6 +2323,28 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     ];
   };
   const facetDefs = buildFacets();
+  const fq = facetQ.trim().toLowerCase();
+  const pinnedFacet = facetDefs.find((d) => d.key === 'all') || null;
+  const facetPanelView = (() => {
+    const matchQ = (d) => !fq || String(d.label).toLowerCase().includes(fq) || String(d.key || '').toLowerCase().includes(fq);
+    if (groupMode !== 'tag') {
+      const items = sortFacetItems(facetDefs.filter((d) => d.key !== 'all' && matchQ(d)), facetSort);
+      return { mode: 'flat', items };
+    }
+    const nonTag = (k) => k === 'all' || k === '__none';
+    const baseTags = facetDefs.filter((d) => !nonTag(d.key));
+    const matched = sortFacetItems(baseTags.filter(matchQ), facetSort);
+    const groups = [];
+    for (const g of FACET_TAG_GROUPS) {
+      const items = [];
+      for (const d of matched) if (classifyTagGroupKey(d.label) === g.key) items.push(d);
+      if (items.length > 0) groups.push({ key: g.key, label: g.label, items, collapsed: !fq && Boolean(tagGroupCollapsed[g.key]) });
+    }
+    const tailDef = facetDefs.find((d) => d.key === '__none' && d.count > 0);
+    const tailItem = tailDef && matchQ(tailDef) ? tailDef : null;
+    return { mode: 'groups', groups, tailItem };
+  })();
+  const browseLayout = computeBrowseLayout(panelW, colW);
   const activeFacet = facetDefs.find((d) => d.key === facet) || facetDefs[0];
 
   const filteredSources = sources.filter(activeFacet.match).filter((s) => {
@@ -637,23 +2352,63 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (String(s.name || "").toLowerCase().includes(q)) return true;
     if (metaSub(s).toLowerCase().includes(q)) return true;
     if ((s.tags || []).some((tg) => String(tg).toLowerCase().includes(q))) return true;
-    return tables.some((x) => x.sourceId === s.id && (String(x.displayName || "").toLowerCase().includes(q) || String(x.tableId || "").toLowerCase().includes(q)));
+    return (tablesBySource[s.id] || []).some((x) => (String(x.displayName || "").toLowerCase().includes(q) || String(x.tableId || "").toLowerCase().includes(q)));
   });
 
   const viewSrc = (activeSrc && filteredSources.some((s) => s.id === activeSrc.id)) ? activeSrc : (filteredSources[0] || null);
   const wsTables = viewSrc ? tables.filter((x) => x.sourceId === viewSrc.id) : [];
   const wsTable = viewSrc ? (wsTables.find((x) => x.tableId === tbl) || wsTables[0] || null) : null;
 
+  // 未同步表在表列表首次出现时自动建档一次（60 秒窗口内去重）
+  const ensureTableSyncedOnce = (sourceId, tableId, isSynced) => {
+    if (isSynced || !writer || !writer.refreshTable) return;
+    const key = sourceId + "::" + tableId;
+    const lastAt = previewAskedRef.current.get(key) || 0;
+    if (Date.now() - lastAt < 60000) return;
+    previewAskedRef.current.set(key, Date.now());
+    writer.refreshTable(sourceId, tableId).then(() => {
+      scheduleIndexRefresh([1200, 2600]);
+    }).catch(() => { previewAskedRef.current.delete(key); });
+  };
+
+  // 已同步表若内存预览缓存为空（如插件重启/热重载后），自动按需静默拉一次 5 行样本（单飞 + 60s 节流，绝不无限重试）
   React.useEffect(() => {
-    if (!wsTable || !writer || !writer.refreshTable) return;
-    if (Array.isArray(wsTable.previewRows) && wsTable.previewRows.length) return;
+    if (!wsTable || viewSrcArchive || detailTab !== "data" || !writer || !writer.refreshTable) return undefined;
+    const hasPv = Array.isArray(wsTable.previewRows) && wsTable.previewRows.length > 0;
+    if (hasPv) return undefined;
     const key = wsTable.sourceId + "::" + wsTable.tableId;
-    if (previewAskedRef.current.has(key)) return;
-    previewAskedRef.current.add(key);
-    writer.refreshTable(wsTable.sourceId, wsTable.tableId).then(() => {
-      scheduleIndexRefresh([1500, 3200]);
-    }).catch(() => undefined);
-  }, [wsTable && wsTable.sourceId, wsTable && wsTable.tableId, wsTable && Array.isArray(wsTable.previewRows) && wsTable.previewRows.length > 0]);
+    const lastAt = previewAskedRef.current.get(key) || 0;
+    if (Date.now() - lastAt < 60000 || autoSampleBusyRef.current) return undefined;
+    previewAskedRef.current.set(key, Date.now());
+    autoSampleBusyRef.current = true;
+    refreshOneTable(wsTable.sourceId, wsTable.tableId, true).finally(() => {
+      autoSampleBusyRef.current = false;
+      setSampleFetchVer((v) => v + 1);
+    });
+    return undefined;
+  }, [wsTable && (wsTable.sourceId + "::" + wsTable.tableId), Array.isArray(wsTable && wsTable.previewRows) ? wsTable.previewRows.length : -1, viewSrcArchive, detailTab, writer, sampleFetchVer]);
+  React.useEffect(() => {
+    if (!addTblOpen) return undefined;
+    const onDown = (e) => {
+      const t = e.target;
+      if (t && t.closest && (t.closest(".dv-pull-panel") || t.closest(".dv-add-entry-btn"))) return;
+      setAddTblOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    return () => document.removeEventListener("pointerdown", onDown);
+  }, [addTblOpen]);
+  // 只有「当前源还没有任何已同步表」时才自动静默拉一次表清单（60s 去重）；
+  // 已有表的源不在每次点击切换时自动打远端全量拉表 API，避免切源产生大量云端查询与磁盘写入（用户可点「+ 拉取更多表」手动刷新）
+  const autoDiscoverRef = React.useRef(new Map());
+  React.useEffect(() => {
+    if (!viewSrc || !viewSrc.id || (tablesBySource[viewSrc.id] || []).length > 0 || !writer || !writer.profileAction) return;
+    const lastAt = autoDiscoverRef.current.get(viewSrc.id) || 0;
+    if (Date.now() - lastAt < 60000) return;
+    autoDiscoverRef.current.set(viewSrc.id, Date.now());
+    writer.profileAction({ action: "discover_source_tables", sourceId: viewSrc.id, silent: true })
+      .then(() => scheduleIndexRefresh([1000, 2500]))
+      .catch(() => {});
+  }, [viewSrc && viewSrc.id, Object.keys(tablesBySource).length]);
 
   const matchedTablesAcross = q ? tables.filter((x) => {
     return String(x.displayName || "").toLowerCase().includes(q) || String(x.tableId || "").toLowerCase().includes(q)
@@ -662,9 +2417,14 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
 
   // 添加页候选预览：计算当前草稿对应的 { kind, params }
   const candKeyOf = (kind, params) => {
-    const keys = Object.keys(params || {}).sort();
+    const clean = {};
+    for (const k of Object.keys(params || {})) {
+      if (/password|passwd|pwd|secret|token|private_key|credential|api_key|apikey/i.test(k)) continue;
+      clean[k] = String(params[k]);
+    }
+    const keys = Object.keys(clean).sort();
     const sorted = {};
-    for (const k of keys) sorted[k] = params[k];
+    for (const k of keys) sorted[k] = clean[k];
     return JSON.stringify({ kind, params: sorted });
   };
   const buildDraftCandidate = () => {
@@ -722,10 +2482,72 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     return (curCand.kind === "gws-sheet" ? "Google 表格 · " : "飞书 · ") + draft.name.trim();
   };
 
+  const lastPvObjRef = React.useRef(index && index.candidatePreview);
   React.useEffect(() => {
     const cp = index && index.candidatePreview;
-    if (cp && cp.key === pvKey && pvBusy) setPvBusy(false);
-  }, [index && index.candidatePreview, pvKey, pvBusy]);
+    if (cp !== lastPvObjRef.current) {
+      lastPvObjRef.current = cp;
+      if (cp && cp.key === pvKey) setPvBusy(false);
+    }
+  }, [index && index.candidatePreview, pvKey]);
+
+  // 候选源指纹变化（换项目/换库/换路径）时重置勾选与搜索，杜绝上一个候选的已选表串进新源
+  React.useEffect(() => {
+    setBqPickedTables(null);
+    setPvSearch("");
+    setPvSelTableId("");
+    setPvLoadingTable("");
+    setPvTableErrs({});
+    pvColWidthsRef.current = {};
+  }, [curCandKey]);
+
+  const requestTableSample = (c, tableId, force) => {
+    if (!writer || !writer.previewCandidate || !c || !tableId) return;
+    const gKey = candKeyOf(c.kind, c.params) + "|" + tableId;
+    const now = Date.now();
+    if (!force && pvReqGuardRef.current[gKey] && now - pvReqGuardRef.current[gKey] < 25000) return;
+    pvReqGuardRef.current[gKey] = now;
+    setPvLoadingTable(tableId);
+    setPvTableErrs((prev) => { if (!prev[tableId]) return prev; const n = Object.assign({}, prev); delete n[tableId]; return n; });
+    Promise.resolve(writer.previewCandidate(c.kind, c.params, tableId)).then(() => {
+      scheduleIndexRefresh([500, 1000, 1800, 3000, 5000, 8000]);
+    }).catch(() => {
+      setPvLoadingTable((cur) => (cur === tableId ? "" : cur));
+    });
+    uiLater(() => { setPvLoadingTable((cur) => (cur === tableId ? "" : cur)); }, 25000);
+  };
+
+  // 后端按需单表样本返回后：清除 loading 态并记录/清除该表错误信息
+  const pvLastLoadedKey = (() => {
+    const c0 = index && index.candidatePreview && index.candidatePreview.key === curCandKey ? index.candidatePreview : null;
+    const l = c0 && c0.lastLoadedTable;
+    return l ? String(c0.updatedAt || "") + "|" + String(l.tableId || "") : "";
+  })();
+  React.useEffect(() => {
+    if (!pvLastLoadedKey) return;
+    const c0 = index && index.candidatePreview;
+    const l = c0 && c0.lastLoadedTable;
+    if (!l || !l.tableId) return;
+    setPvLoadingTable((cur) => (cur === l.tableId ? "" : cur));
+    if (l.error) setPvTableErrs((prev) => Object.assign({}, prev, { [l.tableId]: String(l.error) }));
+    else setPvTableErrs((prev) => { if (!prev[l.tableId]) return prev; const n = Object.assign({}, prev); delete n[l.tableId]; return n; });
+  }, [pvLastLoadedKey]);
+
+  // 选中的表若不在首屏已带样本的表里，自动按需只拉这一张表的字段与样本
+  React.useEffect(() => {
+    if (!showForm || !curCand || !index || !index.candidatePreview) return undefined;
+    const c0 = index.candidatePreview;
+    if (!c0.ok || c0.key !== curCandKey) return undefined;
+    const all = Array.isArray(c0.allTables) && c0.allTables.length ? c0.allTables : (c0.tables || []).map((t) => ({ tableId: t.tableId, displayName: t.displayName }));
+    if (!all.length) return undefined;
+    const selId = pvSelTableId && all.some((x) => x.tableId === pvSelTableId) ? pvSelTableId : all[0].tableId;
+    const loaded = (c0.tables || []).some((t) => t.tableId === selId);
+    if (!loaded && pvLoadingTable !== selId && !pvTableErrs[selId]) {
+      const timer = setTimeout(() => { requestTableSample(curCand, selId, false); }, 80);
+      return () => clearTimeout(timer);
+    }
+    return undefined;
+  }, [curCandKey, pvSelTableId, index && index.candidatePreview, pvLoadingTable, showForm]);
 
   const autoPrevRef = React.useRef({ key: "" });
   const runCandidatePreview = async (candArg, force) => {
@@ -735,11 +2557,12 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     if (draftDupSource() && !force) return;
     if (!candArg) setFormErr("");
     const k = candKeyOf(c.kind, c.params);
-    setPvKey(k); setPvSelTable(0); setPvBusy(true);
+    setPvKey(k); setPvSelTableId(""); setPvTableErrs({}); setPvBusy(true);
     try {
+      const seq = ++pvReqSeqRef.current;
       await writer.previewCandidate(c.kind, c.params);
       scheduleIndexRefresh([1200, 2500, 4200, 6500, 9500]);
-      uiLater(() => setPvBusy(false), 16000);
+      uiLater(() => { if (seq === pvReqSeqRef.current) setPvBusy(false); }, 16000);
     } catch (e) { setPvBusy(false); if (!candArg) setFormErr(String((e && e.message) || e)); }
   };
 
@@ -766,13 +2589,13 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     setDsCache((prev) => (prev[bd.projectId] && prev[bd.projectId].join("|") === (bd.datasets || []).join("|")) ? prev : Object.assign({}, prev, { [bd.projectId]: bd.datasets || [] }));
   }, [cs && cs.bqDatasets && cs.bqDatasets.updatedAt]);
   const SourceRow = (s) => {
-    const count = tables.filter((x) => x.sourceId === s.id).length;
+    const count = (tablesBySource[s.id] || []).length;
     const on = viewSrc && viewSrc.id === s.id;
     return React.createElement("div", {
       key: s.id,
       className: "dv-src-row" + (on ? " dv-src-row-on" : ""),
       title: (s.name || s.id) + ((s.tags && s.tags.length) ? " · " + s.tags.join(" / ") : ""),
-      onClick: () => { setSrc(s.id); setTbl(null); setConfirmId(null); },
+      onClick: () => { setSrc(s.id); setTbl(null); setConfirmId(null); setFormErr(""); setViewSrcArchive(true); setAddTblOpen(false); setAddTblPicked([]); setTableQ(""); setViewSrcExtraOpen(false); },
     },
       (() => {
         const pErr = (index && index.probeErrors && index.probeErrors[s.id]) || null;
@@ -785,10 +2608,19 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
         React.createElement("div", { className: "dv-ellipsis", style: { fontSize: "13px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)" } }, s.name || s.id),
         React.createElement("div", { className: "dv-ellipsis", style: { ...small, fontSize: "11px", marginTop: "2px" } }, metaSub(s)),
       ),
+      confirmId !== s.id ? React.createElement("button", {
+        key: "qry", type: "button", title: "直接对这个数据源提问查数（新建会话）",
+        className: "dv-src-qry-btn",
+        onClick: (e) => { e.stopPropagation(); openSourceQuery(s); },
+        style: { height: "22px", padding: "0 7px", borderRadius: "6px", border: "1px solid rgba(59,130,246,0.25)", background: "#eff6ff", color: "#2563eb", fontSize: "10.5px", fontWeight: 500, cursor: "pointer", flexShrink: 0 },
+      }, "查数") : null,
       React.createElement("span", { style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary, #94a3b8)", flexShrink: 0 } }, count + " 表"),
-      React.createElement("div", { className: "dv-del-wrap", onClick: (e) => e.stopPropagation() },
+      React.createElement("div", { className: "dv-del-wrap", onClick: (e) => e.stopPropagation(), style: { display: "flex", alignItems: "center", gap: "3px", flexShrink: 0 } },
         confirmId === s.id
-          ? React.createElement("button", { className: "dv-mini-danger", onClick: () => deleteSource(s.id) }, "确认删除")
+          ? [
+              React.createElement("div", { key: "mask", style: { position: "fixed", inset: 0, zIndex: 500, background: "transparent" }, onClick: (e) => { e.stopPropagation(); setConfirmId(null); } }),
+              React.createElement("button", { key: "ok", title: "点击确认移除；点空白处取消", style: { position: "relative", zIndex: 501, height: "20px", padding: "0 8px", borderRadius: "5px", border: "1px solid #fecaca", background: "#fee2e2", color: "#dc2626", fontSize: "10.5px", fontWeight: 500, cursor: "pointer", whiteSpace: "nowrap" }, onClick: (e) => { e.stopPropagation(); deleteSource(s.id); } }, "确认"),
+            ]
           : React.createElement("button", { className: "dv-icon-btn dv-src-del-btn", title: "移除数据源", onClick: () => deleteSource(s.id) }, "×"),
       ),
     );
@@ -897,39 +2729,6 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     (draft.dbSource || "auto") === "server" ? srvDbFields : autoDbView); 
 
   const gsAuthorizing = !!(cs && cs.oauthFlow && cs.oauthFlow.status === "authorizing" && cs.oauthFlow.verificationUrl && cs.oauthFlow.purpose !== "bigquery");
-  const googleAuthInline = isGoogleLink && (googleLinkFailed || gsAuthorizing) ? React.createElement("div", { className: "dv-clean-card", style: { marginTop: "10px", padding: "12px 13px", background: "var(--dsw-alias-bg-layer-2, #f8fafc)", borderRadius: "10px", border: "1px solid rgba(59,130,246,0.2)" } },
-    gsAuthorizing
-      ? React.createElement("div", null,
-          React.createElement("div", { style: { display: "flex", gap: "12px", alignItems: "center" } },
-            renderQr(cs.oauthFlow.qrDataUrl),
-            React.createElement("div", { style: { minWidth: 0 } },
-              React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "请在刚打开的 Google 页面里登录授权"),
-              React.createElement("div", { style: { marginTop: "8px" } },
-                React.createElement("a", { className: "dv-primary-btn", href: cs.oauthFlow.verificationUrl, target: "_blank", rel: "noreferrer", style: { display: "inline-block", textDecoration: "none", fontSize: "12px", padding: "6px 12px" } }, "在浏览器中授权 Google Sheets")),
-              React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "也可扫码；授权成功后这里自动填入标题"))
-          ),
-          React.createElement("div", { style: { marginTop: "8px", fontSize: "10.5px", color: "var(--dsw-alias-label-tertiary)", display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" } },
-            React.createElement("span", null, "回调地址：" + oauthRedirectUri),
-            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "10.5px", padding: "1px 4px" }, onClick: () => { try { navigator.clipboard.writeText(oauthRedirectUri); } catch { } } }, "复制"))
-        )
-      : React.createElement("div", null,
-          React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "这个 Google 表格需要账号授权才能读取"),
-          React.createElement("div", { style: { ...small, fontSize: "11.5px", marginTop: "4px" } }, "点一下自动打开 Google 登录页，授权后这里自动拉出所有 sheet"),
-          React.createElement("div", { style: { display: "flex", gap: "8px", alignItems: "center", marginTop: "10px", flexWrap: "wrap" } },
-            React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => startInlineGoogleAuth(draft.url) }, "一键授权 Google Sheets"),
-            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)" }, onClick: () => setShowSettings(true) }, "手动粘贴 Token")),
-          React.createElement("div", { style: { display: "flex", gap: "12px", marginTop: "6px", flexWrap: "wrap" } },
-            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11.5px", padding: "1px 0", color: noGoogleOAuthClient ? "#2563eb" : undefined, fontWeight: noGoogleOAuthClient ? 600 : 400 }, onClick: () => updCf({ gWizardOpen: !(cf.gWizardOpen !== undefined ? cf.gWizardOpen : noGoogleOAuthClient) }) },
-              ((cf.gWizardOpen !== undefined ? cf.gWizardOpen : noGoogleOAuthClient) ? "收起客户端创建指引 ▲" : (noGoogleOAuthClient ? "当前环境无 OAuth 客户端？查看 3 步创建指引 ▼" : "没有 OAuth 客户端？查看 3 步创建指引 ▼"))),
-            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11.5px", padding: "1px 0", color: "var(--dsw-alias-label-secondary)" }, onClick: () => updCf({ saOpen: !cf.saOpen }) }, "服务账号 JSON？")),
-          (cf.gWizardOpen !== undefined ? cf.gWizardOpen : noGoogleOAuthClient) ? googleWizardBlock : null,
-          cf.saOpen ? googleSaBlock : null,
-          cs && cs.oauthFlow && cs.oauthFlow.status === "error" && cs.oauthFlow.message ? React.createElement("div", { style: { marginTop: "6px", fontSize: "11.5px", color: "#d97706" } }, cs.oauthFlow.message) : null
-        )
-  ) : null;
-
-
-
   const googleLinkFailed = !!(isGoogleLink && linkMeta && linkMeta.url === draft.url.trim() && !linkMeta.ok);
   const noGoogleOAuthClient = !!(cs && cs.google && cs.google.hasClientForOAuth === false);
   const oauthRedirectUri = (() => {
@@ -983,6 +2782,39 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     ),
   );
 
+  const googleAuthInline = isGoogleLink && (googleLinkFailed || gsAuthorizing) ? React.createElement("div", { className: "dv-clean-card", style: { marginTop: "10px", padding: "12px 13px", background: "var(--dsw-alias-bg-layer-2, #f8fafc)", borderRadius: "10px", border: "1px solid rgba(59,130,246,0.2)" } },
+    gsAuthorizing
+      ? React.createElement("div", null,
+          React.createElement("div", { style: { display: "flex", gap: "12px", alignItems: "center" } },
+            renderQr(cs.oauthFlow.qrDataUrl),
+            React.createElement("div", { style: { minWidth: 0 } },
+              React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "请在刚打开的 Google 页面里登录授权"),
+              React.createElement("div", { style: { marginTop: "8px" } },
+                React.createElement("a", { className: "dv-primary-btn", href: cs.oauthFlow.verificationUrl, target: "_blank", rel: "noreferrer", style: { display: "inline-block", textDecoration: "none", fontSize: "12px", padding: "6px 12px" } }, "在浏览器中授权 Google Sheets")),
+              React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "6px" } }, "也可扫码；授权成功后这里自动填入标题"))
+          ),
+          React.createElement("div", { style: { marginTop: "8px", fontSize: "10.5px", color: "var(--dsw-alias-label-tertiary)", display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" } },
+            React.createElement("span", null, "回调地址：" + oauthRedirectUri),
+            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "10.5px", padding: "1px 4px" }, onClick: () => { try { navigator.clipboard.writeText(oauthRedirectUri); } catch { } } }, "复制"))
+        )
+      : React.createElement("div", null,
+          React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "这个 Google 表格需要账号授权才能读取"),
+          React.createElement("div", { style: { ...small, fontSize: "11.5px", marginTop: "4px" } }, "点一下自动打开 Google 登录页，授权后这里自动拉出所有 sheet"),
+          React.createElement("div", { style: { display: "flex", gap: "8px", alignItems: "center", marginTop: "10px", flexWrap: "wrap" } },
+            React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => startInlineGoogleAuth(draft.url) }, "一键授权 Google Sheets"),
+            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)" }, onClick: () => setShowSettings(true) }, "手动粘贴 Token")),
+          React.createElement("div", { style: { display: "flex", gap: "12px", marginTop: "6px", flexWrap: "wrap" } },
+            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11.5px", padding: "1px 0", color: noGoogleOAuthClient ? "#2563eb" : undefined, fontWeight: noGoogleOAuthClient ? 600 : 400 }, onClick: () => updCf({ gWizardOpen: !(cf.gWizardOpen !== undefined ? cf.gWizardOpen : noGoogleOAuthClient) }) },
+              ((cf.gWizardOpen !== undefined ? cf.gWizardOpen : noGoogleOAuthClient) ? "收起客户端创建指引 ▲" : (noGoogleOAuthClient ? "当前环境无 OAuth 客户端？查看 3 步创建指引 ▼" : "没有 OAuth 客户端？查看 3 步创建指引 ▼"))),
+            React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11.5px", padding: "1px 0", color: "var(--dsw-alias-label-secondary)" }, onClick: () => updCf({ saOpen: !cf.saOpen }) }, "服务账号 JSON？")),
+          (cf.gWizardOpen !== undefined ? cf.gWizardOpen : noGoogleOAuthClient) ? googleWizardBlock : null,
+          cf.saOpen ? googleSaBlock : null,
+          cs && cs.oauthFlow && cs.oauthFlow.status === "error" && cs.oauthFlow.message ? React.createElement("div", { style: { marginTop: "6px", fontSize: "11.5px", color: "#d97706" } }, cs.oauthFlow.message) : null
+        )
+  ) : null;
+
+
+
   const addColLink = React.createElement("div", { className: "dv-clean-card dv-add-card" + (draft.mode === "link" ? " dv-add-card-on" : "") },
     addCardHead("link", "sheet", "在线表格链接", null),
     React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "5px" } }, "粘贴飞书 wiki / base / sheets 或 Google Sheets 链接"),
@@ -998,6 +2830,51 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     dupNotice(draftUrlDup()),
   );
 
+  // 可选重型组件按需提示与一键安装（仅在用户首次用到该类型且未安装时出现，经点击确认后安装到数说 optional-deps 目录）
+  const [optDepInstalling, setOptDepInstalling] = React.useState("");
+  const OPT_DEP_LABELS = { xlsx: { name: "Excel 支持（.xlsx / .xls）", btn: "安装 Excel 支持", size: "约 7 MB" }, mysql2: { name: "MySQL 数据库连接器", btn: "安装 MySQL 连接器", size: "约 2 MB" }, hyparquet: { name: "Parquet 文件支持（.parquet）", btn: "安装 Parquet 支持", size: "约 0.3 MB" } };
+  const installOptionalAndRetry = (key, retryFn) => {
+    if (optDepInstalling || !writer || !writer.profileAction) return;
+    setOptDepInstalling(key);
+    setFormErr("");
+    const startedAt = Date.now();
+    let cancelled = false;
+    writer.profileAction({ action: "install_optional_dep", packageKey: key }).catch((e) => { setFormErr("安装指令发送失败：" + String((e && e.message) || e)); });
+    const poll = async () => {
+      for (let i = 0; i < 80; i++) {
+        await new Promise((r) => setTimeout(r, 500));
+        if (cancelled || !mountedRef.current) return;
+        const idx = await loadIndex(ctx).catch(() => null);
+        const n = idx && idx.profileNotice;
+        const msg = n && n.message ? String(n.message) : "";
+        if (n && n.at && new Date(n.at).getTime() >= startedAt - 2000 && (msg.indexOf("已安装（") >= 0 || msg.indexOf("安装「") >= 0 && msg.indexOf("未完成") >= 0)) {
+          if (!mountedRef.current) return;
+          setOptDepInstalling("");
+          if (idx) setIndex((prev) => (prev && prev.generatedAt === idx.generatedAt ? prev : idx));
+          if (n.ok && typeof retryFn === "function") retryFn();
+          return;
+        }
+      }
+      if (!cancelled && mountedRef.current) { setOptDepInstalling(""); setFormErr("安装耗时较长仍未确认完成，请稍后在面板中查看或重试"); }
+    };
+    void poll();
+    return () => { cancelled = true; };
+  };
+  const renderOptionalDepCard = (errText, retryFn) => {
+    const m = String(errText || "").match(/\[可选组件未安装:(xlsx|mysql2|hyparquet)\]/);
+    if (!m) return null;
+    const info = OPT_DEP_LABELS[m[1]];
+    if (!info) return null;
+    const busyThis = optDepInstalling === m[1];
+    return React.createElement("div", { key: "opt-dep-card", style: { marginTop: "10px", padding: "11px 14px", borderRadius: "10px", background: "#eff6ff", border: "1px solid rgba(59,130,246,0.25)", display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" } },
+      React.createElement("div", { style: { flex: 1, minWidth: "200px" } },
+        React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, color: "#1e3a8a" } }, "首次使用该功能需要安装「" + info.name + "」组件（" + info.size + "）"),
+        React.createElement("div", { style: { fontSize: "11.5px", color: "#475569", marginTop: "3px" } }, "只在用到时安装一次，存放在数说数据目录 optional-deps 中，不影响其它数据源；不用的格式无需安装。")
+      ),
+      React.createElement("button", { type: "button", className: "dv-primary-btn", disabled: !!optDepInstalling, onClick: () => installOptionalAndRetry(m[1], retryFn), style: { height: "30px", padding: "0 14px", borderRadius: "8px", fontSize: "12.5px", cursor: "pointer", whiteSpace: "nowrap" } }, busyThis ? "安装中（约10~30秒）…" : info.btn)
+    );
+  };
+
   // 底部预览区结果
   const cp = (index && index.candidatePreview && curCand && index.candidatePreview.key === curCandKey) ? index.candidatePreview : null;
   const previewBody = pvBusy
@@ -1006,70 +2883,114 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       ? React.createElement("div", { style: { padding: "12px 14px", borderRadius: "10px", background: "rgba(245,158,11,0.08)", fontSize: "12px", lineHeight: 1.6, color: "var(--dsw-alias-label-primary)" } },
           React.createElement("div", { style: { fontWeight: 600 } }, "暂时读不到预览内容"),
           React.createElement("div", { style: { color: "var(--dsw-alias-label-secondary)", marginTop: "3px", wordBreak: "break-word" } }, cp.error || "请检查路径、权限或链接分享设置"),
+          renderOptionalDepCard(cp.error, () => { void runCandidatePreview(curCand, true); }),
           isFeishuLink ? React.createElement("div", { style: { marginTop: "8px" } }, React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runFs("auth", draft.url.trim()) }, "一键授权飞书")) : null,
         )
       : cp && cp.ok
-        ? React.createElement("div", null,
-            React.createElement("div", { style: { fontSize: "12px", color: "#16a34a", fontWeight: 500, marginBottom: "10px" } },
-              "✓ 共找到 " + cp.totalTables + " 张表" + (cp.truncated ? "（下方展示前 6 张）" : "") + " · " + cp.typeLabel),
-            cp.tables.length > 0 ? React.createElement("div", { className: "dv-ws-split" },
-              React.createElement("div", { className: "dv-ws-tables", style: { maxHeight: "260px", overflowY: "auto" } },
-                draft.mode === "bq" ? React.createElement("div", { style: { padding: "2px 6px 8px", borderBottom: "1px dashed rgba(100,116,139,0.18)", marginBottom: "6px" } },
-                  React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", fontSize: "11.5px", flexWrap: "wrap" } },
-                    React.createElement("span", { style: { fontWeight: 600 } }, Array.isArray(bqPickedTables) ? ("只同步已选 " + bqPickedTables.length + " 张") : "默认同步全部表"),
-                    React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", padding: 0 }, onClick: () => setBqPickedTables(cp.tables.map((x) => x.tableId)) }, "全选"),
-                    React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", padding: 0 }, onClick: () => setBqPickedTables([]) }, "清空")),
-                  React.createElement("div", { style: { ...small, fontSize: "10.5px", marginTop: "3px" } }, "默认接入该范围全部表；取消勾选后仅同步勾选的表")
-                ) : null,
-                cp.tables.map((t, i) => {
-                  const isPicked = !Array.isArray(bqPickedTables) || bqPickedTables.includes(t.tableId);
-                  return React.createElement("div", {
-                    key: t.tableId, className: "dv-ws-tbl-row" + (i === Math.min(pvSelTable, cp.tables.length - 1) ? " dv-ws-tbl-row-on" : ""),
-                    title: t.displayName, onClick: () => setPvSelTable(i),
-                  },
-                    draft.mode === "bq" ? React.createElement("input", {
-                      type: "checkbox", checked: isPicked, style: { flexShrink: 0, margin: 0 },
-                      onClick: (e) => e.stopPropagation(),
-                      onChange: () => {
-                        setBqPickedTables((prev) => {
-                          const cur = Array.isArray(prev) ? prev.slice() : cp.tables.map((x) => x.tableId);
-                          return cur.includes(t.tableId) ? cur.filter((id) => id !== t.tableId) : cur.concat([t.tableId]);
-                        });
-                      },
-                    }) : null,
-                    React.createElement("span", { className: "dv-ellipsis", style: { flex: 1, minWidth: 0, opacity: isPicked ? 1 : 0.5 } }, t.displayName || t.tableId),
-                    React.createElement("span", { style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)" } }, t.columns.length + " 列"),
-                  );
-                }),
+        ? (() => {
+            const rawAll = Array.isArray(cp.allTables) && cp.allTables.length ? cp.allTables : (cp.tables || []).map((t) => ({ tableId: t.tableId, displayName: t.displayName }));
+            const seenIds = {};
+            const allList = [];
+            for (const x of rawAll) { if (x && x.tableId && !seenIds[x.tableId]) { seenIds[x.tableId] = true; allList.push(x); } }
+            const q = pvSearch.trim().toLowerCase();
+            const filtered = q ? allList.filter((x) => String(x.tableId).toLowerCase().indexOf(q) >= 0 || String(x.displayName || "").toLowerCase().indexOf(q) >= 0) : allList;
+            const selectedId = pvSelTableId && allList.some((x) => x.tableId === pvSelTableId) ? pvSelTableId : (allList[0] ? allList[0].tableId : "");
+            const loadedMap = {};
+            for (const t of (cp.tables || [])) loadedMap[t.tableId] = t;
+            const pt = selectedId ? loadedMap[selectedId] : null;
+            const selectedRef = allList.find((x) => x.tableId === selectedId) || (pt ? { tableId: pt.tableId, displayName: pt.displayName } : null);
+            const isLoadingSel = Boolean(selectedId && pvLoadingTable === selectedId);
+            const selErr = selectedId && pvTableErrs[selectedId] ? pvTableErrs[selectedId] : "";
+            const isBq = draft.mode === "bq";
+            const isPickedFn = (tid) => !Array.isArray(bqPickedTables) || bqPickedTables.indexOf(tid) >= 0;
+            const pickedCount = Array.isArray(bqPickedTables) ? bqPickedTables.filter((id) => seenIds[id]).length : allList.length;
+            return React.createElement("div", null,
+              React.createElement("div", { style: { fontSize: "12px", color: "#16a34a", fontWeight: 500, marginBottom: "10px" } },
+                cp.allTablesTruncated ? ("⚠ 共找到 " + cp.totalTables + " 张表，当前仅列出前 " + allList.length + " 张（搜索与勾选仅覆盖已列出表，其余请填写具体数据集后预览） · " + cp.typeLabel) : ("✓ 共找到 " + cp.totalTables + " 张表（全部 " + allList.length + " 个表名已列出，可滚动、搜索与勾选） · " + cp.typeLabel)
               ),
-              (() => {
-                const pt = cp.tables[Math.min(pvSelTable, cp.tables.length - 1)];
-                if (!pt) return null;
-                const rows = pt.sampleRows || [];
-                const hdrs = (() => {
-                  const keys = [];
-                  for (const r of rows) for (const k of Object.keys(r || {})) if (!keys.includes(k)) keys.push(k);
-                  return keys;
-                })();
-                return React.createElement("div", { style: { minWidth: 0 } },
-                  React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, marginBottom: "6px" } }, pt.displayName || pt.tableId, React.createElement("span", { style: { ...small, fontWeight: 400, marginLeft: "8px" } }, pt.columns.length + " 个字段")),
-                  pt.columns.length > 0 ? React.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: "4px", marginBottom: "8px" } },
+              allList.length > 0 ? React.createElement("div", { className: "dv-ws-split dv-cand-grid", style: { gridTemplateColumns: "330px minmax(0,1fr)", alignItems: "start" } },
+                React.createElement("div", { className: "dv-ws-tables", style: { padding: 0, overflow: "hidden" } },
+                  React.createElement("div", { style: { padding: "8px 10px", borderBottom: "1px solid rgba(100,116,139,0.16)", background: "var(--dsw-alias-bg-layer-1,#fff)" } },
+                    isBq ? React.createElement("div", { style: { marginBottom: "7px" } },
+                      React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "10px", fontSize: "11.5px", flexWrap: "wrap" } },
+                        React.createElement("span", { style: { fontWeight: 600 } }, Array.isArray(bqPickedTables) ? ("只同步已选 " + pickedCount + " / " + allList.length + " 张") : ("默认同步全部 " + allList.length + " 张表")),
+                        React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", padding: 0 }, onClick: () => setBqPickedTables(null) }, "全选"),
+                        React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", padding: 0 }, onClick: () => setBqPickedTables([]) }, "清空"),
+                        React.createElement("button", { type: "button", className: "dv-link-btn", title: "切换表名显示方式：横向滑动查看完整表名 / 自动换行完整显示", style: { fontSize: "11px", padding: 0, marginLeft: "auto", color: pvNameWrap ? "#2563eb" : "#64748b" }, onClick: () => setPvNameWrap((v) => !v) }, pvNameWrap ? "横向查看" : "换行显示")
+                      ),
+                      React.createElement("div", { style: { ...small, fontSize: "10.5px", marginTop: "3px" } }, "默认接入全部表；取消勾选后只同步勾选的表")
+                    ) : React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "6px" } }, React.createElement("span", { style: { fontSize: "11.5px", fontWeight: 600 } }, "表清单（共 " + allList.length + " 张）"), React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", padding: 0, fontWeight: 400 }, onClick: () => setPvNameWrap((v) => !v) }, pvNameWrap ? "横向查看" : "换行显示")),
+                    React.createElement("div", { style: { display: "flex", alignItems: "center", position: "relative" } },
+                      React.createElement("input", {
+                        type: "text", value: pvSearch, placeholder: "搜索表名，输入即筛选…",
+                        onChange: (e) => setPvSearch(e.target.value),
+                        style: { width: "100%", height: "28px", boxSizing: "border-box", padding: "0 26px 0 9px", borderRadius: "6px", border: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.14))", fontSize: "12px", outline: "none", background: "var(--dsw-alias-bg-layer-2,#f8fafc)" },
+                      }),
+                      pvSearch ? React.createElement("button", { type: "button", title: "清空搜索", onClick: () => setPvSearch(""), style: { position: "absolute", right: "5px", border: "none", background: "transparent", color: "#94a3b8", cursor: "pointer", fontSize: "14px", padding: "0 4px", lineHeight: "28px" } }, "×") : null
+                    ),
+                    (isBq && q && filtered.length) ? React.createElement("div", { style: { marginTop: "6px", display: "flex", alignItems: "center", gap: "10px", fontSize: "11px", flexWrap: "wrap" } },
+                      React.createElement("span", { style: small }, "筛出 " + filtered.length + " 张："),
+                      React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", padding: 0 }, onClick: () => setBqPickedTables(filtered.map((x) => x.tableId)) }, "仅同步筛出的"),
+                      React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", padding: 0 }, onClick: () => setBqPickedTables((prev) => { const cur = Array.isArray(prev) ? prev.slice() : allList.map((x) => x.tableId); const add = filtered.map((x) => x.tableId).filter((id) => cur.indexOf(id) < 0); return cur.concat(add); }) }, "加选筛出的")
+                    ) : null
+                  ),
+                  React.createElement("div", { className: "dv-pv-scroll-x", style: { maxHeight: "300px", overflowX: "auto", overflowY: "auto", padding: "6px" } },
+                    filtered.length === 0 ? React.createElement("div", { style: { ...small, padding: "12px 6px", textAlign: "center" } }, "没有匹配「" + pvSearch.trim() + "」的表名") : null,
+                    filtered.map((t) => {
+                      const isPicked = isPickedFn(t.tableId);
+                      const on = t.tableId === selectedId;
+                      const lt = loadedMap[t.tableId];
+                      const rowLoading = pvLoadingTable === t.tableId && !lt;
+                      return React.createElement("div", {
+                        key: t.tableId, className: "dv-ws-tbl-row" + (on ? " dv-ws-tbl-row-on" : ""),
+                        title: t.tableId + ((t.displayName && t.displayName !== t.tableId) ? "（" + t.displayName + "）" : "") + " · 点击预览此表",
+                        onClick: () => { setPvSelTableId(t.tableId); if (pvTableErrs[t.tableId] || !lt) requestTableSample(curCand, t.tableId, Boolean(pvTableErrs[t.tableId])); },
+                        style: { width: pvNameWrap ? "auto" : "max-content", minWidth: "100%", whiteSpace: pvNameWrap ? "normal" : "nowrap" },
+                      },
+                        isBq ? React.createElement("input", {
+                          type: "checkbox", checked: isPicked, style: { flexShrink: 0, margin: 0 },
+                          onClick: (e) => e.stopPropagation(),
+                          onChange: () => {
+                            setBqPickedTables((prev) => {
+                              const cur = Array.isArray(prev) ? prev.slice() : allList.map((x) => x.tableId);
+                              return cur.indexOf(t.tableId) >= 0 ? cur.filter((id) => id !== t.tableId) : cur.concat([t.tableId]);
+                            });
+                          },
+                        }) : null,
+                        React.createElement("span", { style: { flex: pvNameWrap ? 1 : "0 0 auto", minWidth: 0, opacity: isPicked ? 1 : 0.5, fontSize: "12.5px", whiteSpace: pvNameWrap ? "normal" : "nowrap", wordBreak: pvNameWrap ? "break-all" : "normal", overflowWrap: pvNameWrap ? "anywhere" : "normal" } }, t.displayName || t.tableId),
+                        rowLoading ? React.createElement("span", { style: { fontSize: "11px", color: "#3b82f6", flexShrink: 0, marginLeft: "auto", paddingLeft: "8px" } }, "读取中…") : (lt && lt.columns && lt.columns.length ? React.createElement("span", { style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary)", flexShrink: 0, marginLeft: "auto", paddingLeft: "8px" } }, lt.columns.length + " 列") : null)
+                      );
+                    })
+                  )
+                ),
+                React.createElement("div", { style: { minWidth: 0 } },
+                  selectedRef ? React.createElement("div", { style: { fontSize: "12.5px", fontWeight: 600, marginBottom: "6px", wordBreak: "break-all" } },
+                    selectedRef.displayName || selectedRef.tableId,
+                    pt && pt.columns ? React.createElement("span", { style: { ...small, fontWeight: 400, marginLeft: "8px" } }, pt.columns.length + " 个字段") : null
+                  ) : null,
+                  isLoadingSel ? React.createElement("div", { style: { padding: "9px 12px", marginBottom: "8px", borderRadius: "8px", background: "rgba(59,130,246,0.07)", color: "#2563eb", fontSize: "12px" } }, "正在读取「" + selectedId + "」的字段与样本数据（云端首次查询约需 5~30 秒），请稍候…") : null,
+                  selErr ? React.createElement("div", { style: { padding: "10px 12px", marginBottom: "8px", borderRadius: "8px", background: "rgba(245,158,11,0.09)", color: "#92400e", fontSize: "12px", lineHeight: 1.6 } },
+                    React.createElement("div", null, "该表样本拉取失败：" + selErr),
+                    renderOptionalDepCard(selErr, () => { if (curCand && selectedId) requestTableSample(curCand, selectedId, true); }),
+                    React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11.5px", marginTop: "4px", padding: 0 }, onClick: () => requestTableSample(curCand, selectedId, true) }, "重试拉取样本")
+                  ) : null,
+                  pt && pt.columns && pt.columns.length > 0 ? React.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: "4px", marginBottom: "8px" } },
                     pt.columns.slice(0, 20).map((cn) => React.createElement(TagC, { key: cn, tone: "neutral" }, cn)),
                     pt.columns.length > 20 ? React.createElement("span", { style: small }, "+" + (pt.columns.length - 20)) : null) : null,
-                  rows.length > 0 && hdrs.length > 0
-                    ? React.createElement("div", { className: "dv-preview-scroll", style: { overflowX: "auto", overflowY: "auto", maxHeight: "270px", borderRadius: "8px", border: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.07))" } },
-                        React.createElement("table", { className: "dv-preview-table" },
-                          React.createElement("thead", null, React.createElement("tr", null, hdrs.map((h) => React.createElement("th", { key: h, title: h }, h)))),
-                          React.createElement("tbody", null, rows.map((row, ri) => React.createElement("tr", { key: ri },
-                            hdrs.map((h) => { const v = row ? row[h] : undefined; const empty = v === undefined || v === null || v === ""; return React.createElement("td", { key: h, title: empty ? "" : String(v) }, empty ? React.createElement("span", { style: { color: "#94a3b8" } }, "NULL") : String(v)); }),
-                          ))),
-                        )
-                      )
-                    : React.createElement("div", { style: small }, "该表暂无样本行"),
-                );
-              })(),
-            ) : React.createElement("div", { style: small }, "该源内暂未发现表格"),
-          )
+                  pt && ((pt.columns && pt.columns.length > 0) || (pt.sampleRows && pt.sampleRows.length > 0))
+                    ? React.createElement(PreviewSampleTable, {
+                        key: selectedId,
+                        tableId: selectedId,
+                        columns: pt.columns || [],
+                        sampleRows: pt.sampleRows || [],
+                        initialWidths: pvColWidthsRef.current[selectedId] || {},
+                        onPersist: (nextMap) => { pvColWidthsRef.current[selectedId] = nextMap; },
+                      })
+                    : (!isLoadingSel && !selErr && pt ? React.createElement("div", { style: small }, "该表暂无字段与样本") : (!pt && !isLoadingSel ? React.createElement("div", { style: small }, "点击左侧任意表名即可预览该表的字段与样本") : null))
+                )
+              ) : React.createElement("div", { style: small }, "该源内暂未发现表格")
+            );
+          })()
         : React.createElement("div", { style: { padding: "18px 12px", textAlign: "center", fontSize: "12px", color: "var(--dsw-alias-label-tertiary)" } },
             pvBusy ? ("正在为「" + candSummaryText() + "」自动拉取预览，稍候…") : (draft.mode === "link" && linkMeta && linkMeta.url === draft.url.trim() && !linkMeta.ok ? "链接读取需要权限或未能识别（按上方提示处理，识别通过后会自动显示预览）" : (curCand ? ("点击上方「刷新预览」或重新选择，立即拉取「" + candSummaryText() + "」的表与样本") : "在上方任选一栏选择文件、数据库或粘贴链接，预览会自动出现在这里")));
 
@@ -1145,10 +3066,11 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     );
   };
 
+  const formErrNotice = formErr ? React.createElement("div", { style: { marginBottom: "10px", padding: "8px 12px", borderRadius: "8px", fontSize: "12px", background: "rgba(239,68,68,0.08)", color: "#dc2626", display: "flex", alignItems: "center", gap: "8px" } }, React.createElement("span", { style: { flex: 1 } }, formErr), React.createElement("button", { type: "button", onClick: () => setFormErr(""), style: { border: 0, background: "transparent", color: "#dc2626", cursor: "pointer", fontSize: "14px" } }, "×")) : null;
   const settingsView = React.createElement("div", { className: "dv-panel-root", style: { padding: "22px 28px", width: "100%", maxWidth: "none", flex: "1 1 0%", minWidth: 0, height: "100%", overflowY: "auto", boxSizing: "border-box" } },
     React.createElement("div", { style: { maxWidth: "1060px", margin: "0 auto" } },
       React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "12px", marginBottom: "6px" } },
-        React.createElement("button", { type: "button", className: "dv-back-btn", style: { marginLeft: "-10px" }, onClick: () => { setShowSettings(false); setFormErr(""); } }, "← 返回数据源"),
+        React.createElement("button", { type: "button", className: "dv-back-btn", style: { marginLeft: "-10px" }, onClick: () => { setShowSettings(false); setTplSettingsOpen(false); setFormErr(""); } }, "← 返回数据源"),
         React.createElement("span", { style: { fontSize: "18px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "凭据与授权设置"),
         credBusy ? React.createElement("span", { style: { fontSize: "12px", color: "#3b82f6" } }, "⟳ 处理中…") : null,
         React.createElement("div", { style: { marginLeft: "auto", display: "flex", gap: "8px" } },
@@ -1156,6 +3078,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
           React.createElement(Btn, { variant: "outline", size: "sm", onClick: () => runCred({ action: "test-all" }) }, "测试当前选中凭据"),
         ),
       ),
+      formErrNotice,
       React.createElement("div", { style: { ...small, fontSize: "12px", marginBottom: "14px" } }, "管理飞书 AppID / App Secret 与 Google 表格读取凭据；自动识别环境中已有的配置供一键选用，也可手动保存或指定文件。"),
 
       // 读取链路说明卡
@@ -1174,7 +3097,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
           React.createElement("span", { style: { fontSize: "14.5px", fontWeight: 600 } }, "飞书凭据"),
           React.createElement("span", { style: small }, cs ? ("候选 " + cs.feishu.options.length + " 个 · 点选即切换当前生效 AppID") : "正在扫描…"),
           React.createElement("div", { style: { marginLeft: "auto", display: "flex", gap: "8px", flexWrap: "wrap" } },
-            React.createElement(Btn, { variant: "outline", size: "sm", onClick: () => updCf({ showFManual: !cf.showFManual }) }, cf.showFManual ? "收起手动填写" : "＋ 手动填 AppID / Secret"),
+            React.createElement(Btn, { variant: "outline", size: "sm", onClick: () => updCf({ showFManual: !cf.showFManual }) }, cf.showFManual ? "收起手动填写" : "+ 手动填 AppID / Secret"),
             React.createElement(Btn, { variant: "outline", size: "sm", onClick: () => updCf({ impOpen: true, impPlatform: "feishu" }) }, "从文件导入 / 引用"),
           ),
         ),
@@ -1288,8 +3211,178 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
           React.createElement("span", { style: small }, "原文永不写入 index.json 快照，只下发脱敏摘要"),
         ),
       ) : React.createElement("div", { style: { textAlign: "center" } },
-        React.createElement("button", { type: "button", className: "dv-link-btn", onClick: () => updCf({ impOpen: true }) }, "＋ 或从你的固定文件路径导入 / 引用凭据文件（支持指定键名提取）")),
+        React.createElement("button", { type: "button", className: "dv-link-btn", onClick: () => updCf({ impOpen: true }) }, "+ 或从你的固定文件路径导入 / 引用凭据文件（支持指定键名提取）")),
     ),
+  );
+
+  const runPresetSave = async (nextArr, msg) => {
+    if (tagEditBusy || !writer || !writer.saveTagPresets) return false;
+    setTagEditBusy(true);
+    try {
+      await writer.saveTagPresets(nextArr);
+      scheduleIndexRefresh([200, 700, 1500]);
+      setTagSettingsNotice({ ok: true, text: msg || "预设标签已保存" });
+      return true;
+    } catch (e) {
+      setTagSettingsNotice({ ok: false, text: String((e && e.message) || e) });
+      return false;
+    } finally { setTagEditBusy(false); }
+  };
+  const runTagConfigCmd = async (cmd, doneMsg) => {
+    if (tagEditBusy || !writer || !writer.sourceConfigAction) return false;
+    setTagEditBusy(true);
+    try {
+      const reqNonce = await writer.sourceConfigAction(cmd);
+      const startAt = Date.now() - 100;
+      for (let i = 0; i < 25; i++) {
+        await new Promise((r) => setTimeout(r, 300));
+        const idx = await loadIndex(ctx).catch(() => null);
+        if (idx) {
+          setIndex((prev) => (prev && prev.generatedAt === idx.generatedAt ? prev : idx));
+          const n = idx.sourceActionNotice;
+          if (n && n.action === cmd.action && (n.nonce ? n.nonce === reqNonce : Date.parse(n.at || "") >= startAt)) {
+            setTagSettingsNotice(n.ok ? { ok: true, text: n.message || doneMsg || "已保存" } : { ok: false, text: n.message || "操作失败" });
+            scheduleIndexRefresh([400, 1200]);
+            return !!n.ok;
+          }
+        }
+      }
+      setTagSettingsNotice({ ok: true, text: doneMsg || "已提交保存" });
+      scheduleIndexRefresh([500, 1500]);
+      return false;
+    } catch (e) {
+      setTagSettingsNotice({ ok: false, text: String((e && e.message) || e) });
+      return false;
+    } finally { setTagEditBusy(false); }
+  };
+  const tagSettingsCardStyle = { background: "#fff", border: "1px solid rgba(15,23,42,0.09)", borderRadius: "12px", padding: "16px 18px", marginBottom: "14px" };
+  const tagPillInputStyle = { height: "30px", padding: "0 10px", borderRadius: "8px", border: "1px solid rgba(15,23,42,0.16)", fontSize: "12.5px", outline: "none", boxSizing: "border-box" };
+  const tagSettingsView = React.createElement("div", { style: { padding: "16px 22px 24px" } },
+    React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "10px", marginBottom: "14px", minHeight: "24px" } },
+      React.createElement("span", { style: { fontSize: "13px", color: "var(--dsw-alias-label-secondary, #64748b)" } }, "在这里修改预设候选标签，以及每个已接入数据源身上的标签。"),
+      tagEditBusy ? React.createElement("span", { style: { fontSize: "12px", color: "#3b82f6" } }, "保存中…") : null,
+      tagSettingsNotice ? React.createElement("span", { style: { fontSize: "12.5px", fontWeight: 500, color: tagSettingsNotice.ok ? "#16a34a" : "#dc2626" } }, (tagSettingsNotice.ok ? "✓ " : "✕ ") + tagSettingsNotice.text) : null
+    ),
+    // 卡片 1：预设标签库
+    React.createElement("div", { style: tagSettingsCardStyle },
+      React.createElement("div", { style: { fontSize: "14px", fontWeight: 600, color: "#0f172a", marginBottom: "6px" } }, "预设标签库（添加数据源时的快捷标签）"),
+      React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "12px" } }, "只改变添加页的候选胶囊选项，不会自动改动已保存数据源身上的标签。点击标签右侧 × 可从预设中删除。"),
+      React.createElement("div", { style: { display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center", marginBottom: "14px" } },
+        presetTags.length === 0 ? React.createElement("span", { style: small }, "当前预设为空，可在下方添加或恢复默认标签") : null,
+        presetTags.map((tg) => React.createElement("span", { key: tg, className: "dv-cap", style: { display: "inline-flex", alignItems: "center", gap: "5px", padding: "4px 8px 4px 12px" } },
+          React.createElement("span", null, tg),
+          React.createElement("button", {
+            type: "button", title: "从预设中删除「" + tg + "」", disabled: tagEditBusy,
+            onClick: () => { void runPresetSave(presetTags.filter((x) => x !== tg), "已从预设移除「" + tg + "」"); },
+            style: { border: "none", background: "transparent", color: "#94a3b8", cursor: "pointer", fontSize: "13px", padding: "0 2px", lineHeight: "16px" },
+          }, "×")
+        ))
+      ),
+      React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+        React.createElement("input", {
+          type: "text", value: presetInput, placeholder: "新增预设标签（多个用逗号分隔），回车添加",
+          onChange: (e) => setPresetInput(e.target.value),
+          onKeyDown: (e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              if (tagEditBusy) return;
+              const toks = cleanTagTokens(presetInput);
+              if (!toks.length) return;
+              const next = presetTags.slice();
+              for (const t of toks) if (next.indexOf(t) < 0 && next.length < 60) next.push(t);
+              setPresetInput("");
+              void runPresetSave(next, "已添加预设标签");
+            }
+          },
+          style: { ...tagPillInputStyle, width: "280px" },
+        }),
+        React.createElement(Btn, {
+          variant: "primary", size: "sm", disabled: tagEditBusy || !presetInput.trim(),
+          onClick: () => {
+            if (tagEditBusy) return;
+            const toks = cleanTagTokens(presetInput);
+            if (!toks.length) return;
+            const next = presetTags.slice();
+            for (const t of toks) if (next.indexOf(t) < 0 && next.length < 60) next.push(t);
+            setPresetInput("");
+            void runPresetSave(next, "已添加预设标签");
+          },
+        }, "添加"),
+        React.createElement(Btn, { variant: "outline", size: "sm", disabled: tagEditBusy, onClick: () => { setPresetInput(""); void runPresetSave(DEFAULT_PRESET_TAGS, "已恢复默认预设标签"); } }, "恢复默认标签")
+      )
+    ),
+    // 卡片 2：已接入数据源标签修改
+    React.createElement("div", { style: tagSettingsCardStyle },
+      React.createElement("div", { style: { fontSize: "14px", fontWeight: 600, color: "#0f172a", marginBottom: "6px" } }, "修改已接入数据源的标签"),
+      React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "12px" } }, "直接增删每个数据源当前身上的标签（即时保存生效，不影响数据源连接与密码配置）。点击标签上的 × 删除，点 + 输入回车添加。"),
+      React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "8px" } },
+        (Array.isArray(sources) ? sources : []).map((s) => {
+          const curTags = Array.isArray(s.tags) ? s.tags : [];
+          const inputOpen = Object.prototype.hasOwnProperty.call(srcTagAddInputs, s.id);
+          const val = inputOpen ? srcTagAddInputs[s.id] : "";
+          const setVal = (v) => setSrcTagAddInputs((prev) => Object.assign({}, prev, { [s.id]: v }));
+          const closeInput = () => setSrcTagAddInputs((prev) => { const n = Object.assign({}, prev); delete n[s.id]; return n; });
+          const addTokens = (raw) => {
+            const toks = cleanTagTokens(raw);
+            if (toks.length) {
+              const next = curTags.slice();
+              for (const t of toks) if (next.indexOf(t) < 0 && next.length < 20) next.push(t);
+              void runTagConfigCmd({ action: "update_source_tags", sourceId: s.id, tags: next }, "已给「" + (s.name || s.id) + "」添加标签");
+            }
+          };
+          return React.createElement("div", { key: s.id, style: { display: "flex", alignItems: "center", gap: "12px", padding: "8px 10px", borderRadius: "8px", background: "#f8fafc", flexWrap: "wrap" } },
+            React.createElement("div", { style: { width: "220px", minWidth: "160px", flexShrink: 0 } },
+              React.createElement("div", { className: "dv-ellipsis", style: { fontSize: "12.5px", fontWeight: 600, color: "#1e293b" }, title: s.name || s.id }, s.name || s.id),
+              React.createElement("div", { style: { ...small, fontSize: "11px" } }, s.kind + " · 当前 " + curTags.length + " 个标签")
+            ),
+            React.createElement("div", { style: { flex: 1, minWidth: 200, display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" } },
+              curTags.length === 0 ? React.createElement("span", { style: { ...small, fontSize: "11.5px" } }, "暂无标签") : null,
+              curTags.map((tg) => React.createElement("span", { key: tg, className: "dv-cap dv-cap-on", style: { display: "inline-flex", alignItems: "center", gap: "4px", padding: "3px 7px 3px 10px", fontSize: "11.5px" } },
+                React.createElement("span", null, tg),
+                React.createElement("button", {
+                  type: "button", title: "从该数据源移除标签「" + tg + "」", disabled: tagEditBusy,
+                  onClick: () => { void runTagConfigCmd({ action: "update_source_tags", sourceId: s.id, tags: curTags.filter((x) => x !== tg) }, "已移除标签「" + tg + "」"); },
+                  style: { border: "none", background: "transparent", color: "#64748b", cursor: "pointer", fontSize: "12px", padding: "0 2px", lineHeight: "14px" },
+                }, "×")
+              )),
+              !inputOpen
+                ? React.createElement("button", { type: "button", disabled: tagEditBusy, title: "给该数据源添加标签", onClick: () => setVal(""), style: { padding: "3px 9px", borderRadius: "999px", border: "1px dashed #93c5fd", background: "#fff", color: "#2563eb", fontSize: "11.5px", cursor: "pointer" } }, "+")
+                : React.createElement("input", {
+                    autoFocus: true, type: "text", value: val, placeholder: "输入标签回车",
+                    onChange: (e) => setVal(e.target.value),
+                    onKeyDown: (e) => {
+                      if (e.key === "Enter") { e.preventDefault(); if (tagEditBusy) return; addTokens(val); setVal(""); }
+                      else if (e.key === "Escape") { e.preventDefault(); closeInput(); }
+                    },
+                    onBlur: () => { if (tagEditBusy) return; if (val.trim()) addTokens(val); closeInput(); },
+                    style: { ...tagPillInputStyle, width: "130px", height: "26px", borderRadius: "999px", fontSize: "11.5px" },
+                  })
+            )
+          );
+        })
+      )
+    ),
+    // 卡片 3：批量重命名标签
+    React.createElement("div", { style: tagSettingsCardStyle },
+      React.createElement("div", { style: { fontSize: "14px", fontWeight: 600, color: "#0f172a", marginBottom: "6px" } }, "批量重命名标签（应用于所有已接入数据源）"),
+      React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "10px" } }, "例如把旧标签「零售」统一改名为「电商零售」。「新标签」留空则表示从所有数据源上移除这个旧标签。"),
+      React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+        React.createElement("input", { type: "text", value: tagRenameFrom, placeholder: "原标签名称", onChange: (e) => setTagRenameFrom(e.target.value), style: { ...tagPillInputStyle, width: "180px" } }),
+        React.createElement("span", { style: { color: "#64748b" } }, "→"),
+        React.createElement("input", { type: "text", value: tagRenameTo, placeholder: "新标签（留空=移除）", onChange: (e) => setTagRenameTo(e.target.value), style: { ...tagPillInputStyle, width: "200px" } }),
+        React.createElement(Btn, {
+          variant: "primary", size: "sm", disabled: tagEditBusy || !tagRenameFrom.trim(),
+          onClick: () => {
+            const f = tagRenameFrom.trim();
+            const t = tagRenameTo.trim();
+            if (!f || f === t || tagEditBusy) return;
+            if (!t && typeof window !== "undefined" && !window.confirm("未填写新标签名：将从所有使用「" + f + "」的数据源上批量移除此标签，确认继续吗？")) return;
+            const p = runTagConfigCmd({ action: "rename_source_tag", from: f, to: t }, "已批量更新标签");
+            if (p && typeof p.then === "function") p.then((ok) => { if (ok) { setTagRenameFrom(""); setTagRenameTo(""); } }).catch(() => {});
+          },
+        }, "应用到所有数据源")
+      )
+    )
   );
 
   if (showSettings) return settingsView;
@@ -1353,7 +3446,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     ),
     React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "3px" } },
       React.createElement("span", { style: { ...small, fontSize: "11px" } }, "BQ 账号（Google 身份）"),
-      React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", padding: 0 }, onClick: addBqAccount }, "＋ 新增 BQ 账号")),
+      React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11px", padding: 0 }, onClick: addBqAccount }, "+ 新增 BQ 账号")),
     React.createElement(BqSelect, { value: curBqOpt, placeholder: "选择 BQ 账号", options: bqAccOptions, mb: "2px", onChange: (v) => pickBqOpt(v) }),
     bqStatusView,
     React.createElement("div", { style: { ...small, fontSize: "11px", marginBottom: "3px" } }, "项目（点 ▼ 选择，也可手输项目 ID）"),
@@ -1370,14 +3463,33 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     }),
     React.createElement("div", { style: { ...small, fontSize: "10.5px", lineHeight: 1.5, color: "var(--dsw-alias-label-tertiary)" } }, "选好项目和数据集后自动预览表；在下方预览列表可勾选只同步其中部分表。"),
   );
+  const settingsModalNode = tplSettingsOpen ? React.createElement("div", { style: { position: "fixed", inset: 0, zIndex: 10040, background: "rgba(15,23,42,0.36)", display: "flex", alignItems: "center", justifyContent: "center" }, onClick: () => setTplSettingsOpen(false) },
+            React.createElement("div", { style: { width: "880px", maxWidth: "95vw", height: "84vh", maxHeight: "88vh", background: "#fff", borderRadius: "16px", boxShadow: "0 24px 64px rgba(15,23,42,0.24)", display: "flex", flexDirection: "column", overflow: "hidden" }, onClick: (e) => e.stopPropagation() },
+              React.createElement("div", { style: { padding: "16px 24px 0", borderBottom: "1px solid rgba(15,23,42,0.08)", display: "flex", alignItems: "center", gap: "20px" } },
+                React.createElement("span", { style: { fontSize: "16px", fontWeight: 600, color: "#0f172a", marginRight: "10px" } }, "设置"),
+                [["cred", "凭据设置"], ["tpl", "提问模板"], ["tags", "业务标签"]].map(([k, label]) => React.createElement("button", {
+                  key: k, type: "button", onClick: () => setSettingsTab(k),
+                  style: { height: "38px", padding: "0 8px", border: 0, borderBottom: "2px solid " + (settingsTab === k ? "#2563eb" : "transparent"), background: "transparent", color: settingsTab === k ? "#2563eb" : "#64748b", fontSize: "13px", fontWeight: settingsTab === k ? 600 : 500, cursor: "pointer" },
+                }, label)),
+                React.createElement("button", { type: "button", onClick: () => setTplSettingsOpen(false), style: { marginLeft: "auto", border: 0, background: "transparent", fontSize: "22px", color: "#94a3b8", cursor: "pointer" } }, "×"),
+              ),
+              React.createElement("div", { style: { flex: 1, overflowY: "auto", minHeight: 0 } },
+                settingsTab === "cred"
+                  ? React.createElement("div", { style: { padding: "4px 6px" } }, settingsView)
+                  : settingsTab === "tpl"
+                    ? React.createElement(QueryTemplateSettingsModal, { inline: true, open: settingsTab === "tpl" && tplSettingsOpen, initialConfig: activeTplConfig, onClose: () => setTplSettingsOpen(false), onSave: saveTplConfig })
+                    : tagSettingsView,
+              ),
+            ),
+          ) : null;
   if (showForm) {
     return React.createElement("div", { className: "dv-panel-root", style: { padding: "20px 26px", width: "100%", maxWidth: "none", flex: "1 1 0%", minWidth: 0, height: "100%", overflowY: "auto", boxSizing: "border-box" } },
       nativeDirDialog,
       React.createElement("div", { style: { maxWidth: "1420px", margin: "0 auto" } },
         React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "12px", marginBottom: "14px" } },
-          React.createElement("button", { type: "button", className: "dv-back-btn", style: { marginLeft: "-10px" }, onClick: () => { setShowForm(false); setFormErr(""); } }, "← 返回数据源"),
+          React.createElement("button", { type: "button", className: "dv-back-btn", style: { marginLeft: "-10px" }, onClick: () => { submitSeqRef.current++; setSaveState("idle"); setShowForm(false); setFormErr(""); } }, "← 返回数据源"),
           React.createElement("span", { style: { fontSize: "17px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)" } }, "添加数据源"),
-          React.createElement("span", { style: { ...small, fontSize: "12px" } }, "四种方式并列（本地文件 / 数据库（本地或服务器） / 在线表格 / BigQuery），在任意一栏操作即选中"),
+          React.createElement("span", { style: { ...small, fontSize: "12px" } }, "任选一种方式填写，下方自动预览"),
         ),
         React.createElement("div", { className: "dv-add-cols" }, addColLocal, addColDb, addColLink, addColBq),
         // 公共设置横排带
@@ -1393,12 +3505,41 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                 [["personal", "个人（仅自己）"], ["shared", "公共（共享）"]].map(([v, label]) => React.createElement(PillC, { key: v, active: draft.visibility === v, onClick: () => setDraft((prev) => ({ ...prev, visibility: v })) }, label))),
             ),
             React.createElement("div", null,
-              React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "5px" } }, "业务标签（可选）"),
+              React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "5px" } },
+                React.createElement("span", { style: { ...small, fontSize: "11.5px" } }, "业务标签（可选）"),
+                React.createElement("button", { type: "button", className: "dv-link-btn", title: "修改预设标签、管理各数据源标签", onClick: () => { setSettingsTab("tags"); setTplSettingsOpen(true); }, style: { fontSize: "11px", padding: 0 } }, "管理标签")
+              ),
               React.createElement("div", { style: { display: "flex", gap: "5px", flexWrap: "wrap", alignItems: "center" } },
-                allTagChips.slice(0, 10).map((tag) => React.createElement(PillC, {
+                allTagChips.map((tag) => React.createElement(PillC, {
                   key: tag, active: selectedTags.includes(tag),
                   onClick: () => setDraft((prev) => { const cur = Array.isArray(prev.tags) ? prev.tags : []; return { ...prev, tags: cur.includes(tag) ? cur.filter((x) => x !== tag) : cur.concat([tag]) }; }),
-                }, tag))),
+                }, tag)),
+                !tagInputOpen
+                  ? React.createElement("button", { type: "button", title: "添加自定义标签（点击输入，回车确认；新增标签也会自动加入预设）", onClick: () => { setTagInputOpen(true); setTagInputText(""); }, style: { padding: "4px 11px", borderRadius: "999px", border: "1px dashed #93c5fd", background: "#fff", color: "#2563eb", fontSize: "12px", lineHeight: "18px", cursor: "pointer" } }, "+")
+                  : React.createElement("span", { style: { display: "inline-flex", alignItems: "center", gap: "3px" } },
+                      React.createElement("input", {
+                        autoFocus: true, type: "text", value: tagInputText,
+                        placeholder: "输入标签，回车确认",
+                        onChange: (e) => setTagInputText(e.target.value),
+                        onKeyDown: (e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            commitDraftTagTokens(tagInputText);
+                            setTagInputText(""); setTagInputOpen(false);
+                          } else if (e.key === "Escape") {
+                            e.preventDefault();
+                            setTagInputText(""); setTagInputOpen(false);
+                          }
+                        },
+                        onBlur: () => {
+                          if (tagInputText.trim()) commitDraftTagTokens(tagInputText);
+                          setTagInputText(""); setTagInputOpen(false);
+                        },
+                        style: { width: "150px", height: "28px", padding: "0 8px", borderRadius: "999px", border: "1px solid #93c5fd", fontSize: "12px", outline: "none", boxSizing: "border-box" },
+                      }),
+                      React.createElement("button", { type: "button", title: "完成", onMouseDown: (e) => e.preventDefault(), onClick: () => { if (tagInputText.trim()) commitDraftTagTokens(tagInputText); setTagInputText(""); setTagInputOpen(false); }, style: { border: "none", background: "transparent", color: "#64748b", cursor: "pointer", fontSize: "13px", padding: "0 2px" } }, "×")
+                    )
+              )
             ),
           ),
         ),
@@ -1423,6 +3564,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
           previewBody,
         ),
       ),
+      settingsModalNode,
     );
   }
 
@@ -1433,6 +3575,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       errIsLark ? ("已读到《" + (viewSrc.name || "") + "》的标题，还差读取表格内容的权限") : "暂时没能拉取到表"),
     React.createElement("div", { style: { fontSize: "12.5px", color: "var(--dsw-alias-label-secondary)", marginTop: "5px", lineHeight: 1.6 } },
       errIsLark ? "授权飞书个人身份（或给应用勾选表格权限）后，会把里面的所有 sheet / 数据表自动全部拉回来。" : probeErr.message),
+    probeErr && renderOptionalDepCard(probeErr.message, () => { if (writer && viewSrc) writer.profileAction({ action: "discover_source_tables", sourceId: viewSrc.id, silent: true }).then(() => scheduleIndexRefresh([1000, 2500])).catch(() => {}); }),
     gsAuthorizing && viewSrc && viewSrc.kind === "gws-sheet" ? React.createElement("div", { key: "gwsQrBlockProbe", style: { display: "flex", gap: "12px", alignItems: "center", marginTop: "12px", padding: "10px", borderRadius: "10px", background: "#fff" } }, renderQr(cs.oauthFlow.qrDataUrl), React.createElement("a", { className: "dv-primary-btn", href: cs.oauthFlow.verificationUrl, target: "_blank", rel: "noreferrer", style: { display: "inline-block", textDecoration: "none", fontSize: "12px", padding: "6px 12px" } }, "在浏览器中授权 Google Sheets")) : null,
     React.createElement("div", { style: { display: "flex", gap: "10px", alignItems: "center", marginTop: "12px", flexWrap: "wrap" } },
       viewSrc && viewSrc.kind === "gws-sheet" ? (!gsAuthorizing ? React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => startInlineGoogleAuth("") }, "一键授权 Google Sheets") : React.createElement("span", { style: { fontSize: "12px", color: "#3b82f6" } }, "正在等待 Google 授权完成…（二维码/链接见上方或已打开的浏览器页）")) : (!fsAuthorizing ? React.createElement(Btn, { variant: "primary", size: "sm", onClick: () => runFs("auth", (viewSrc.params && viewSrc.params.url) ? viewSrc.params.url : "") }, "一键授权飞书并自动拉表") : null),
@@ -1440,6 +3583,22 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
     )
   ) : null;
 
+  const makeQueryBtn = (label, onClickFn, titleTxt) => React.createElement("button", {
+    key: "qry-btn", type: "button", onClick: onClickFn, title: titleTxt || label,
+    style: { height: "30px", padding: "0 14px", borderRadius: "8px", border: "1px solid rgba(37,99,235,0.28)", background: "#eff6ff", color: "#1d4ed8", fontSize: "12.5px", fontWeight: 600, cursor: "pointer", whiteSpace: "nowrap", flexShrink: 0, display: "inline-flex", alignItems: "center", justifyContent: "center" },
+  }, label);
+  const makeOutlineToolBtn = (label, onClickFn, disabledFlag, titleTxt) => React.createElement("button", {
+    type: "button", onClick: onClickFn, disabled: !!disabledFlag, title: titleTxt || label,
+    style: { height: "30px", padding: "0 12px", borderRadius: "8px", border: "1px solid rgba(15,23,42,0.14)", background: "var(--dsw-alias-bg-layer-1, #fff)", color: "var(--dsw-alias-label-primary, #1e293b)", fontSize: "12.5px", fontWeight: 500, cursor: disabledFlag ? "default" : "pointer", opacity: disabledFlag ? 0.65 : 1, whiteSpace: "nowrap", flexShrink: 0 },
+  }, label);
+  const connTestNoticeNode = (testingSrc && viewSrc && testingSrc === viewSrc.id) ? null : (viewSrc && index && index.probeChecks && index.probeChecks[viewSrc.id] && (Date.now() - new Date(index.probeChecks[viewSrc.id].checkedAt || 0).getTime() < 20000))
+    ? React.createElement("div", { style: { marginBottom: "10px", padding: "8px 12px", borderRadius: "8px", fontSize: "12px", background: index.probeChecks[viewSrc.id].ok ? "rgba(34,197,94,0.08)" : "rgba(239,68,68,0.08)", color: "var(--dsw-alias-label-primary)" } },
+        (index.probeChecks[viewSrc.id].ok ? "✓ 测试连接通过：" : "✗ 测试连接未通过：") + index.probeChecks[viewSrc.id].detail,
+        (index.probeChecks[viewSrc.id].prereqs || []).filter((p) => !p.installed).map((p) => React.createElement("div", { key: p.name, style: { fontSize: "11px", marginTop: "3px", color: "var(--dsw-alias-label-secondary)" } }, "CLI 依赖 " + p.name + (p.installed ? "" : "（可选，未安装不影响直连使用）") + p.guide))
+      )
+    : null;
+  const makeTableRefreshBtn = (tableObj) => makeOutlineToolBtn(refreshingTbl ? "刷新中…" : "刷新字段", () => { if (tableObj) refreshOneTable(tableObj.sourceId, tableObj.tableId); }, refreshingTbl || !tableObj, "只刷新当前这张表「" + (tableObj ? (tableObj.displayName || tableObj.tableId) : "") + "」的字段结构与样本，不影响已生效的概述与规则");
+  const makeTableQueryBtn = (tableObj) => makeQueryBtn("查询数据", () => { if (tableObj) setQueryModalInfo({ sourceId: tableObj.sourceId, tableId: tableObj.tableId, sourceName: viewSrc ? (viewSrc.name || viewSrc.id) : tableObj.sourceId, label: tableObj.displayName || tableObj.tableId }); }, "打开查询弹窗（选择工作区与对话流程）");
   const detailPane = (() => {
     if (!wsTable) return null;
     const cols = cleanCols(wsTable.columns);
@@ -1450,55 +3609,98 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       for (const r of pv) if (r) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
       return keys;
     })();
+    const pendN = (wsTable.profile && Array.isArray(wsTable.profile.pending)) ? wsTable.profile.pending.length : 0;
+    // 固定在同一位置渲染 Tab 头：切换「数据预览 / 数据档案」时两个按钮坐标完全不变
+    const tabBar = React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "4px", height: "38px", borderBottom: "1px solid rgba(15,23,42,0.08)", marginBottom: "14px", flexShrink: 0 } },
+      [["data", "数据预览"], ["profile", "数据档案" + (pendN ? "（待批 " + pendN + "）" : "")]].map((pair) => {
+        const key = pair[0], label = pair[1];
+        const on = detailTab === key;
+        return React.createElement("button", {
+          key, type: "button", onClick: () => setDetailTab(key),
+          style: { height: "38px", padding: "0 14px", border: 0, borderBottom: "2px solid " + (on ? "#2563eb" : "transparent"), marginBottom: "-1px", background: "transparent", color: on ? "#2563eb" : "var(--dsw-alias-label-secondary, #64748b)", fontSize: "13px", fontWeight: on ? 600 : 500, cursor: "pointer", whiteSpace: "nowrap", flexShrink: 0 },
+        }, label);
+      }),
+    );
+    if (detailTab === "profile") {
+      return React.createElement("div", { style: { minWidth: 0 } },
+        tabBar,
+        React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", marginBottom: "10px", flexWrap: "wrap" } },
+          React.createElement("span", { style: { fontSize: "12px", color: "var(--dsw-alias-label-secondary, #64748b)" } }, "表档案 · " + (wsTable.displayName || wsTable.tableId)),
+          React.createElement("div", { style: { display: "inline-flex", alignItems: "center", gap: "8px", flexShrink: 0 } }, makeTableRefreshBtn(wsTable), makeTableQueryBtn(wsTable))
+        ),
+        React.createElement(DataProfileView, { profile: wsTable.profile || null, scope: "table", sourceId: wsTable.sourceId, tableId: wsTable.tableId, displayName: wsTable.displayName || wsTable.tableId, sourceName: viewSrc ? viewSrc.name : "", sampleColumns: cols.map((c) => c.name), busy: profileUiBusy, aiBusy: profileAiBusy, aiTag: profileAiTag, notice: index ? index.profileNotice : null, onAction: (cmd) => runProfileUiAction(Object.assign({}, cmd, { sourceId: wsTable.sourceId, tableId: wsTable.tableId })) }),
+      );
+    }
+    const schemaTrs = [];
+    for (const c of cols) {
+      const sampleTxt = (c.sample !== undefined && c.sample !== null) ? String(c.sample) : "";
+      schemaTrs.push(React.createElement("tr", { key: c.name },
+        React.createElement("td", { className: "dv-ellipsis", title: c.name, style: { fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis" } }, c.name),
+        React.createElement("td", { style: { overflow: "hidden", whiteSpace: "nowrap" } }, React.createElement(TagC, { tone: "neutral" }, c.type)),
+        React.createElement("td", { title: c.nullable ? "可空" : "非空", style: { textAlign: "center", paddingLeft: "4px", paddingRight: "4px", color: c.nullable ? "#16a34a" : "#94a3b8" } }, c.nullable ? "✓" : "—"),
+        React.createElement("td", { className: "dv-ellipsis", title: sampleTxt, style: { overflow: "hidden", textOverflow: "ellipsis", color: sampleTxt ? "var(--dsw-alias-label-secondary, #475569)" : "#cbd5e1" } }, sampleTxt || "—")
+      ));
+    }
+    const sampleThs = pvHeaders.map((h) => React.createElement("th", { key: h, title: h }, h));
+    const sampleTrs = [];
+    for (let ri = 0; ri < pv.length; ri++) {
+      const row = pv[ri];
+      const tds = [];
+      for (const h of pvHeaders) {
+        const v = row ? row[h] : undefined;
+        const isEmpty = v === undefined || v === null || v === "";
+        const txt = isEmpty ? "" : String(v);
+        tds.push(React.createElement("td", { key: h, title: txt, style: { maxWidth: "240px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, isEmpty ? React.createElement("span", { style: { color: "#94a3b8" } }, v === "" ? "∅" : "NULL") : txt));
+      }
+      sampleTrs.push(React.createElement("tr", { key: ri }, tds));
+    }
     return React.createElement("div", { style: { minWidth: 0 } },
-      React.createElement("div", { className: "dv-clean-card", style: { padding: "15px 18px", minWidth: 0 } },
+      tabBar,
+      React.createElement("div", { className: "dv-clean-card", style: { padding: "14px 18px 12px", minWidth: 0 } },
         React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px", flexWrap: "wrap" } },
-          React.createElement("span", { style: { fontSize: "14px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)" } }, wsTable.displayName || wsTable.tableId),
-          React.createElement("span", { style: small }, cols.length + " 个字段"),
+          React.createElement("span", { className: "dv-ellipsis", title: wsTable.displayName || wsTable.tableId, style: { fontSize: "14px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)", minWidth: 0, flex: "0 1 auto" } }, wsTable.displayName || wsTable.tableId),
+          (wsTable.displayName && wsTable.displayName !== wsTable.tableId) ? React.createElement("span", { className: "dv-ellipsis", title: "真实表标识：" + wsTable.tableId, style: { fontSize: "11.5px", color: "var(--dsw-alias-label-tertiary, #94a3b8)", fontFamily: "ui-monospace, Menlo, monospace", flexShrink: 1, minWidth: 0 } }, wsTable.tableId) : null,
+          React.createElement("span", { style: Object.assign({}, small, { flexShrink: 0, whiteSpace: "nowrap" }) }, cols.length + " 个字段"),
           (wsTable.tags || []).map((tg) => React.createElement(TagC, { key: tg, tone: "quiet" }, tg)),
-          React.createElement("div", { style: { marginLeft: "auto" } },
-            React.createElement(Btn, { variant: "outline", size: "sm", disabled: refreshingTbl, onClick: () => refreshOneTable(wsTable.sourceId, wsTable.tableId) }, refreshingTbl ? "刷新中…" : "↻ 刷新 schema")),
+          React.createElement("div", { style: { marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: "8px", flexShrink: 0 } }, makeTableRefreshBtn(wsTable), makeTableQueryBtn(wsTable))
         ),
         cols.length > 0
-          ? React.createElement("div", { style: { overflowX: "auto" } },
-              React.createElement("table", { className: "dv-schema-table dv-detail-schema", style: { tableLayout: "fixed" } },
+          ? React.createElement("div", { style: { overflowX: "auto", overflowY: "visible", width: "100%", maxWidth: "100%" } },
+              React.createElement("table", { className: "dv-schema-table dv-detail-schema", style: { tableLayout: "fixed", width: "100%", minWidth: "380px" } },
                 React.createElement("colgroup", null,
-                  React.createElement("col", { style: { width: "26%" } }),
-                  React.createElement("col", { style: { width: "16%" } }),
-                  React.createElement("col", { style: { width: "11%" } }),
-                  React.createElement("col", { style: { width: "47%" } })),
-                React.createElement("thead", null, React.createElement("tr", null, ["列名", "类型", "可空", "示例"].map((h) => React.createElement("th", { key: h }, h)))),
-                React.createElement("tbody", null, cols.map((c) => React.createElement("tr", { key: c.name },
-                  React.createElement("td", { className: "dv-ellipsis", title: c.name, style: { fontWeight: 500 } }, c.name),
-                  React.createElement("td", { className: "dv-ellipsis" }, React.createElement(TagC, { tone: "neutral" }, c.type)),
-                  React.createElement("td", { style: { color: "var(--dsw-alias-label-tertiary)" } }, c.nullable ? "✓" : "—"),
-                  React.createElement("td", { className: "dv-ellipsis", title: String(c.sample !== undefined && c.sample !== null ? c.sample : "") }, String(c.sample !== undefined && c.sample !== null ? c.sample : "")),
-                )))),
-          )
-          : React.createElement("div", { style: { ...small, padding: "8px 0" } }, "暂无字段信息，点右上角「刷新 schema」获取"),
-        React.createElement("div", { style: { marginTop: "16px", paddingTop: "14px", borderTop: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.07))" } },
-          React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "8px" } },
-            React.createElement("span", { style: { fontSize: "13px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "数据预览"),
-            React.createElement("span", { style: small }, pv.length ? ("前 " + pv.length + " 行真实样本") : "正在读取样本"),
-            viewSrc ? React.createElement("span", { style: { ...small, marginLeft: "auto" } }, "在输入框 @ 引用「" + (viewSrc.name || "") + "」可直接提问分析") : null,
-          ),
-          pv.length > 0 && pvHeaders.length > 0
-            ? React.createElement("div", { style: { overflowX: "auto", borderRadius: "8px", border: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.07))" } },
-                React.createElement("table", { className: "dv-preview-table" },
-                  React.createElement("thead", null, React.createElement("tr", null, pvHeaders.map((h) => React.createElement("th", { key: h, title: h }, h)))),
-                  React.createElement("tbody", null, pv.map((row, ri) => React.createElement("tr", { key: ri },
-                    pvHeaders.map((h) => {
-                      const v = row ? row[h] : undefined;
-                      const empty = v === undefined || v === null || v === "";
-                      return React.createElement("td", { key: h, title: empty ? "" : String(v) },
-                        empty ? React.createElement("span", { style: { color: "var(--dsw-alias-label-tertiary, #94a3b8)" } }, v === "" ? "" : "NULL") : String(v));
-                    }),
-                  ))),
-                )
-              )
-            : React.createElement("div", { style: { ...small, padding: "8px 0" } }, "样本数据拉取中，几秒后自动显示（或点上方「刷新 schema」重试）"),
-          React.createElement("div", { style: { ...small, fontSize: "11px", marginTop: "10px" } }, "最后探查：" + fmtTime(wsTable.probedAt)),
+                  React.createElement("col", { style: { width: "30%" } }),
+                  React.createElement("col", { style: { width: "20%" } }),
+                  React.createElement("col", { style: { width: "10%" } }),
+                  React.createElement("col", { style: { width: "40%" } })),
+                React.createElement("thead", null, React.createElement("tr", null,
+                  React.createElement("th", { key: "c0" }, "列名"),
+                  React.createElement("th", { key: "c1", style: { paddingLeft: "6px", paddingRight: "6px" } }, "类型"),
+                  React.createElement("th", { key: "c2", style: { textAlign: "center", paddingLeft: "2px", paddingRight: "2px" } }, "可空"),
+                  React.createElement("th", { key: "c3" }, "示例"))),
+                React.createElement("tbody", null, schemaTrs)))
+          : React.createElement("div", { style: Object.assign({}, small, { padding: "8px 0" }) }, "暂无字段信息，点右上角「刷新字段」获取")
+      ),
+      React.createElement("div", { className: "dv-clean-card", style: { marginTop: "14px", padding: "14px 18px 14px", minWidth: 0 } },
+        React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px", flexWrap: "wrap" } },
+          React.createElement("span", { style: { fontSize: "13px", fontWeight: 600, color: "var(--dsw-alias-label-primary, #0f172a)", whiteSpace: "nowrap", flexShrink: 0 } }, "样本数据"),
+          React.createElement("span", { style: Object.assign({}, small, { fontSize: "11.5px", whiteSpace: "nowrap", flexShrink: 0 }) }, pv.length ? ("前 " + pv.length + " 行真实样本") : (autoSampleBusyRef.current || (previewAskedRef.current.get(wsTable.sourceId + "::" + wsTable.tableId) > Date.now() - 8000) ? "加载中…" : "暂无样本")),
+          React.createElement("span", { style: Object.assign({}, small, { fontSize: "11px", marginLeft: "auto", whiteSpace: "nowrap", flexShrink: 0, color: "var(--dsw-alias-label-tertiary, #94a3b8)" }) }, "最后探查：" + fmtTime(wsTable.probedAt))
         ),
+        pv.length > 0 && pvHeaders.length > 0
+          ? React.createElement("div", { style: { overflowX: "auto", overflowY: "auto", maxHeight: "320px", borderRadius: "8px", border: "1px solid var(--dsw-alias-border-l1, rgba(15,23,42,0.07))" } },
+              React.createElement("table", { className: "dv-preview-table", style: { width: "max-content", minWidth: "100%" } },
+                React.createElement("thead", null, React.createElement("tr", null, sampleThs)),
+                React.createElement("tbody", null, sampleTrs)))
+          : (() => {
+              const pvKeyT = wsTable.sourceId + "::" + wsTable.tableId;
+              const triedAt = previewAskedRef.current.get(pvKeyT) || 0;
+              const isPulling = autoSampleBusyRef.current || (triedAt > 0 && Date.now() - triedAt < 8000);
+              if (isPulling) return React.createElement("div", { style: Object.assign({}, small, { fontSize: "11.5px", padding: "6px 0 2px", color: "var(--dsw-alias-label-tertiary, #94a3b8)" }) }, "正在从数据源读取前 5 行真实样本…");
+              return React.createElement("div", { style: Object.assign({}, small, { fontSize: "11.5px", padding: "4px 0 2px", color: "var(--dsw-alias-label-tertiary, #94a3b8)", display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }) },
+                React.createElement("span", null, triedAt > 0 ? "未读取到样本行（该表可能为空表，或数据源暂时不可达）" : "暂无样本预览"),
+                React.createElement("button", { type: "button", className: "dv-link-btn", style: { fontSize: "11.5px", color: "#2563eb", background: "transparent", border: 0, cursor: "pointer", padding: 0 }, disabled: refreshingTbl, onClick: () => { if (refreshingTbl) return; previewAskedRef.current.set(pvKeyT, Date.now()); setSampleFetchVer((v) => v + 1); void refreshOneTable(wsTable.sourceId, wsTable.tableId, false); } }, "重新拉取样本")
+              );
+            })()
       ),
     );
   })();
@@ -1518,7 +3720,13 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
       ),
       React.createElement("div", { style: { marginLeft: "auto", display: "flex", alignItems: "center", gap: "10px" } },
         saveState === "saved" ? React.createElement(TagC, { tone: "success" }, "已保存 ✓") : null,
-        React.createElement(Btn, { variant: "outline", size: "sm", onClick: () => { setShowSettings(true); setFormErr(""); } }, "⚙ 凭据设置"),
+        React.createElement(Btn, { variant: "outline", size: "sm", onClick: () => { if (writer && writer.notifyNeed) writer.notifyNeed(); setSettingsTab("cred"); setTplSettingsOpen(true); }, title: "设置（凭据设置 / 提问模板 / 业务标签）", style: { display: "inline-flex", alignItems: "center", gap: "6px" } },
+          React.createElement("svg", { width: "14", height: "14", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "1.9", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
+            React.createElement("circle", { cx: "12", cy: "12", r: "3" }),
+            React.createElement("path", { d: "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" }),
+          ),
+          "设置",
+        ),
       ),
     ),
 
@@ -1529,35 +3737,55 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
             React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "16px", justifyContent: "space-between", flexWrap: "wrap" } },
               React.createElement("div", null,
                 React.createElement("div", { style: { fontSize: "14px", fontWeight: 500, color: "var(--dsw-alias-label-primary)" } }, loaded ? "还没有数据源，从下面任意一种方式添加第一个" : "正在读取数据源…"),
-                React.createElement("div", { style: { ...small, marginTop: "5px" } }, "四种方式并列：本地文件夹 / 本地数据库 / 在线表格链接 / BigQuery，选好后自动预览再保存"),
+                React.createElement("div", { style: { ...small, marginTop: "5px" } }, "选择本地文件、数据库、表格链接或 BigQuery，自动预览后保存"),
               ),
-              React.createElement(Btn, { variant: "primary", onClick: () => { setShowForm(true); setFormErr(""); } }, "＋ 添加数据源"),
+              React.createElement(Btn, { variant: "primary", onClick: () => { if (writer && writer.notifyNeed) writer.notifyNeed(); setShowForm(true); setFormErr(""); } }, "+ 添加数据源"),
             ),
           )
-        : React.createElement("div", { className: "dv-browse-grid" },
-            React.createElement("div", { className: "dv-facet-col", style: { minWidth: 0 } },
+        : React.createElement("div", { ref: browseGridRef, className: "dv-browse-grid", style: { display: "flex", alignItems: "stretch", gap: 0, minWidth: 0, overflowX: browseLayout.tooNarrow ? "auto" : "visible" } },
+            browseLayout.showFacet ? React.createElement("div", { className: "dv-facet-col", style: { width: browseLayout.facet, flexShrink: 0, minWidth: 0 } },
               React.createElement("div", { style: { ...small, fontSize: "11.5px", marginBottom: "7px", paddingLeft: "2px" } }, "分组方式"),
               React.createElement("div", { className: "dv-track", style: { display: "flex", width: "100%" } },
                 [["vis", "归属"], ["kind", "类型"], ["tag", "标签"]].map(([k, label]) => React.createElement("button", {
                   key: k, type: "button", className: "dv-track-btn" + (groupMode === k ? " dv-track-on" : ""),
                   style: { flex: 1, padding: "4px 4px", fontSize: "12px" },
-                  onClick: () => { setGroupMode(k); setFacet("all"); },
+                  onClick: () => { setGroupMode(k); setFacet("all"); setFacetQ(""); },
                 }, label))),
-              React.createElement("div", { style: { ...small, fontSize: "11.5px", marginTop: "14px", marginBottom: "6px", paddingLeft: "2px" } }, "分类筛选"),
-              React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "2px" } },
-                facetDefs.map((d) => React.createElement("button", {
-                  key: d.key, type: "button",
-                  className: "dv-facet-item" + (activeFacet.key === d.key ? " dv-facet-item-on" : ""),
-                  onClick: () => { setFacet(d.key); setTbl(null); },
-                },
-                  React.createElement("span", { className: "dv-ellipsis", title: d.label }, d.label),
-                  React.createElement("span", { className: "dv-facet-count" }, d.count),
-                )),
+                            React.createElement('div', { style: { ...small, fontSize: '11.5px', marginTop: '12px', marginBottom: '5px', paddingLeft: '2px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
+                React.createElement('span', null, '分类筛选'),
+                (groupMode !== 'vis' && (facetQ || facetSort.by !== 'name' || facetSort.dir !== 'asc')) ? React.createElement('button', { type: 'button', className: 'dv-link-btn', style: { fontSize: '10.5px', padding: 0 }, onClick: () => { setFacetQ(''); setFacetSort({ by: 'name', dir: 'asc' }); try { localStorage.setItem('datavoice:facetSort:v1', JSON.stringify({ by: 'name', dir: 'asc' })); } catch { } } }, '重置') : null
               ),
-            ),
-            // 第 2 栏：源列表——「＋ 添加数据源」入口放在这里（源列表正上方，不用再跑到右上角）
-            React.createElement("div", { style: { minWidth: 0 } },
-              React.createElement("button", { type: "button", className: "dv-add-entry-btn", disabled: !writer, onClick: () => { setShowForm(true); setFormErr(""); if (dbCandidates.length === 0) uiLater(runDbScan, 150); } }, "＋ 添加数据源"),
+              (groupMode === 'kind' || groupMode === 'tag') ? React.createElement('div', { style: { marginBottom: '7px' } },
+                React.createElement('div', { style: { display: 'flex', gap: '5px', marginBottom: '5px' } },
+                  React.createElement('button', { type: 'button', title: facetSort.by === 'name' ? (facetSort.dir === 'asc' ? '当前按名称顺序（升序），点击切换倒序' : '当前按名称倒序（降序），点击切换顺序') : '按名称排序（点击选择名称顺序）', onClick: () => changeFacetSort('name'), style: { flex: 1, height: '25px', borderRadius: '6px', fontSize: '11px', cursor: 'pointer', border: facetSort.by === 'name' ? '1px solid #93c5fd' : '1px solid rgba(15,23,42,0.12)', background: facetSort.by === 'name' ? '#eff6ff' : '#fff', color: facetSort.by === 'name' ? '#2563eb' : '#64748b', fontWeight: facetSort.by === 'name' ? 600 : 400, padding: '0 4px' } }, facetSort.by === 'name' ? (facetSort.dir === 'asc' ? '名称 ↑' : '名称 ↓') : '名称'),
+                  React.createElement('button', { type: 'button', title: facetSort.by === 'count' ? (facetSort.dir === 'desc' ? '当前按数据量从多到少，点击切换从少到多' : '当前按数据量从少到多，点击切换从多到少') : '按数据量排序（点击切换升降序）', onClick: () => changeFacetSort('count'), style: { flex: 1, height: '25px', borderRadius: '6px', fontSize: '11px', cursor: 'pointer', border: facetSort.by === 'count' ? '1px solid #93c5fd' : '1px solid rgba(15,23,42,0.12)', background: facetSort.by === 'count' ? '#eff6ff' : '#fff', color: facetSort.by === 'count' ? '#2563eb' : '#64748b', fontWeight: facetSort.by === 'count' ? 600 : 400, padding: '0 4px' } }, facetSort.by === 'count' ? (facetSort.dir === 'desc' ? '数量 ↓' : '数量 ↑') : '数量')
+                ),
+                React.createElement('div', { style: { position: 'relative' } },
+                  React.createElement('input', { type: 'text', value: facetQ, placeholder: groupMode === 'tag' ? '搜索标签…' : '搜索类型…', onChange: (e) => setFacetQ(e.target.value), style: { width: '100%', height: '26px', boxSizing: 'border-box', padding: '0 20px 0 8px', borderRadius: '6px', border: '1px solid rgba(15,23,42,0.12)', fontSize: '11.5px', outline: 'none', background: 'var(--dsw-alias-bg-base, #fff)', color: 'var(--dsw-alias-label-primary)' } }),
+                  facetQ ? React.createElement('button', { type: 'button', title: '清空分类搜索', onClick: () => setFacetQ(''), style: { position: 'absolute', right: '4px', top: '3px', width: '18px', height: '20px', border: 0, background: 'transparent', color: '#94a3b8', cursor: 'pointer', fontSize: '12px', lineHeight: '20px', padding: 0 } }, '×') : null
+                )
+              ) : null,
+              React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+                pinnedFacet ? React.createElement('button', { key: pinnedFacet.key, type: 'button', className: 'dv-facet-item' + (activeFacet.key === pinnedFacet.key ? ' dv-facet-item-on' : ''), onClick: () => { setFacet(pinnedFacet.key); setTbl(null); } }, React.createElement('span', { className: 'dv-ellipsis', title: pinnedFacet.label }, pinnedFacet.label), React.createElement('span', { className: 'dv-facet-count' }, pinnedFacet.count)) : null,
+                (function () {
+                  const itemBtn = (d) => React.createElement('button', { key: d.key, type: 'button', className: 'dv-facet-item' + (activeFacet.key === d.key ? ' dv-facet-item-on' : ''), onClick: () => { setFacet(d.key); setTbl(null); } }, React.createElement('span', { className: 'dv-ellipsis', title: d.label }, d.label), React.createElement('span', { className: 'dv-facet-count' }, d.count));
+                  if (facetPanelView.mode === 'flat') return facetPanelView.items.length > 0 ? facetPanelView.items.map(itemBtn) : React.createElement('div', { style: { ...small, fontSize: '11.5px', padding: '8px 6px' } }, '没有匹配的类型');
+                  const out = [];
+                  for (const g of facetPanelView.groups) {
+                    const head = React.createElement('button', { key: 'h-' + g.key, type: 'button', onClick: () => toggleTagGroupCollapsed(g.key), title: (g.collapsed ? '展开分组「' : '折叠分组「') + g.label + '」', style: { display: 'flex', alignItems: 'center', gap: '3px', width: '100%', border: 0, background: 'transparent', padding: '6px 4px 3px', fontSize: '11.5px', fontWeight: 600, color: '#475569', cursor: 'pointer', textAlign: 'left' } }, React.createElement('span', { style: { fontSize: '10px', width: '12px', color: '#64748b', flexShrink: 0 } }, g.collapsed ? '▸' : '▾'), React.createElement('span', null, g.label), (g.collapsed && g.items.some((d) => d.key === activeFacet.key)) ? React.createElement('span', { title: '当前选中的标签在该折叠分组内', style: { width: '5px', height: '5px', borderRadius: '50%', background: '#3b82f6', marginLeft: '3px' } }) : null, React.createElement('span', { className: 'dv-facet-count', style: { marginLeft: 'auto' } }, g.items.length));
+                    const kids = g.collapsed ? [] : g.items.map(itemBtn);
+                    out.push(React.createElement('div', { key: g.key, style: { marginTop: '1px' } }, head, kids));
+                  }
+                  if (out.length === 0 && !facetPanelView.tailItem) out.push(React.createElement('div', { key: 'empty', style: { ...small, fontSize: '11.5px', padding: '8px 6px' } }, '没有匹配的标签'));
+                  if (facetPanelView.tailItem) out.push(itemBtn(facetPanelView.tailItem));
+                  return out;
+                })(),
+              ),
+            ) : null,
+            browseLayout.showFacet ? React.createElement(ColResizer, { currentWidth: browseLayout.facet, min: 128, max: browseLayout.maxes.facet, defaultWidth: 164, onChange: (v) => setColWField("facet", v) }) : null,
+            // 第 2 栏：源列表（宽度受 colW.src 控制，min 205 / max 360）
+            React.createElement("div", { style: { width: browseLayout.src, flexShrink: 0, minWidth: 0 } },
+              React.createElement("button", { type: "button", className: "dv-add-entry-btn", disabled: !writer, onClick: () => { if (writer && writer.notifyNeed) writer.notifyNeed(); setShowForm(true); setFormErr(""); if (dbCandidates.length === 0) uiLater(runDbScan, 150); } }, "+ 添加数据源"),
               React.createElement("div", { style: { position: "relative", marginTop: "8px", marginBottom: "8px" } },
                 React.createElement("input", {
                   className: "dv-in dv-search-in", value: query, placeholder: "搜索源 / 标签 / 表名…",
@@ -1565,7 +3793,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                 }),
                 query ? React.createElement("button", { type: "button", onClick: () => setQuery(""), style: { position: "absolute", right: "7px", top: "6px", width: "20px", height: "20px", border: 0, borderRadius: "50%", background: "rgba(100,116,139,0.15)", color: "var(--dsw-alias-label-secondary)", cursor: "pointer", fontSize: "12px", lineHeight: "20px", padding: 0 } }, "×") : null,
               ),
-              React.createElement("div", { className: "dv-facet-select-wrap" },
+              React.createElement("div", { className: "dv-facet-select-wrap", style: { display: browseLayout.showFacet ? "none" : "flex" } },
                 React.createElement("select", { className: "dv-facet-select", value: groupMode, onChange: (e) => { setGroupMode(e.target.value); setFacet("all"); } },
                   React.createElement("option", { value: "vis" }, "按归属"),
                   React.createElement("option", { value: "kind" }, "按类型"),
@@ -1577,7 +3805,8 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                 ? React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "6px" } }, filteredSources.map(SourceRow))
                 : React.createElement("div", { style: { ...small, padding: "14px 4px" } }, "没有匹配的源"),
             ),
-            React.createElement("div", { style: { minWidth: 0 } },
+            React.createElement(ColResizer, { currentWidth: browseLayout.src, min: 196, max: browseLayout.maxes.src, defaultWidth: 252, onChange: (v) => setColWField("src", v) }),
+            React.createElement("div", { style: { flex: 1, minWidth: 0 } },
               q ? React.createElement("div", null,
                   React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px" } },
                     React.createElement("span", { style: { fontSize: "14px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, "搜索「" + query + "」"),
@@ -1588,7 +3817,7 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                     ? React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: "6px" } },
                         matchedTablesAcross.slice(0, 30).map((x) => React.createElement("div", {
                           key: x.sourceId + ":" + x.tableId, className: "dv-tbl-item",
-                          onClick: () => { setFacet("all"); setSrc(x.sourceId); setTbl(x.tableId); setQuery(""); },
+                          onClick: () => { setFacet("all"); setSrc(x.sourceId); setTbl(x.tableId); setViewSrcArchive(false); setDetailTab("data"); setQuery(""); },
                         },
                           React.createElement("span", { className: "dv-ellipsis", style: { flex: 1, fontSize: "13px", fontWeight: 500 } }, x.displayName || x.tableId),
                           React.createElement(TagC, { tone: "quiet" }, x.sourceName || x.sourceId),
@@ -1597,50 +3826,239 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
                     : React.createElement("div", { className: "dv-clean-card", style: { padding: "20px", textAlign: "center", fontSize: "12.5px", color: "var(--dsw-alias-label-tertiary)" } }, "没有找到匹配表名、源名或标签的表"),
                 )
                 : viewSrc ? React.createElement("div", { style: { minWidth: 0 } },
-                    React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "7px", marginBottom: "12px", flexWrap: "wrap" } },
-                      React.createElement("span", { style: { fontSize: "15px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, viewSrc.name || viewSrc.id),
-                      React.createElement(TagC, { tone: "neutral" }, kindShort(viewSrc.kind)),
-                      (viewSrc.tags || []).map((tg) => React.createElement(TagC, { key: tg, tone: "quiet" }, tg)),
-                      React.createElement("div", { style: { marginLeft: "auto" } },
-                        React.createElement(Btn, { variant: "ghost", size: "sm", disabled: testingSrc === viewSrc.id, onClick: () => testConnectionNow(viewSrc.id) }, testingSrc === viewSrc.id ? "测试中…" : "测试连接"),
-                        React.createElement(Btn, { variant: "ghost", size: "sm", disabled: scanningSrc, onClick: () => refreshSourceNow(viewSrc.id) }, scanningSrc ? "刷新中…" : "↻ 刷新表")),
-                    ),
-                    (index && index.probeChecks && index.probeChecks[viewSrc.id] && (testingSrc === viewSrc.id || Date.now() - new Date(index.probeChecks[viewSrc.id].checkedAt || 0).getTime() < 20000))
-                      ? React.createElement("div", { style: { marginBottom: "8px", padding: "8px 12px", borderRadius: "8px", fontSize: "12px", background: index.probeChecks[viewSrc.id].ok ? "rgba(34,197,94,0.08)" : "rgba(239,68,68,0.08)", color: "var(--dsw-alias-label-primary)" } },
-                          (index.probeChecks[viewSrc.id].ok ? "✓ 测试连接通过：" : "✗ 测试连接未通过：") + index.probeChecks[viewSrc.id].detail,
-                          (index.probeChecks[viewSrc.id].prereqs || []).filter((p) => !p.installed).map((p) => React.createElement("div", { key: p.name, style: { fontSize: "11px", marginTop: "3px", color: "var(--dsw-alias-label-secondary)" } }, "CLI 依赖 " + p.name + (p.optional ? "（可选，未安装不影响直连使用）" : "（未安装）") + "：" + p.guide)),
-                        )
-                      : null,
-                    probeErrCard
-                      ? probeErrCard
-                      : wsTables.length > 0
-                        ? React.createElement("div", { className: "dv-ws-split" },
-                            React.createElement("div", { className: "dv-ws-tables", style: { maxHeight: "calc(100vh - 220px)", overflowY: "auto" } },
-                              React.createElement("div", { style: { ...small, fontSize: "11px", padding: "4px 8px 8px" } }, "共 " + wsTables.length + " 张表"),
-                              wsTables.map((x) => {
-                                const on = wsTable && wsTable.tableId === x.tableId;
-                                const colN = cleanCols(x.columns).length || (x.columns ? x.columns.length : 0);
+                                         React.createElement("div", { className: "dv-ws-split", style: { display: "flex", alignItems: "stretch", gap: 0, minWidth: 0 } },
+                            (() => {
+                              const disc = (index && index.discoveredTables && index.discoveredTables[viewSrc.id]) || null;
+                              const exclRaw = (viewSrc.params && viewSrc.params.excludedTables) ? String(viewSrc.params.excludedTables) : "";
+                              let exclSet = new Set();
+                              try { const j = JSON.parse(exclRaw); if (Array.isArray(j)) exclSet = new Set(j.map(String)); } catch { }
+                              const localMap = new Map(wsTables.map((x) => [x.tableId, x]));
+                              const remoteRefs = (disc && Array.isArray(disc.tables)) ? disc.tables : [];
+                              // 主列表显示「当前已收录的表」（wsTables 中未排除的）+ 远端已发现的表，默认优先展示本地已收录表保持位置稳定
+                              const orderedIds = [];
+                              const seenId = new Set();
+                              for (const x of wsTables) { if (!exclSet.has(x.tableId) && !seenId.has(x.tableId)) { seenId.add(x.tableId); orderedIds.push(x.tableId); } }
+                              const srcTotal = remoteRefs.length;
+                              const mergedRows = orderedIds.map((tid) => {
+                                const local = localMap.get(tid);
+                                return {
+                                  tableId: tid,
+                                  displayName: (local && local.displayName) || tid.split(".").pop(),
+                                  columns: local ? local.columns : undefined,
+                                  profile: local ? local.profile : null,
+                                  synced: !!(local && Array.isArray(local.columns) && local.columns.length > 0),
+                                };
+                              });
+                              const syncedCount = mergedRows.filter((r) => r.synced).length;
+                              const spPending = (viewSrc.profile && Array.isArray(viewSrc.profile.pending)) ? viewSrc.profile.pending.length : 0;
+                              const spReady = viewSrc.profile && viewSrc.profile.overview_status === "ready";
+                              const errNotice = (index && index.profileNotice && index.profileNotice.ok === false && String(index.profileNotice.sourceId) === String(viewSrc.id)) ? index.profileNotice.message : "";
+
+                              // 新增表下拉面板内容（放在现有表最下方展开，绝不顶推现有表）
+                              const renderAddPanel = () => {
+                                const qStr = addTblQ.trim().toLowerCase();
+                                const allRefs = remoteRefs.filter((r) => !exclSet.has(r.tableId));
+                                const filtered = allRefs.filter((r) => !qStr || String(r.tableId).toLowerCase().includes(qStr) || String(r.displayName || "").toLowerCase().includes(qStr));
+                                const togglePick = (tid) => setAddTblPicked((prev) => prev.includes(tid) ? prev.filter((x) => x !== tid) : [...prev, tid]);
                                 return React.createElement("div", {
-                                  key: x.tableId, className: "dv-ws-tbl-row" + (on ? " dv-ws-tbl-row-on" : ""),
-                                  title: x.displayName || x.tableId,
-                                  onClick: () => setTbl(x.tableId),
+                                  className: "dv-pull-panel",
+                                  style: { position: "absolute", top: "44px", left: 0, right: 0, zIndex: 90, padding: "11px 12px", borderRadius: "11px", border: "1px solid rgba(15,23,42,0.1)", background: "#fff", boxShadow: "0 12px 32px rgba(15,23,42,0.16)" },
                                 },
-                                  React.createElement("span", { style: { color: "var(--dsw-alias-label-tertiary, #94a3b8)", display: "inline-flex", flexShrink: 0 } }, dvKindIcon("sheet", 14)),
-                                  React.createElement("span", { className: "dv-ellipsis", style: { flex: 1, minWidth: 0 } }, x.displayName || x.tableId),
-                                  colN ? React.createElement("span", { style: { fontSize: "11px", color: "var(--dsw-alias-label-tertiary, #94a3b8)", flexShrink: 0 } }, colN + " 列") : null,
+                                  React.createElement("div", { style: { fontSize: "11.5px", fontWeight: 600, color: "#1e3a8a", marginBottom: "8px", display: "flex", alignItems: "center" } },
+                                    "拉取更多已有的表",
+                                    React.createElement("button", { type: "button", onClick: () => setAddTblOpen(false), style: { marginLeft: "auto", border: 0, background: "transparent", color: "#94a3b8", fontSize: "13px", cursor: "pointer", padding: "0 2px" } }, "×"),
+                                  ),
+                                  // 方式 1：直接输入表名添加（最快最可靠）
+                                  React.createElement("input", {
+                                    type: "text", value: addTblNames, placeholder: "输入源里已有的表名（如 posts_raw_data），逗号分隔",
+                                    onChange: (e) => setAddTblNames(e.target.value),
+                                    style: { width: "100%", boxSizing: "border-box", height: "28px", border: "1px solid rgba(15,23,42,0.14)", borderRadius: "6px", padding: "0 8px", fontSize: "11px", background: "#fff", outline: "none", marginBottom: "6px" },
+                                  }),
+                                  React.createElement("button", {
+                                    type: "button", disabled: !addTblNames.trim() || addTblBusy, onClick: () => runAddByNames(viewSrc.id),
+                                    style: { width: "100%", height: "27px", borderRadius: "6px", border: 0, background: addTblNames.trim() ? "#3b82f6" : "#cbd5e1", color: "#fff", fontSize: "11.5px", fontWeight: 500, cursor: addTblNames.trim() ? "pointer" : "default", marginBottom: "10px" },
+                                  }, "拉取并同步到列表"),
+                                  // 方式 2：扫描源内表勾选
+                                  React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "6px", marginBottom: "6px", borderTop: "1px dashed rgba(15,23,42,0.1)", paddingTop: "8px" } },
+                                    React.createElement("span", { style: { fontSize: "11px", color: "#475569", flex: 1 } }, srcTotal ? ("源内共有 " + srcTotal + " 张表") : "拉取源内表清单"),
+                                    React.createElement("button", { type: "button", onClick: () => runDiscoverTables(viewSrc.id, true), style: { height: "22px", padding: "0 7px", borderRadius: "5px", border: "1px solid rgba(59,130,246,0.25)", background: "#fff", color: "#2563eb", fontSize: "10.5px", cursor: "pointer" } }, addTblBusy ? "扫描中…" : (srcTotal ? "重扫" : "扫描")),
+                                  ),
+                                  allRefs.length > 0 ? React.createElement("input", { type: "text", placeholder: "搜索表名…", value: addTblQ, onChange: (e) => setAddTblQ(e.target.value), style: { width: "100%", boxSizing: "border-box", height: "26px", border: "1px solid rgba(15,23,42,0.12)", borderRadius: "6px", padding: "0 7px", fontSize: "11px", background: "#fff", marginBottom: "5px", outline: "none" } }) : null,
+                                  allRefs.length > 0 ? React.createElement("div", { style: { maxHeight: "150px", overflowY: "auto", background: "#fff", borderRadius: "6px", border: "1px solid rgba(15,23,42,0.07)" } },
+                                    filtered.slice(0, 80).map((r) => {
+                                      const added = localMap.has(r.tableId) && !exclSet.has(r.tableId);
+                                      const picked = addTblPicked.includes(r.tableId);
+                                      return React.createElement("div", {
+                                        key: r.tableId, onClick: () => { if (!added) togglePick(r.tableId); },
+                                        style: { display: "flex", alignItems: "center", gap: "5px", padding: "5px 7px", fontSize: "11px", cursor: added ? "default" : "pointer", background: picked ? "#eff6ff" : "#fff", borderBottom: "1px solid rgba(15,23,42,0.04)" },
+                                      },
+                                        React.createElement("input", { type: "checkbox", checked: added || picked, disabled: added, onChange: () => togglePick(r.tableId), onClick: (e) => e.stopPropagation(), style: { margin: 0, flexShrink: 0 } }),
+                                        React.createElement("span", { className: "dv-ellipsis", style: { flex: 1, color: added ? "#94a3b8" : "#1e293b" }, title: r.tableId }, r.displayName || r.tableId),
+                                        added ? React.createElement("span", { style: { fontSize: "10px", color: "#16a34a" } }, "已添加") : null,
+                                      );
+                                    }),
+                                  ) : null,
+                                  errNotice ? React.createElement("div", { style: { fontSize: "10.5px", color: "#dc2626", lineHeight: 1.4, marginTop: "5px" } }, errNotice) : null,
+                                  allRefs.length > 0 ? React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "6px", marginTop: "6px" } },
+                                    
+                                    React.createElement("button", {
+                                      type: "button", disabled: !addTblPicked.length || addTblBusy, onClick: () => runAddSelectedTables(viewSrc.id),
+                                      style: { marginLeft: "auto", height: "24px", padding: "0 9px", borderRadius: "6px", border: 0, background: addTblPicked.length ? "#3b82f6" : "#cbd5e1", color: "#fff", fontSize: "11px", cursor: "pointer" },
+                                    }, addTblPicked.length ? ("添加所选 (" + addTblPicked.length + ")") : "添加所选"),
+                                  ) : null,
                                 );
-                              }),
+                              };
+
+                              // 外层包成 flex 列：置顶「数据源档案」卡 + 表列表卡，但保持宽度占 colW.tbl
+                              return React.createElement("div", { style: { width: browseLayout.tbl, boxSizing: "border-box", flexShrink: 0, display: "flex", flexDirection: "column", maxHeight: "calc(100vh - 220px)" } },
+                                // 数据源档案置顶入口（放在 3 张表的上方，点击右侧看源档案）
+                                React.createElement("div", {
+                                  onClick: () => { setViewSrcArchive(true); },
+                                  className: "dv-ws-src-prof-row" + (viewSrcArchive ? " dv-ws-tbl-row-on" : ""),
+                                  style: { display: "flex", alignItems: "center", gap: "7px", padding: "8px 10px", borderRadius: "9px", border: viewSrcArchive ? "1px solid #4f8cff" : "1px solid rgba(59,130,246,0.22)", background: viewSrcArchive ? "rgba(79,140,255,0.11)" : "rgba(59,130,246,0.05)", cursor: "pointer", marginBottom: "8px", flexShrink: 0 },
+                                },
+                                  React.createElement("span", { style: { color: "#3b82f6", display: "inline-flex", flexShrink: 0 } },
+                                    React.createElement("svg", { width: "15", height: "15", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "1.8", strokeLinecap: "round", strokeLinejoin: "round" },
+                                      React.createElement("path", { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }),
+                                      React.createElement("polyline", { points: "14 2 14 8 20 8" }),
+                                      React.createElement("line", { x1: "16", y1: "13", x2: "8", y2: "13" }),
+                                      React.createElement("line", { x1: "16", y1: "17", x2: "8", y2: "17" }),
+                                    )),
+                                  React.createElement("span", { style: { flex: 1, minWidth: 0, fontSize: "12.5px", fontWeight: 600, color: "#1e3a8a", whiteSpace: "nowrap" } }, "数据源档案"),
+                                  spPending ? React.createElement("span", { style: { fontSize: "10px", color: "#b45309", background: "rgba(245,158,11,0.15)", borderRadius: "5px", padding: "1px 5px", whiteSpace: "nowrap", flexShrink: 0 } }, "待批" + spPending) : null,
+                                  React.createElement("span", { style: { fontSize: "10px", color: spReady ? "#16a34a" : "#94a3b8", whiteSpace: "nowrap", flexShrink: 0 } }, spReady ? "已生效" : "草稿"),
+                                ),
+                                // 表列表卡片（现有表位置固定）
+                                React.createElement("div", { style: { position: "relative", flexShrink: 0 } },
+                                  React.createElement("button", {
+                                    type: "button",
+                                    className: "dv-add-entry-btn",
+                                    onClick: () => { const next = !addTblOpen; setAddTblOpen(next); setAddTblPicked([]); setAddTblQ(""); if (next) runDiscoverTables(viewSrc.id, false); },
+                                    title: viewSrc.kind === "local" ? "把文件夹中更多的文件信息拉取到列表（不在磁盘新建文件）" : "从数据源里把其他已有的表拉取到列表（不在数据库新建表）",
+                                    style: { marginBottom: "0" },
+                                  }, viewSrc.kind === "local" ? "+ 拉取更多文件" : "+ 拉取更多表"),
+                                  React.createElement("div", { style: { position: "relative", marginTop: "8px", marginBottom: "8px" } },
+                                    React.createElement("input", {
+                                      className: "dv-in dv-search-in", value: tableQ, placeholder: viewSrc.kind === "local" ? "搜索表名 / 文件名…" : "搜索表名…",
+                                      onChange: (e) => setTableQ(e.target.value),
+                                    }),
+                                    tableQ ? React.createElement("button", { type: "button", onClick: () => setTableQ(""), style: { position: "absolute", right: "7px", top: "6px", width: "20px", height: "20px", border: 0, borderRadius: "50%", background: "rgba(100,116,139,0.15)", color: "var(--dsw-alias-label-secondary)", cursor: "pointer", fontSize: "12px", lineHeight: "20px", padding: 0 } }, "×") : null,
+                                  ),
+                                  addTblOpen ? renderAddPanel() : null,
+                                ),
+                                React.createElement("div", { className: "dv-ws-tables", style: { maxHeight: "calc(100vh - 330px)", overflowY: "auto", flexShrink: 1 } },
+                                  React.createElement("div", { style: { padding: "4px 8px 8px", fontSize: "11.5px", color: "var(--dsw-alias-label-secondary, #64748b)", display: "flex", alignItems: "center", justifyContent: "space-between" } },
+                                    React.createElement("span", null, srcTotal > mergedRows.length ? ("已收录 " + mergedRows.length + " / 源内共 " + srcTotal + " 张") : ("共 " + mergedRows.length + " 张表")),
+                                    React.createElement("span", { style: { fontSize: "11px", color: "#16a34a" } }, "已同步 " + syncedCount),
+                                  ),
+                                  mergedRows.filter((x) => { const tq = tableQ.trim().toLowerCase(); return !tq || String(x.displayName).toLowerCase().includes(tq) || String(x.tableId).toLowerCase().includes(tq); }).map((x) => {
+                                    const on = !viewSrcArchive && wsTable && wsTable.tableId === x.tableId;
+                                    const colN = x.synced ? x.columns.length : 0;
+                                    const pendN = (x.profile && Array.isArray(x.profile.pending)) ? x.profile.pending.length : 0;
+                                    return React.createElement("div", {
+                                      key: x.tableId, className: "dv-ws-tbl-row" + (on ? " dv-ws-tbl-row-on" : ""),
+                                      title: x.tableId + (x.synced ? "（已同步，点击直接查看）" : "（未同步，点击同步这张表字段信息）"),
+                                      onClick: () => {
+                                        setTbl(x.tableId); setViewSrcArchive(false); setDetailTab("data");
+                                        if (!x.synced) ensureTableSyncedOnce(viewSrc.id, x.tableId, false);
+                                      },
+                                    },
+                                      React.createElement("span", { style: { color: "var(--dsw-alias-label-tertiary, #94a3b8)", display: "inline-flex", flexShrink: 0 } }, dvKindIcon("sheet", 14)),
+                                      React.createElement("span", { className: "dv-ellipsis", style: { flex: 1, minWidth: 0 } }, x.displayName),
+                                      pendN ? React.createElement("span", { style: { fontSize: "10px", color: "#b45309", background: "rgba(245,158,11,0.14)", borderRadius: "6px", padding: "1px 5px", marginRight: "4px", flexShrink: 0 } }, "待批" + pendN) : null,
+                                      rmTblConfirmId === x.tableId
+                                        ? [
+                                            React.createElement("div", { key: "m", style: { position: "fixed", inset: 0, zIndex: 500, background: "transparent" }, onClick: (e) => { e.stopPropagation(); setRmTblConfirmId(null); } }),
+                                            React.createElement("button", { key: "b", title: "点击确认从列表移除；点空白处取消", style: { position: "relative", zIndex: 501, height: "20px", padding: "0 6px", borderRadius: "5px", border: "1px solid #fecaca", background: "#fee2e2", color: "#dc2626", fontSize: "10.5px", fontWeight: 500, cursor: "pointer", whiteSpace: "nowrap", flexShrink: 0 }, onClick: (e) => { e.stopPropagation(); runRemoveTable(x.tableId); } }, "移除"),
+                                          ]
+                                        : x.synced
+                                          ? React.createElement("span", { style: { fontSize: "10.5px", color: "#16a34a", flexShrink: 0, whiteSpace: "nowrap", display: "inline-flex", alignItems: "center", gap: "3px" } },
+                                              React.createElement("span", { style: { width: "5px", height: "5px", borderRadius: "50%", background: "#22c55e" } }),
+                                              (colN ? colN + "列 · " : "") + "已同步")
+                                          : React.createElement("span", { style: { fontSize: "10.5px", color: "#94a3b8", flexShrink: 0, whiteSpace: "nowrap" } }, "未同步"),
+                                    );
+                                  }),
+                                  mergedRows.length === 0 ? React.createElement("div", { style: { padding: "14px 8px", fontSize: "11.5px", color: "#94a3b8", textAlign: "center" } }, "当前还没有已添加的表") : null,
+
+                                ),
+                              );
+                            })(),
+                            React.createElement(ColResizer, { currentWidth: browseLayout.tbl, min: 180, max: browseLayout.maxes.tbl, defaultWidth: 220, onChange: (v) => setColWField("tbl", v) }),
+                            React.createElement("div", { style: { flex: 1, minWidth: 0 } },
+                              formErrNotice,
+                              probeErrCard || null,
+                              viewSrcArchive
+                                ? (() => {
+                                    const srcTbls = ((index && index.tables) || []).filter((t) => t.sourceId === viewSrc.id);
+                                    const srcProf = (viewSrc && viewSrc.profile) || null;
+                                    const srcRulesN = srcProf && Array.isArray(srcProf.rules) ? srcProf.rules.length : 0;
+                                    // 单表数据源：源档案直接共用唯一那张表的数据档案，不重复维护第二套概述（源级已有补充可折叠展开管理，不丢历史数据）
+                                    if (srcTbls.length === 1) {
+                                      const one = srcTbls[0];
+                                      return React.createElement("div", null,
+                                        React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px", flexWrap: "wrap" } },
+                                          React.createElement("span", { style: { fontSize: "14px", fontWeight: 600, color: "#1e293b" } }, "数据源档案 · " + (viewSrc.name || viewSrc.id)),
+                                          React.createElement("span", { style: { fontSize: "11px", color: "#15803d", background: "rgba(34,197,94,0.1)", padding: "2px 8px", borderRadius: "10px", fontWeight: 500, whiteSpace: "nowrap" } }, "仅 1 张表 · 共用表档案"),
+                                          React.createElement("div", { style: { marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: "8px", flexShrink: 0 } }, makeOutlineToolBtn(testingSrc === viewSrc.id ? "测试中…" : "测试连接", () => testConnectionNow(viewSrc.id), testingSrc === viewSrc.id, "对整个数据源生效：测试连接账号与权限是否可用（不改动字段或规则）"), makeQueryBtn("查询数据", () => openSourceQuery(viewSrc), "打开查询弹窗（选择工作区与对话流程）"))),
+                                        connTestNoticeNode,
+                                        React.createElement("div", { style: { marginBottom: "14px", padding: "11px 14px", borderRadius: "10px", background: "#f0f9ff", border: "1px solid rgba(14,165,233,0.18)", fontSize: "12px", color: "#334155", lineHeight: 1.65, display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" } },
+                                          React.createElement("span", { style: { flex: 1, minWidth: "200px" } },
+                                            "本数据源当前仅有 1 张表（", React.createElement("strong", null, one.displayName || one.tableId), "），「这个源是什么、怎么用」与「这张表是什么、怎么用」完全等同。为避免重复维护，下面直接展示这张表的数据档案，查这个源时 AI 也会自动使用这份规则。",
+                                            srcRulesN > 0 ? React.createElement("span", { style: { color: "#0369a1", marginLeft: "4px" } }, "（另有源级补充规则 " + srcRulesN + " 条同时生效）") : null,
+                                          ),
+                                          srcProf || srcRulesN > 0 ? React.createElement("button", {
+                                            type: "button", onClick: () => setViewSrcExtraOpen(!viewSrcExtraOpen),
+                                            style: { border: 0, background: "transparent", color: "#2563eb", fontSize: "11.5px", cursor: "pointer", whiteSpace: "nowrap", fontWeight: 500 },
+                                          }, viewSrcExtraOpen ? "收起源级补充" : "源级补充说明") : null,
+                                        ),
+                                        viewSrcExtraOpen ? React.createElement("div", { style: { marginBottom: "16px", padding: "12px", borderRadius: "10px", background: "#f8fafc", border: "1px dashed rgba(15,23,42,0.12)" } },
+                                          React.createElement("div", { style: { fontSize: "11.5px", color: "#64748b", marginBottom: "8px" } }, "源级补充（可选）：只有当这 1 张表所在的库还有跨表通用要求时才需要在这里单独写；平时留空即可。"),
+                                          React.createElement(DataProfileView, { profile: srcProf, scope: "source", sourceId: viewSrc.id, tableId: undefined, sourceName: viewSrc.name, busy: profileUiBusy, aiBusy: profileAiBusy, aiTag: profileAiTag, notice: index ? index.profileNotice : null, onAction: (cmd) => runProfileUiAction(Object.assign({}, cmd, { sourceId: viewSrc.id, tableId: undefined })) }),
+                                        ) : null,
+                                        React.createElement(DataProfileView, { profile: one.profile || null, scope: "table", sourceId: viewSrc.id, tableId: one.tableId, displayName: one.displayName || one.tableId, sourceName: viewSrc.name, sampleColumns: (one.columns || []).map((c) => c.name || c), busy: profileUiBusy, aiBusy: profileAiBusy, aiTag: profileAiTag, notice: index ? index.profileNotice : null, onAction: (cmd) => runProfileUiAction(Object.assign({}, cmd, { sourceId: viewSrc.id, tableId: one.tableId })) }),
+                                      );
+                                    }
+                                    // 多表数据源：源档案只管库级定位与跨表规则；下方自动汇总各表一句话用途供找表导航（实时读表概述，绝不手抄第二份）
+                                    const navCard = React.createElement("details", { style: { background: "#fff", border: "1px solid rgba(15,23,42,0.08)", borderRadius: "12px", marginBottom: "14px", overflow: "hidden" } },
+                                      React.createElement("summary", { style: { padding: "10px 16px", display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap", background: "#fafcff", cursor: "pointer", listStyle: "none", userSelect: "none" } },
+                                        React.createElement("span", { style: { fontSize: "12.5px", fontWeight: 600, color: "#1e293b" } }, "库内各表用途速览（" + srcTbls.length + " 张表，点击展开）"),
+                                        React.createElement("span", { style: { fontSize: "11px", color: "#94a3b8", marginLeft: "auto" } }, "点表名直达表档案 ›"),
+                                      ),
+                                      React.createElement("div", { style: { padding: "6px 10px" } },
+                                        srcTbls.map((t) => {
+                                          const sum = (t.profile && t.profile.overview && t.profile.overview.summary) || "";
+                                          return React.createElement("button", {
+                                            type: "button", key: t.tableId,
+                                            onClick: () => { setTbl(t.tableId); setViewSrcArchive(false); setDetailTab("profile"); },
+                                            title: "点击进入「" + (t.displayName || t.tableId) + "」的数据档案",
+                                            style: { width: "100%", textAlign: "left", border: 0, background: "transparent", padding: "8px 8px", borderRadius: "8px", cursor: "pointer", display: "flex", alignItems: "flex-start", gap: "9px" },
+                                          },
+                                            React.createElement("span", { style: { marginTop: "2px", color: "#64748b", display: "inline-flex", flexShrink: 0 } }, dvKindIcon("sheet", 14)),
+                                            React.createElement("span", { style: { fontSize: "12.5px", fontWeight: 600, color: "#1d4ed8", minWidth: "110px", maxWidth: "180px", flexShrink: 0 }, className: "dv-ellipsis" }, t.displayName || t.tableId),
+                                            React.createElement("span", { style: { fontSize: "12px", color: sum ? "#475569" : "#94a3b8", flex: 1, lineHeight: 1.55 } }, sum || "尚未填写一句话用途（点击去补充）"),
+                                            React.createElement("span", { style: { color: "#cbd5e1", fontSize: "14px", lineHeight: 1.2 } }, "›"),
+                                          );
+                                        }),
+                                        srcTbls.length === 0 ? React.createElement("div", { style: { padding: "12px", fontSize: "12px", color: "#94a3b8", textAlign: "center" } }, "当前还没有已添加的表") : null,
+                                      ),
+                                    );
+                                    return React.createElement("div", null,
+                                      React.createElement("div", { style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "14px", flexWrap: "wrap" } },
+                                        React.createElement("span", { style: { fontSize: "14px", fontWeight: 600, color: "#1e293b" } }, "数据源档案 · " + (viewSrc.name || viewSrc.id)),
+                                        React.createElement("div", { style: { marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: "8px", flexShrink: 0 } }, makeOutlineToolBtn(testingSrc === viewSrc.id ? "测试中…" : "测试连接", () => testConnectionNow(viewSrc.id), testingSrc === viewSrc.id, "对整个数据源生效：测试连接账号与权限是否可用（不改动字段或规则）"), makeQueryBtn("查询数据", () => openSourceQuery(viewSrc), "打开查询弹窗（选择工作区与对话流程）"))),
+                                      connTestNoticeNode,
+                                      React.createElement(DataProfileView, { profile: srcProf, scope: "source", sourceId: viewSrc.id, tableId: undefined, sourceName: viewSrc.name, busy: profileUiBusy, aiBusy: profileAiBusy, aiTag: profileAiTag, notice: index ? index.profileNotice : null, overviewExtra: navCard, onAction: (cmd) => runProfileUiAction(Object.assign({}, cmd, { sourceId: viewSrc.id, tableId: undefined })) }),
+                                    );
+                                  })()
+                                : detailPane,
                             ),
-                            detailPane,
-                          )
-                        : React.createElement("div", { className: "dv-clean-card", style: { padding: "22px 20px", textAlign: "center", fontSize: "12.5px", color: "var(--dsw-alias-label-tertiary)" } },
-                            React.createElement("div", null, "暂未读到表（新接入的源后台会自动探测）"),
-                            React.createElement("div", { style: { marginTop: "8px" } }, React.createElement("button", { type: "button", className: "dv-link-btn", onClick: () => refreshSourceNow(viewSrc.id) }, "立即重新探测")),
                           ),
                   )
                   : null,
             ),
           ),
+          React.createElement(QuerySessionModal, { open: !!queryModalInfo, tableInfo: queryModalInfo, ctx, writer, dirBrowse: index ? index.workspaceDirBrowse : null, tplConfig: activeTplConfig, onOpenSettings: () => { setSettingsTab("tpl"); setTplSettingsOpen(true); }, onClose: () => setQueryModalInfo(null) }),
+          settingsModalNode,
   );
 }
 // ---- 原生 @ 引用源（宿主 ctx.inputTriggers.registerSource；复用 DSH 菜单与 chip 渲染）----
@@ -1778,7 +4196,6 @@ function createDataVoiceSource(ctx) {
 }
 
 function apply(ctx) {
-  try { window.__DV_APPLY__ = (window.__DV_APPLY__ || 0) + 1; } catch { }
   try {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), "data-voice: dictionaries");
 
@@ -1791,11 +4208,23 @@ function apply(ctx) {
     const style = document.createElement("style");
     style.textContent = [
       '.dv-panel-root{font-family:var(--dsw-font-family-text, inherit)}',
+      '.dv-panel-root textarea:focus,.dv-panel-root input:focus{border-color:rgba(59,130,246,0.6)!important;box-shadow:0 0 0 3px rgba(59,130,246,0.12)!important}',
+      '.dv-prompt-box:focus-within{border-color:rgba(59,130,246,0.5)!important;box-shadow:0 0 0 3px rgba(59,130,246,0.08)!important}',
+      '.dv-panel-root .dv-primary-btn,.dv-panel-root .dv-sub-btn{display:inline-flex;align-items:center;justify-content:center;line-height:1.2;box-sizing:border-box}',
+      '.dv-inline-btn{display:inline-flex!important;align-items:center!important;justify-content:center!important;line-height:1.2!important;box-sizing:border-box}',
+      '.dv-kind-select-btn{width:100%!important;box-sizing:border-box!important;display:flex!important;align-items:center!important;justify-content:space-between!important;line-height:1.2!important}',
+
+      '.dv-prompt-box textarea{box-shadow:none!important}',
+      '.dv-row-del-btn{opacity:0;transition:opacity .12s}',
+      '.dv-sub-input-row:hover .dv-row-del-btn{opacity:1}',
+      '.dv-src-qry-btn{display:none}',
+      '.dv-src-row:hover .dv-src-qry-btn{display:inline-block}',
+      '.dv-kind-opt:hover{background:#f1f5f9!important}',
+      '.dv-kind-opt:hover span{color:inherit}',
       '.dv-clean-card{background:var(--dsw-alias-bg-layer-1,#ffffff);border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.07));border-radius:14px;box-shadow:0 1px 2px rgba(15,23,42,0.02)}',
       '.dv-icon-tile{width:34px;height:34px;border-radius:9px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}',
       '.dv-ellipsis{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '.dv-icon-btn{width:22px;height:22px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-tertiary,#94a3b8);font-size:16px;line-height:20px;cursor:pointer;opacity:0;transition:opacity .15s,background .15s,color .15s}',
-      '.dv-src-card:hover .dv-icon-btn{opacity:0.75}',
       '.dv-icon-btn:hover{opacity:1!important;background:var(--dsw-alias-interactive-bg-hover,rgba(15,23,42,0.06));color:var(--dsw-alias-label-error,#ef4444)}',
       '.dv-tbl-item{display:flex;align-items:center;gap:9px;padding:9px 13px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.06));background:var(--dsw-alias-bg-layer-1,#ffffff);cursor:pointer;transition:background .14s,border-color .14s}',
       '.dv-tbl-item:hover{background:var(--dsw-alias-bg-layer-2,#f8fafc)}',
@@ -1857,11 +4286,17 @@ function apply(ctx) {
       '@media (max-width:1600px){.dv-add-cols{grid-template-columns:repeat(2,minmax(0,1fr))}}',
       '@media (max-width:960px){.dv-add-cols{grid-template-columns:1fr}.dv-form-band{grid-template-columns:1fr}}',
       '.dv-preview-scroll thead th{position:sticky;top:0;z-index:1;box-shadow:0 1px 0 rgba(15,23,42,0.06)}',
+      '.dv-pv-scroll-x{scrollbar-width:thin;scrollbar-color:rgba(100,116,139,0.4) rgba(148,163,184,0.1)}',
+      '.dv-pv-scroll-x::-webkit-scrollbar{height:8px;width:8px}',
+      '.dv-pv-scroll-x::-webkit-scrollbar-thumb{background:rgba(100,116,139,0.38);border-radius:4px}',
+      '.dv-pv-scroll-x::-webkit-scrollbar-thumb:hover{background:rgba(100,116,139,0.6)}',
+      '.dv-pv-scroll-x::-webkit-scrollbar-track{background:rgba(148,163,184,0.1)}',
       '.dv-cred-row{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,rgba(15,23,42,0.08));background:var(--dsw-alias-bg-base,#fff);cursor:pointer;transition:border-color .14s,background .14s}',
       '.dv-cred-row:hover{background:var(--dsw-alias-bg-layer-2,#f8fafc)}',
       '.dv-cred-row-on,.dv-cred-row-on:hover{border-color:#4f8cff;background:rgba(79,140,255,0.05)}',
       '.dv-bq-opt:hover{background:rgba(59,130,246,0.09)!important}',
       '.dv-bq-opt-on{background:rgba(59,130,246,0.07)}',
+      '@media (max-width: 1180px){.dv-cand-grid{grid-template-columns:1fr!important}}',
       '.dv-primary-btn{padding:7px 16px;border-radius:9px;border:0;background:#3b82f6;color:#ffffff;font:inherit;font-size:13px;font-weight:500;cursor:pointer;box-shadow:0 1px 2px rgba(59,130,246,0.25);transition:background .15s,opacity .15s;white-space:nowrap}',
       '.dv-primary-btn:hover{background:#2563eb}',
       '.dv-primary-btn:disabled{opacity:0.55;cursor:default}',
@@ -1881,11 +4316,8 @@ function apply(ctx) {
 
   // slots 注册统一带错误捕获：重复注册若抛错会静默回滚全部 slots（真机踩坑）。
   const safeSlots = (slotName, makeReg, component) => ctx.effect(() => {
-    try { window.__DV_SLOT_RUN__ = (window.__DV_SLOT_RUN__ || []).concat(slotName); } catch { }
     try {
-      const result = ctx.slots.inject(slotName, () => ctx.slots.register(makeReg(), component));
-      try { window.__DV_SLOT_INJ__ = (window.__DV_SLOT_INJ__ || []).concat(slotName + " ok"); } catch { }
-      return result;
+      return ctx.slots.inject(slotName, () => ctx.slots.register(makeReg(), component));
     } catch (error) {
       try { window.__DV_SLOT_ERR__ = (window.__DV_SLOT_ERR__ || []).concat(slotName + ": " + (error && error.message)); } catch { }
     }

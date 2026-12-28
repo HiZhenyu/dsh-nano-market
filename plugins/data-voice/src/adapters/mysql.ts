@@ -5,6 +5,7 @@ import type { ColumnSchema, SourceConfig, TableRef } from '../types.js';
 import { DataVoiceError } from '../types.js';
 import { mapColumnType } from '../sql-util.js';
 import type { DataAdapter } from './contract.js';
+import { loadOptionalSync } from '../optional-deps.js';
 
 const require = createRequire(import.meta.url);
 const MAX_ROWS = 2000;
@@ -21,11 +22,8 @@ function mysqlConnOf(cfg: SourceConfig): MysqlConnCfg {
 }
 
 function loadMysql2(): any {
-  try { return require('mysql2/promise'); } catch {
-    try { return createRequire(process.cwd() + '/package.json')('mysql2/promise'); } catch {
-      throw new DataVoiceError('mysql-driver-missing', 'MySQL 适配器需要 mysql2 驱动（插件目录执行 npm install mysql2）');
-    }
-  }
+  try { return require('mysql2/promise'); } catch { /* 常规路径未预装则尝试数说按需安装目录 */ }
+  return loadOptionalSync('mysql2');
 }
 
 function qPart(name: string, label: string): string {

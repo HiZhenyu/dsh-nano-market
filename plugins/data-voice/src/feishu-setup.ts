@@ -165,7 +165,7 @@ export function createFeishuSetup(deps: Deps) {
   };
 
   const configInit = async () => {
-    ++authGen;
+    const myGen = ++authGen;
     const bin = larkBin();
     if (!bin) { await check(); return; }
     await setState({ status: 'config-init', message: '正在为你创建并绑定飞书应用…', detail: '下方按钮/二维码打开后按提示确认即可，完成后自动进入登录授权' });
@@ -189,7 +189,7 @@ export function createFeishuSetup(deps: Deps) {
       child.on('close', () => { clearTimeout(timer); resolve(); });
       child.on('error', () => { clearTimeout(timer); resolve(); });
     });
-    if (authGen < 0) return;
+    if (myGen !== authGen) return;
     await check();
     if (state.status === 'need-user-auth') await runAuthFlow();
   };

@@ -1,6 +1,6 @@
 {
   "name": "@oh-summy/data-voice",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "icon": "./icon.svg",
   "private": false,
   "description": "数说 · 数据分析工作台：接入本地文件（CSV/Excel/Parquet）、SQLite/PG/MySQL/ClickHouse、飞书/Google 表格与 BigQuery，@数据源自动附数据快照与只读 SQL 分析。",
@@ -46,15 +46,15 @@
   },
   "dependencies": {
     "@deepseek-ai/cosmokit": "1.8.6",
-    "@deepseek-ai/schemastery": "3.18.5",
-    "hyparquet": "1.35.3",
-    "mysql2": "3.27.0",
-    "xlsx": "0.18.5"
+    "@deepseek-ai/schemastery": "3.18.5"
   },
   "devDependencies": {
     "@types/node": "^26.6.5",
     "tsdown": "^0.23.2",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "hyparquet": "1.35.3",
+    "mysql2": "3.27.0",
+    "xlsx": "0.18.5"
   },
   "files": [
     "README.md",

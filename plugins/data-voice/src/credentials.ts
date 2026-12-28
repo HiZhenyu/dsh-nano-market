@@ -17,7 +17,7 @@ export const GOOGLE_SCOPE_SHEETS = "https://www.googleapis.com/auth/spreadsheets
 export const GOOGLE_SCOPE_BQ = "https://www.googleapis.com/auth/bigquery.readonly";
 
 export function tokenScopeText(v: unknown): string { return typeof v === "string" ? v : (Array.isArray(v) ? v.join(" ") : ""); }
-export function scopeHasSheets(sc: string): boolean { return sc.includes("spreadsheets") || sc.includes("auth/drive"); }
+function scopeHasSheets(sc: string): boolean { return sc.includes("spreadsheets") || sc.includes("auth/drive"); }
 export function scopeHasBq(sc: string): boolean { return sc.includes("bigquery") || sc.includes("cloud-platform"); }
 
 const execFileP = promisify(execFile);
@@ -30,7 +30,7 @@ export function getHiddenCredDir(dataDir?: string): string {
   return path.join(dataDir || getCredentialsDataDir(), "credentials");
 }
 
-export async function ensureHiddenDir(dataDir?: string): Promise<string> {
+async function ensureHiddenDir(dataDir?: string): Promise<string> {
   const dir = getHiddenCredDir(dataDir);
   await mkdir(path.join(dir, "feishu"), { recursive: true, mode: 0o700 });
   await mkdir(path.join(dir, "google"), { recursive: true, mode: 0o700 });
@@ -315,7 +315,7 @@ export async function saveAuthSettings(dataDir: string | undefined, patch: Parti
 
 // ---------- 内存缓存与发现 ----------
 let cachedProfiles: { at: number; list: Array<Record<string, unknown>> } | null = null;
-export async function listLarkProfiles(force = false): Promise<Array<Record<string, unknown>>> {
+async function listLarkProfiles(force = false): Promise<Array<Record<string, unknown>>> {
   if (!force && cachedProfiles && Date.now() - cachedProfiles.at < 20000) return cachedProfiles.list;
   try {
     const { stdout } = await execFileP("lark-cli", ["profile", "list"], { timeout: 10000, maxBuffer: 4 * 1024 * 1024 });

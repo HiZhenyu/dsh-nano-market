@@ -1,13 +1,13 @@
 import { createRequire } from "node:module";
-import { chmod, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import crypto, { randomBytes, randomUUID } from "node:crypto";
 import os, { homedir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import fs, { accessSync, constants, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { execFile, spawn } from "node:child_process";
-import { accessSync, constants, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { promisify } from "node:util";
-import crypto from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import net from "node:net";
 import http from "node:http";
 // src/types.ts
@@ -124,66 +124,789 @@ function renderMarkdownTable(rows, colsHint) {
 		...rows.map((r) => "| " + cols.map((c) => mdCell(r[c])).join(" | ") + " |")
 	].join("\n");
 }
-/** 屏蔽 SQL 中的字符串字面量、双引号/反引号标识符、行注释 -- 与块注释（供只读关键字检测，避免字符串内容误报与注释隐藏绕过）。 */
-function maskSqlNonCode(sql) {
+/** 连接参数脱敏：剔除密码/密钥/token 等敏感键，用于快照、预览指纹与工具返回（唯一事实源） */
+/** 连接参数脱敏：只剔除真正的密码/密钥类字段（不误伤飞书 spreadsheetToken/appToken 等非敏感文档标识） */
+function sanitizeParamsForSnapshot(params = {}) {
+	const out = {};
+	for (const [k, v] of Object.entries(params || {})) {
+		if (/password|passwd|pwd|secret|access_token|refresh_token|auth_token|private_key|api_key|apikey|credential|^token$/i.test(k)) continue;
+		out[k] = String(v);
+	}
+	return out;
+}
+/**
+* 统一 SQL 词法扫描器（按方言区分注释与运算符）：
+* - # 仅在 MySQL（dialect === "mysql"）下视为行注释；PG 中 # 是合法的 JSON 路径/位运算运算符，绝不可当注释吞行！
+* - -- 注释：MySQL 要求 -- 后必须跟空白/控制符（--1 是减号减负一）；PG/SQLite/CH/BQ 标准 SQL 中 -- 无需空格。
+* - 未闭合字符串、美元引用或块注释、嵌套块注释直接抛 bad-sql（杜绝未闭合或方言差异吞掉后续写操作）。
+*/
+function lexSql(sql, opts = {}) {
+	const dialect = opts.dialect || "";
+	const isMySQL = dialect === "mysql";
+	const keepLength = !!opts.keepLength;
+	const doubleQuoteIsString = !!opts.doubleQuoteIsString;
 	let out = "";
 	let i = 0;
 	const n = sql.length;
+	const pushBlank = (ch) => {
+		out += keepLength ? ch : " ";
+	};
 	while (i < n) {
-		const ch = sql[i];
-		const next = sql[i + 1];
-		if (ch === "-" && next === "-") {
-			i += 2;
-			while (i < n && sql[i] !== "\n") i++;
-			out += " ";
+		const ch = sql[i], next = sql[i + 1];
+		if (ch === "-" && next === "-" && (!isMySQL || i + 2 >= n || /[\s\x00-\x1f]/.test(sql[i + 2])) || ch === "#" && (isMySQL || dialect === "bq")) {
+			while (i < n && sql[i] !== String.fromCharCode(10)) {
+				pushBlank(" ");
+				i++;
+			}
 			continue;
 		}
 		if (ch === "/" && next === "*") {
 			i += 2;
-			while (i < n && !(sql[i] === "*" && sql[i + 1] === "/")) i++;
-			i = Math.min(n, i + 2);
-			out += " ";
+			pushBlank(" ");
+			pushBlank(" ");
+			let closed = false;
+			while (i < n) {
+				if (sql[i] === "/" && sql[i + 1] === "*") throw new DataVoiceError("bad-sql", "SQL 不允许嵌套块注释");
+				if (sql[i] === "*" && sql[i + 1] === "/") {
+					pushBlank(" ");
+					pushBlank(" ");
+					i += 2;
+					closed = true;
+					break;
+				}
+				pushBlank(sql[i] === "\n" ? "\n" : " ");
+				i++;
+			}
+			if (!closed) throw new DataVoiceError("bad-sql", "SQL 含未闭合块注释");
 			continue;
 		}
-		if (ch === "'" || ch === "\"" || ch === BT) {
-			const quote = ch;
+		if (ch === "'") {
+			out += keepLength ? "'" : "''";
 			i++;
+			let closed = false;
 			while (i < n) {
-				if (sql[i] === "\\") {
-					i += 2;
-					continue;
-				}
-				if (sql[i] === quote) {
-					if (sql[i + 1] === quote) {
+				if (sql[i] === "'") {
+					if (sql[i + 1] === "'") {
+						out += keepLength ? "  " : "";
 						i += 2;
 						continue;
 					}
+					out += keepLength ? "'" : "";
 					i++;
+					closed = true;
 					break;
 				}
+				out += keepLength ? sql[i] === "\n" ? "\n" : " " : "";
 				i++;
 			}
-			out += ch === "'" ? " \"\" " : " " + quote + quote + " ";
+			if (!closed) throw new DataVoiceError("bad-sql", "SQL 含未闭合的单引号字符串");
 			continue;
+		}
+		if (ch === "\"" || ch === BT) {
+			const keepContent = keepLength && !(ch === "\"" && doubleQuoteIsString);
+			out += keepLength ? ch : "id";
+			i++;
+			let closed = false;
+			while (i < n) {
+				if (sql[i] === ch) {
+					if (sql[i + 1] === ch) {
+						out += keepContent ? ch + ch : keepLength ? "  " : "";
+						i += 2;
+						continue;
+					}
+					out += keepLength ? ch : "";
+					i++;
+					closed = true;
+					break;
+				}
+				out += keepContent ? sql[i] : keepLength ? sql[i] === "\n" ? "\n" : " " : "";
+				i++;
+			}
+			if (!closed) throw new DataVoiceError("bad-sql", "SQL 含未闭合的引号标识符");
+			continue;
+		}
+		if (ch === "$") {
+			const m = new RegExp(String.fromCharCode(92) + "$(?:[A-Za-z_][A-Za-z0-9_]*)?\\$").exec(sql.slice(i));
+			if (m) {
+				const tag = m[0];
+				const endIdx = sql.indexOf(tag, i + tag.length);
+				if (endIdx < 0) throw new DataVoiceError("bad-sql", "SQL 含未闭合的美元引用字符串");
+				const seg = sql.slice(i, endIdx + tag.length);
+				out += keepLength ? seg.split("").map((c) => c === "\n" ? "\n" : " ").join("") : "''";
+				i = endIdx + tag.length;
+				continue;
+			}
 		}
 		out += ch;
 		i++;
 	}
 	return out;
 }
-const FORBIDDEN_SQL = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|MERGE|GRANT|REVOKE|COPY|INTO|OUTFILE|DUMPFILE|EXEC|EXECUTE|CALL|LOAD_EXTENSION|LOAD_FILE)\b/i;
-/** 严格只读 SQL 校验：仅允许单条 SELECT/WITH，屏蔽注释与字符串后检测多语句分号与写/文件/执行类关键字。 */
-function assertReadOnlySql(input) {
+const FORBIDDEN_SQL = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|MERGE|GRANT|REVOKE|COPY|INTO|OUTFILE|DUMPFILE|EXEC|EXECUTE|CALL|LOAD_EXTENSION|LOAD_FILE|SET|COMMIT|ROLLBACK)\b/i;
+/**
+* 严格只读 SQL 校验：按源方言（dialect）准确识别注释（MySQL 的 # 与 -- 空白规则 vs PG 的 # 运算符），
+* 跨方言统一拒绝反斜杠、可执行注释 /*!、嵌套块注释和未闭合字符串，只允许单条 SELECT/WITH。
+*/
+function assertReadOnlySql(input, dialect) {
 	const s = String(input || "").trim().replace(/;+\s*$/, "").trim();
 	if (!s) throw new DataVoiceError("bad-sql", "SQL 不能为空");
-	const code = maskSqlNonCode(s);
+	if (s.includes(String.fromCharCode(92))) throw new DataVoiceError("bad-sql", "SQL 不允许包含反斜杠转义字符");
+	if (s.includes("/*!")) throw new DataVoiceError("bad-sql", "SQL 不允许包含可执行注释（/*!...*/）");
+	const code = lexSql(s, { dialect });
 	if (!/^\s*(SELECT\b|WITH\b)/i.test(code)) throw new DataVoiceError("bad-sql", "仅支持只读 SELECT 或 WITH 查询，禁止写操作");
 	if (code.includes(";")) throw new DataVoiceError("bad-sql", "禁止包含多条 SQL 语句（分号逃逸）");
-	if (FORBIDDEN_SQL.test(code)) throw new DataVoiceError("bad-sql", "SQL 含非只读关键字（仅允许 SELECT/WITH 只读查询，禁止 INTO/写表/文件函数）");
+	if (FORBIDDEN_SQL.test(code)) throw new DataVoiceError("bad-sql", "SQL 含非只读关键字（仅允许 SELECT/WITH 只读查询，禁止 INTO/SET/写表/文件函数）");
 	return s;
 }
+/** 等长遮蔽 SQL 非代码区（保留引号首尾边界，索引与原文一致），供表名定位使用 */
+function maskLiteralsKeepLen(sql, opts) {
+	return lexSql(sql, {
+		keepLength: true,
+		dialect: opts?.dialect,
+		doubleQuoteIsString: opts?.doubleQuoteIsString
+	});
+}
+/**
+* 为只读 SQL 追加/收紧返回行数限制：
+* - 双引号内容在扫描中视为非代码（不会把 "LIMIT 5" 字符串或引号内括号误当子句/深度）；
+* - 识别括号深度 0 的顶层 LIMIT n、MySQL 逗号分页 LIMIT offset,count（保留 offset 只收紧 count）以及 LIMIT ALL/FETCH 变体；
+* - 对无法安全改写的 LIMIT/FETCH 变体直接返回原 SQL（调用方统一有 .slice(0, limit) 截断），绝不拼出双 LIMIT 语法错；
+* - CTE 不外包派生表（兼容 MySQL），尾注释移到新 LIMIT 之后避免吞掉 LIMIT 或右括号。
+*/
+function wrapSqlWithLimit(cleanSql, limit, dialect) {
+	const n = Math.max(1, Math.min(2e3, Math.trunc(limit) || 50));
+	const clean = cleanSql.trim().replace(/;+\s*$/, "").trim();
+	const masked = maskLiteralsKeepLen(clean, {
+		dialect,
+		doubleQuoteIsString: true
+	});
+	const depths = new Array(masked.length);
+	let depth = 0;
+	for (let i = 0; i < masked.length; i++) {
+		depths[i] = depth;
+		if (masked[i] === "(") depth++;
+		else if (masked[i] === ")") depth = Math.max(0, depth - 1);
+	}
+	const kwRe = /\b(LIMIT|FETCH)\b/gi;
+	let km = null;
+	while ((km = kwRe.exec(masked)) !== null) {
+		if (depths[km.index] !== 0) continue;
+		if (km[1].toUpperCase() === "FETCH") return clean;
+		const rest = masked.slice(km.index);
+		const commaLim = /^LIMIT\s+(\d+)\s*,\s*(\d+)/i.exec(rest);
+		if (commaLim) {
+			if (Number(commaLim[2]) <= n) return clean;
+			const countStart = km.index + commaLim[0].lastIndexOf(commaLim[2]);
+			return clean.slice(0, countStart) + String(n) + clean.slice(countStart + commaLim[2].length);
+		}
+		const numLim = /^LIMIT\s+(\d+)/i.exec(rest);
+		if (numLim) {
+			if (Number(numLim[1]) <= n) return clean;
+			const numStart = km.index + numLim[0].length - numLim[1].length;
+			return clean.slice(0, numStart) + String(n) + clean.slice(numStart + numLim[1].length);
+		}
+		return clean;
+	}
+	let lastCode = masked.length - 1;
+	while (lastCode >= 0 && /\s/.test(masked[lastCode])) lastCode--;
+	const body = clean.slice(0, lastCode + 1);
+	const tail = clean.slice(lastCode + 1);
+	const hasTail = tail.trim().length > 0;
+	if (/^\s*WITH\b/i.test(masked)) return body + (hasTail ? "\nLIMIT " + n + "\n" + tail : " LIMIT " + n);
+	return "SELECT * FROM (" + body + ") AS _dv_sub LIMIT " + n + (hasTail ? "\n" + tail : "");
+}
+// src/profile.ts
+/** 推荐的规则类型名（仅作提示候选，用户可输入任意自定义类型名如「A 规则」）。 */
+const SUGGESTED_RULE_KINDS = [
+	"业务规则",
+	"计算公式",
+	"枚举场景",
+	"反问规则",
+	"连表规则",
+	"示例 SQL"
+];
+/** 旧草稿英文桶名 → 推荐类型中文名（仅用于一次性平滑迁移，不作为限制）。 */
+const LEGACY_BUCKET_KIND_MAP = {
+	ask_users: "反问规则",
+	business_rules: "业务规则",
+	metrics: "计算公式",
+	enum_scenarios: "枚举场景",
+	join_rules: "连表规则",
+	example_sql: "示例 SQL"
+};
+function normalizeRuleKind(kind) {
+	const s = String(kind ?? "").trim();
+	if (!s) return "业务规则";
+	if (LEGACY_BUCKET_KIND_MAP[s]) return LEGACY_BUCKET_KIND_MAP[s];
+	return s;
+}
+function isPlainObj(v) {
+	return !!v && typeof v === "object" && !Array.isArray(v);
+}
+function bad(msg) {
+	throw new DataVoiceError("bad-profile", msg);
+}
+function reqStr(v, field, maxLen, label) {
+	if (typeof v !== "string" || v.trim() === "") bad(label + "（" + field + "）必填且为非空字符串");
+	const s = v.trim();
+	if (s.length > maxLen) bad(label + "（" + field + "）过长，上限 " + maxLen + " 字符");
+	return s;
+}
+function optStr(v, field, maxLen, label) {
+	if (v === void 0 || v === null || v === "") return void 0;
+	return reqStr(v, field, maxLen, label);
+}
+function cleanKeywords(v) {
+	if (v === void 0 || v === null) return [];
+	if (!Array.isArray(v)) bad("关键词 keywords 必须是字符串数组");
+	const out = [];
+	for (const x of v) {
+		if (typeof x !== "string") bad("关键词 keywords 每一项都必须是字符串");
+		const s = x.trim();
+		if (!s || s.length > 40) bad("关键词不能为空且单个不超过 40 字符");
+		if (!out.includes(s)) out.push(s);
+	}
+	if (out.length > 16) bad("关键词最多 16 个");
+	return out;
+}
+function cleanRuleKind(input, fallbackKind) {
+	const s = normalizeRuleKind(input.kind !== void 0 && input.kind !== "" ? input.kind : input.bucket !== void 0 && input.bucket !== "" ? input.bucket : fallbackKind);
+	if (s.length > 24) bad("规则类型 kind 过长（最多 24 个字符，可自定义如「业务规则」「A 规则」）");
+	return s;
+}
+function cleanOverview(input, current, patch = false) {
+	if (!isPlainObj(input)) bad("概述 overview 必须是 JSON 对象");
+	const merged = { ...current ? { ...current } : {
+		summary: "",
+		when_to_use: "",
+		keywords: []
+	} };
+	for (const k of [
+		"summary",
+		"when_to_use",
+		"when_not_to_use",
+		"grain",
+		"keywords"
+	]) if (Object.prototype.hasOwnProperty.call(input, k)) merged[k] = input[k];
+	if (patch && !current) bad("概述合并缺少基准值");
+	const out = {
+		summary: reqStr(merged.summary, "summary", 200, "一句话概述 summary"),
+		when_to_use: reqStr(merged.when_to_use, "when_to_use", 500, "什么时候使用 when_to_use"),
+		keywords: cleanKeywords(merged.keywords)
+	};
+	const wnu = optStr(merged.when_not_to_use, "when_not_to_use", 500, "不适用场景 when_not_to_use");
+	const grain = optStr(merged.grain, "grain", 120, "粒度 grain");
+	if (wnu !== void 0) out.when_not_to_use = wnu;
+	if (grain !== void 0) out.grain = grain;
+	return out;
+}
+/** 通用规则载荷校验：rules_name + content 必填，kind 支持任意自定义类型，sql / cases 为可选附加结构（sql 强制只读）。 */
+function cleanRulePayload(bucketHint, input, fallbackKind) {
+	if (!isPlainObj(input)) bad("规则内容必须是 JSON 对象");
+	const rules_name = reqStr(input.rules_name, "rules_name", 60, "规则名称");
+	const content = reqStr(input.content, "content", 4e3, "规则内容");
+	const kind = cleanRuleKind(input, fallbackKind || (bucketHint !== void 0 && bucketHint !== "" ? String(bucketHint) : void 0));
+	const out = {
+		rules_name,
+		kind,
+		content,
+		origin: input.origin === void 0 || input.origin === null || input.origin === "" ? "business" : input.origin === "engineer" || input.origin === "business" ? input.origin : bad("origin 只能是 engineer 或 business")
+	};
+	if (input.sql !== void 0 && input.sql !== null && String(input.sql).trim() !== "") out.sql = assertReadOnlySql(String(input.sql).trim());
+	else if (kind === "示例 SQL") bad("示例 SQL 类型的规则必须提供只读 SQL 代码（sql 字段），且不能是简单裸 COUNT(*)");
+	if (out.sql && !/\b(WHERE|GROUP BY|JOIN)\b/i.test(out.sql)) bad("示例 SQL 需包含典型条件（WHERE / GROUP BY / JOIN 之一），不能只是无过滤的简单查询");
+	if (Array.isArray(input.cases) && input.cases.length > 0) out.cases = input.cases.slice(0, 20).map((c, i) => {
+		if (!isPlainObj(c)) bad("cases[" + i + "] 需为 { scene, values }");
+		const scene = reqStr(c.scene, "scene", 120, "枚举场景");
+		if (!Array.isArray(c.values) || c.values.length === 0) bad("cases[" + i + "].values 枚举子集不能为空");
+		const values = [];
+		for (const v of c.values) {
+			const vs = reqStr(String(v ?? ""), "values", 80, "枚举值");
+			if (!values.includes(vs)) values.push(vs);
+		}
+		return {
+			scene,
+			values
+		};
+	});
+	else if (kind === "枚举场景") bad("枚举场景类型的规则建议附带结构化 cases（[{ scene: \"场景\", values: [\"枚举值\"] }]）以明确各场景枚举子集");
+	return out;
+}
+function createDraftProfile(init) {
+	const now = init.now || (/* @__PURE__ */ new Date()).toISOString();
+	const tname = init.scope === "table" ? String(init.tableName || "") : init.sourceId;
+	const p = {
+		version: 1,
+		scope: init.scope,
+		table_name: tname,
+		table_source: init.sourceKind,
+		source_id: init.sourceId,
+		updatedAt: now,
+		overview: {
+			summary: String(init.displayName || tname),
+			when_to_use: "（待完善：自动建档草稿，建议补充该表/源适合回答什么业务问题）",
+			keywords: []
+		},
+		overview_status: "draft",
+		rules: [],
+		pending: [],
+		tags: Array.isArray(init.tags) ? init.tags.map(String) : []
+	};
+	if (init.schemaSnapshot) p.schemaSnapshot = init.schemaSnapshot;
+	if (init.displayName && init.displayName !== tname) p.displayName = init.displayName;
+	if (init.access) p.access = init.access;
+	if (init.note && init.note.trim()) p.note = init.note.trim();
+	if (init.schemaSnapshot?.probedAt) p.freshness = init.schemaSnapshot.probedAt;
+	return p;
+}
+function normalizeLoadedProfile(raw) {
+	if (!isPlainObj(raw) || raw.version !== 1) bad("数据档案 version 必须为 1 且为 JSON 对象");
+	const scope = raw.scope === "source" ? "source" : raw.scope === "table" ? "table" : bad("scope 必须为 source 或 table");
+	const source_id = reqStr(raw.source_id, "source_id", 200, "数据档案");
+	const table_name = reqStr(raw.table_name, "table_name", 200, "数据档案");
+	const table_source = reqStr(raw.table_source, "table_source", 60, "数据档案");
+	const overview = cleanOverview(raw.overview);
+	const rules = [];
+	if (Array.isArray(raw.rules)) for (const item of raw.rules) {
+		if (!isPlainObj(item)) continue;
+		const clean = cleanRulePayload(void 0, item);
+		rules.push({
+			...clean,
+			rules_id: Number(item.rules_id)
+		});
+	}
+	else if (isPlainObj(raw.rules)) {
+		for (const [b, arr] of Object.entries(raw.rules)) {
+			if (!Array.isArray(arr)) continue;
+			for (const item of arr) {
+				if (!isPlainObj(item)) continue;
+				const clean = cleanRulePayload(b, item, LEGACY_BUCKET_KIND_MAP[b] || b);
+				rules.push({
+					...clean,
+					rules_id: Number(item.rules_id)
+				});
+			}
+		}
+		rules.sort((a, b) => a.rules_id - b.rules_id);
+	}
+	const p = {
+		version: 1,
+		scope,
+		table_name,
+		table_source,
+		source_id,
+		updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : (/* @__PURE__ */ new Date()).toISOString(),
+		overview,
+		overview_status: raw.overview_status === "ready" ? "ready" : "draft",
+		rules,
+		pending: Array.isArray(raw.pending) ? raw.pending.filter(isPlainObj).map((x) => x) : [],
+		tags: Array.isArray(raw.tags) ? raw.tags.map(String) : []
+	};
+	if (raw.schemaSnapshot && typeof raw.schemaSnapshot === "object") p.schemaSnapshot = raw.schemaSnapshot;
+	if (typeof raw.freshness === "string") p.freshness = raw.freshness;
+	if (typeof raw.access === "string") p.access = raw.access;
+	if (typeof raw.displayName === "string") p.displayName = raw.displayName;
+	if (typeof raw.note === "string") p.note = raw.note;
+	return p;
+}
+function maxRulesId(p) {
+	let m = 0;
+	for (const r of p.rules) if (Number.isInteger(r.rules_id) && r.rules_id > m) m = r.rules_id;
+	return m;
+}
+function ruleTargetDescription(p) {
+	if (p.action === "update_overview") return "更新「概述」部分（什么时候用）";
+	const kind = normalizeRuleKind(p.kind || p.bucket);
+	if (p.action === "update_rule") return "修改已有规则 #" + String(p.target_id) + "（类型「" + kind + "」，保留原编号）";
+	return "新增规则（类型「" + kind + "」，批准后自动分配新编号）";
+}
+function buildProposal(profile, input, opts) {
+	if (!input || typeof input !== "object" || Array.isArray(input)) throw new DataVoiceError("bad-rule", "提案参数必须是 JSON 对象");
+	if (!opts?.skipCategoryCheck) {
+		if (input.category_check === "not_allowed") return {
+			nextProfile: profile,
+			filtered: {
+				action: "discarded",
+				message: "三分类判断为 not_allowed（不能写：一次性临时条件/具体数值结果/敏感信息/未确认猜测），已按规范丢弃，不写入数据档案。"
+			}
+		};
+		if (input.category_check === "not_now") return {
+			nextProfile: profile,
+			filtered: {
+				action: "deferred",
+				message: "三分类判断为 not_now（暂缓写：尚未验证通用性或档案已覆盖），本次不写入数据档案。"
+			}
+		};
+		if (input.category_check !== "must_write") throw new DataVoiceError("bad-rule", "category_check 必填，且只能是 must_write（必须写）/ not_allowed（不能写）/ not_now（不需要现在写）");
+	}
+	const rationale = reqStr(input.rationale, "rationale", 400, "写入理由 rationale");
+	const minRationale = opts?.skipCategoryCheck ? 1 : 10;
+	if (rationale.length < minRationale) throw new DataVoiceError("bad-rule", "写入理由 rationale 至少 " + minRationale + " 个字（AI 提案须说明为什么这条经验值得长期写进数据档案）");
+	let action = "add_rule";
+	if (input.action !== void 0) action = input.action;
+	const origin = input.origin === "engineer" ? "engineer" : "business";
+	const now = opts?.now || (/* @__PURE__ */ new Date()).toISOString();
+	const pending_id = opts?.id || "p_" + randomUUID().replace(/-/g, "").slice(0, 10);
+	let item;
+	if (action === "update_overview") {
+		const cleaned = cleanOverview(input.overview, profile.overview, true);
+		const partial = {};
+		const src = input.overview || {};
+		for (const k of [
+			"summary",
+			"when_to_use",
+			"when_not_to_use",
+			"grain",
+			"keywords"
+		]) if (Object.prototype.hasOwnProperty.call(src, k)) partial[k] = cleaned[k];
+		if (profile.scope === "source") delete partial.grain;
+		item = {
+			pending_id,
+			action,
+			origin,
+			overview: partial,
+			rationale,
+			proposedAt: now
+		};
+	} else if (action === "update_rule") {
+		const tid = Number(input.target_id);
+		if (!Number.isInteger(tid) || tid <= 0) throw new DataVoiceError("bad-rule", "update_rule 必须提供要修改的已有规则 target_id");
+		if (!profile.rules.some((r) => r.rules_id === tid)) throw new DataVoiceError("not-found", "要修改的规则 #" + tid + " 不存在");
+		const prevEntry = profile.rules.find((r) => r.rules_id === tid);
+		const clean = cleanRulePayload(void 0, input.cases === void 0 && prevEntry && prevEntry.cases ? {
+			...input,
+			cases: prevEntry.cases
+		} : input);
+		item = {
+			pending_id,
+			action,
+			...clean,
+			target_id: tid,
+			rationale,
+			proposedAt: now
+		};
+	} else if (action === "add_rule") item = {
+		pending_id,
+		action: "add_rule",
+		...cleanRulePayload(void 0, input),
+		rationale,
+		proposedAt: now
+	};
+	else throw new DataVoiceError("bad-rule", "action 只能是 add_rule / update_rule / update_overview");
+	const next = {
+		...profile,
+		pending: profile.pending.slice()
+	};
+	const normName = (n) => String(n || "").replace(/[\s_\-·]/g, "").toLowerCase();
+	const stripTail = (s) => s.replace(/(规则|口径|计算规则|规则说明|规范|说明)+$/g, "");
+	const isGenericSuffix = (s) => /^[\u4e00-\u9fa5]*$/.test(s) && s.length <= 8;
+	const normNew = normName(String(item.rules_name || ""));
+	const dupIdx = next.pending.findIndex((x) => {
+		if (x.action !== item.action || (x.target_id || 0) !== (item.target_id || 0)) return false;
+		if (item.action === "update_overview") return true;
+		if (x.rules_name === item.rules_name) return true;
+		const nx = normName(String(x.rules_name || ""));
+		const sa = stripTail(normNew);
+		const sb = stripTail(nx);
+		if (sa && sa === sb) return true;
+		if (sa.length >= 4 && sb.startsWith(sa) && isGenericSuffix(sb.slice(sa.length))) return true;
+		if (sb.length >= 4 && sa.startsWith(sb) && isGenericSuffix(sa.slice(sb.length))) return true;
+		return false;
+	});
+	if (dupIdx >= 0) {
+		item = {
+			...next.pending[dupIdx],
+			...item,
+			pending_id: next.pending[dupIdx].pending_id
+		};
+		next.pending[dupIdx] = item;
+	} else next.pending.push(item);
+	next.updatedAt = now;
+	return {
+		nextProfile: next,
+		proposal: item
+	};
+}
+function approveProfileChange(profile, input, now = (/* @__PURE__ */ new Date()).toISOString()) {
+	const next = {
+		...profile,
+		overview: {
+			...profile.overview,
+			keywords: profile.overview.keywords.slice()
+		},
+		rules: profile.rules.map((r) => ({ ...r })),
+		pending: profile.pending.slice()
+	};
+	let item;
+	if (input.pendingId) {
+		const idx = next.pending.findIndex((x) => x.pending_id === input.pendingId);
+		if (idx < 0) throw new DataVoiceError("not-found", "待审批提案不存在或已被处理: " + input.pendingId);
+		item = next.pending[idx];
+		next.pending.splice(idx, 1);
+	} else if (input.direct) {
+		const res = buildProposal(profile, {
+			...input.direct,
+			rationale: input.direct.rationale ? String(input.direct.rationale) : "本人在对话/面板中确认直接写入"
+		}, {
+			now,
+			skipCategoryCheck: input.direct.category_check !== void 0 ? false : true
+		});
+		if (!res.proposal) throw new DataVoiceError("bad-rule", "直接入库内容未通过校验");
+		item = res.proposal;
+	} else throw new DataVoiceError("bad-rule", "审批需指定 pendingId 或提供直接入库内容");
+	if (item.kind === void 0 && item.bucket) item.kind = normalizeRuleKind(item.bucket);
+	let assignedRulesId;
+	if (item.action === "update_overview" && item.overview) {
+		const prevKws = Array.isArray(next.overview.keywords) ? next.overview.keywords : [];
+		const nextClean = cleanOverview(item.overview, next.overview, true);
+		nextClean.keywords = Array.from(/* @__PURE__ */ new Set([...prevKws, ...Array.isArray(nextClean.keywords) ? nextClean.keywords : []])).slice(0, 16);
+		if (next.scope === "source") delete nextClean.grain;
+		next.overview = nextClean;
+		next.overview_status = "ready";
+	} else if (item.action === "add_rule") {
+		const entryName = String(item.rules_name);
+		const existIdx = next.rules.findIndex((r) => r.rules_name === entryName);
+		const entry = {
+			rules_id: existIdx >= 0 ? next.rules[existIdx].rules_id : maxRulesId(next) + 1,
+			rules_name: entryName,
+			kind: normalizeRuleKind(item.kind),
+			content: String(item.content),
+			origin: item.origin || "business"
+		};
+		if (item.sql) entry.sql = item.sql;
+		if (item.cases) entry.cases = item.cases.map((c) => ({
+			scene: c.scene,
+			values: c.values.slice()
+		}));
+		if (existIdx >= 0) {
+			assignedRulesId = entry.rules_id;
+			next.rules[existIdx] = entry;
+		} else {
+			assignedRulesId = entry.rules_id;
+			next.rules.push(entry);
+		}
+		next.rules.sort((a, b) => a.rules_id - b.rules_id);
+	} else if (item.action === "update_rule") {
+		const tid = Number(item.target_id);
+		const idx = next.rules.findIndex((r) => r.rules_id === tid);
+		if (idx < 0) throw new DataVoiceError("not-found", "目标规则 #" + tid + " 已不存在，无法修改");
+		const entry = {
+			rules_id: tid,
+			rules_name: String(item.rules_name),
+			kind: normalizeRuleKind(item.kind),
+			content: String(item.content),
+			origin: item.origin || "business"
+		};
+		if (item.sql) entry.sql = item.sql;
+		if (item.cases) entry.cases = item.cases.map((c) => ({
+			scene: c.scene,
+			values: c.values.slice()
+		}));
+		next.rules[idx] = entry;
+	}
+	next.updatedAt = now;
+	return {
+		nextProfile: next,
+		applied: item,
+		...assignedRulesId !== void 0 ? { assignedRulesId } : {}
+	};
+}
+function rejectProfileChange(profile, pendingId, now = (/* @__PURE__ */ new Date()).toISOString()) {
+	const idx = profile.pending.findIndex((x) => x.pending_id === pendingId);
+	if (idx < 0) throw new DataVoiceError("not-found", "待审批提案不存在或已被处理: " + pendingId);
+	return {
+		...profile,
+		pending: profile.pending.filter((_, i) => i !== idx),
+		updatedAt: now
+	};
+}
+function removeRuleEntry(profile, _kindOrBucket, rulesId, now = (/* @__PURE__ */ new Date()).toISOString()) {
+	if (!profile.rules.some((r) => r.rules_id === rulesId)) throw new DataVoiceError("not-found", "规则 #" + rulesId + " 不存在");
+	return {
+		...profile,
+		rules: profile.rules.filter((r) => r.rules_id !== rulesId),
+		updatedAt: now
+	};
+}
+function withSchemaSnapshot(profile, schema, displayName, access) {
+	const next = {
+		...profile,
+		updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+		schemaSnapshot: schema,
+		freshness: schema.probedAt || (/* @__PURE__ */ new Date()).toISOString()
+	};
+	if (displayName) next.displayName = displayName;
+	if (access) next.access = access;
+	if (next.overview_status === "draft" && displayName && profile.overview.summary === profile.table_name) next.overview = {
+		...profile.overview,
+		summary: displayName
+	};
+	return next;
+}
+function buildKeywordMatchers(keyword) {
+	return String(keyword || "").toLowerCase().split(/[\s,，、;；/]+/).map((t) => t.trim()).filter(Boolean).slice(0, 12).map((t) => {
+		if (Array.from(t).length <= 3) return {
+			whole: t,
+			pieces: [t]
+		};
+		const chars = Array.from(t);
+		const pieces = [];
+		for (let i = 0; i < chars.length - 1; i++) {
+			const bi = chars[i] + chars[i + 1];
+			if (!pieces.includes(bi)) pieces.push(bi);
+		}
+		return {
+			whole: t,
+			pieces
+		};
+	});
+}
+function scoreParts(parts, matchers) {
+	if (matchers.length === 0) return {
+		score: 1,
+		ok: true
+	};
+	let total = 0;
+	let okTerms = 0;
+	for (const m of matchers) if (m.pieces.length === 1) {
+		let hitW = 0;
+		for (const p of parts) if (p.text.toLowerCase().includes(m.whole)) hitW = Math.max(hitW, p.weight);
+		if (hitW > 0) {
+			total += hitW * 4;
+			okTerms++;
+		}
+	} else {
+		let wholeW = 0;
+		for (const p of parts) if (p.text.toLowerCase().includes(m.whole)) wholeW = Math.max(wholeW, p.weight);
+		if (wholeW > 0) {
+			total += wholeW * 6;
+			okTerms++;
+			continue;
+		}
+		let pieceScore = 0;
+		const hitPieces = [];
+		for (const piece of m.pieces) {
+			let hitW = 0;
+			for (const p of parts) if (p.text.toLowerCase().includes(piece)) hitW = Math.max(hitW, p.weight);
+			if (hitW > 0 && !hitPieces.includes(piece)) {
+				hitPieces.push(piece);
+				pieceScore += hitW;
+			}
+		}
+		if (hitPieces.length >= 2) {
+			total += pieceScore;
+			okTerms++;
+		}
+	}
+	return {
+		score: total,
+		ok: okTerms >= 1
+	};
+}
+function buildOverviewCatalog(sources, tables, keyword, filterSourceId, limitNum) {
+	const kw = String(keyword || "").trim().toLowerCase();
+	const matchers = buildKeywordMatchers(kw);
+	const srcFilter = String(filterSourceId || "").trim();
+	const sScored = sources.map(({ profile, sourceName }) => {
+		const item = {
+			sourceId: profile.source_id,
+			sourceName,
+			table_source: profile.table_source,
+			overview_status: profile.overview_status,
+			summary: profile.overview.summary,
+			when_to_use: profile.overview.when_to_use,
+			...profile.overview.when_not_to_use ? { when_not_to_use: profile.overview.when_not_to_use } : {},
+			keywords: profile.overview.keywords,
+			sourceRuleCount: Array.isArray(profile.rules) ? profile.rules.length : 0
+		};
+		const r = scoreParts([
+			{
+				text: profile.overview.keywords.join(" "),
+				weight: 5
+			},
+			{
+				text: profile.overview.summary,
+				weight: 4
+			},
+			{
+				text: profile.overview.when_to_use,
+				weight: 2
+			},
+			{
+				text: profile.source_id + " " + sourceName,
+				weight: 3
+			}
+		], matchers);
+		if (matchers.length) item.keywordMatched = r.ok;
+		return {
+			item,
+			score: r.score
+		};
+	}).sort((a, b) => b.score - a.score).map((x) => x.item);
+	const tScored = tables.filter(({ profile }) => !srcFilter || profile.source_id === srcFilter).map(({ profile, sourceName, tableId }) => {
+		const item = {
+			sourceId: profile.source_id,
+			sourceName,
+			tableId,
+			displayName: profile.displayName || tableId,
+			table_source: profile.table_source,
+			overview_status: profile.overview_status,
+			summary: profile.overview.summary,
+			when_to_use: profile.overview.when_to_use,
+			...profile.overview.when_not_to_use ? { when_not_to_use: profile.overview.when_not_to_use } : {},
+			keywords: profile.overview.keywords,
+			ruleCount: Array.isArray(profile.rules) ? profile.rules.length : 0,
+			pendingCount: profile.pending.length
+		};
+		const r = scoreParts([
+			{
+				text: profile.overview.keywords.join(" "),
+				weight: 6
+			},
+			{
+				text: (profile.displayName || tableId) + " " + tableId,
+				weight: 4
+			},
+			{
+				text: profile.overview.summary,
+				weight: 4
+			},
+			{
+				text: profile.overview.when_to_use,
+				weight: 2
+			},
+			{
+				text: sourceName + " " + profile.source_id,
+				weight: 1
+			}
+		], matchers);
+		return {
+			item,
+			score: r.score,
+			ok: r.ok
+		};
+	});
+	let maxK = 12;
+	if (typeof limitNum === "number" && Number.isFinite(limitNum) && limitNum >= 1) maxK = Math.min(50, Math.floor(limitNum));
+	const strictHit = tScored.filter((x) => x.ok).sort((a, b) => b.score - a.score).map((x) => x.item);
+	const matched = matchers.length > 0 ? strictHit.slice(0, maxK) : tScored.slice().sort((a, b) => b.score - a.score).map((x) => x.item).slice(0, maxK);
+	const totalMatching = matchers.length > 0 ? strictHit.length : tScored.length;
+	const zeroHit = matchers.length > 0 && strictHit.length === 0;
+	return {
+		generated_at: (/* @__PURE__ */ new Date()).toISOString(),
+		...kw ? { keyword: kw } : {},
+		...srcFilter ? { sourceId: srcFilter } : {},
+		...zeroHit ? { zeroKeywordHit: true } : {},
+		guide: zeroHit ? "本次关键词（" + kw + "）未命中任何表概述（zeroKeywordHit=true）。请勿反复穷举相似词！请换一组用户原话之外的 2~4 个核心业务名词（如「订单」「销售」「客户」「财务」）再试最后 1 次；若仍 0 命中，直接向用户说明没搜到并反问应查哪个数据源/表，或用 datavoice_list_tables 查某个已知源下的表名。" : matchers.length > 0 ? "关键词召回结果（实时从各档案 overview 打分排序，已按相关度降序取前 " + matched.length + " 张）。下一步：直接挑出最匹配的 2~3 张候选表，用一次 datavoice_read_profile({ sourceId: \"...\", tableIds: [\"表A\", \"表B\"] }) 批量读它们的完整规则对比（或分别读不同源的候选表），必要时用一次 datavoice_query({ queries: [...] }) 批量拉样本反查验证，尽量减少反复调用工具！若检索了 3 次以上才找准或曾选错表，完成后请按 datavoice-rules-archive 向用户做「元数据缺口回溯反馈」并提议补全关键词。" : "按概述完整度与相关度展示的前 " + matched.length + " 张表。若用户未指定表，建议用 datavoice_profile_overviews({ keyword: \"核心业务关键词1 关键词2\" }) 精准召回候选表，再用 datavoice_read_profile({ sourceId, tableIds }) 批量读取对比。",
+		sourceCount: sScored.length,
+		sources: srcFilter ? sScored.filter((s) => s.sourceId === srcFilter) : sScored.slice(0, 30),
+		totalMatchingTables: totalMatching,
+		returnedTables: matched.length,
+		tablesTruncated: totalMatching > matched.length,
+		tables: matched
+	};
+}
 // src/store.ts
-const BS = String.fromCharCode(92);
 const VISIBILITIES = ["personal", "shared"];
 const ID_WHITELIST = /^[A-Za-z0-9_.-]+$/;
 const TABLE_ID_WHITELIST = /^[\p{L}\p{N}_]([\p{L}\p{N}_. -]*[\p{L}\p{N}_-])?$/u;
@@ -203,215 +926,98 @@ async function readRegistry(dir) {
 	}
 }
 async function writeRegistry(dir, sources) {
-	await mkdir(dir, { recursive: true });
-	await writeFile(path.join(dir, "sources.json"), JSON.stringify({
+	await writeJsonAtomic(path.join(dir, "sources.json"), {
 		schema: 1,
 		sources
-	}, null, 2) + "\n", "utf8");
+	}, 384);
 }
-function emitYaml(doc) {
-	const out = [];
-	out.push("source: " + JSON.stringify(doc.source));
-	out.push("table: " + JSON.stringify(doc.table));
-	if (doc.displayName !== void 0) out.push("displayName: " + JSON.stringify(doc.displayName));
-	out.push("updatedAt: " + JSON.stringify(doc.updatedAt));
-	const snap = doc.schemaSnapshot;
-	if (snap) {
-		out.push("schemaSnapshot:");
-		out.push("  columns:");
-		for (const col of snap.columns) {
-			out.push("    - name: " + JSON.stringify(col.name));
-			out.push("      type: " + JSON.stringify(col.type));
-			out.push("      nullable: " + String(col.nullable));
-			if (col.sample !== void 0) out.push("      sample: " + JSON.stringify(String(col.sample)));
+async function writeJsonAtomic(file, value, mode) {
+	await mkdir(path.dirname(file), { recursive: true });
+	const tmp = file + "." + process.pid + "." + randomBytes(4).toString("hex") + ".tmp";
+	await writeFile(tmp, JSON.stringify(value, null, 2) + "\n", mode ? {
+		encoding: "utf8",
+		mode
+	} : "utf8");
+	await rename(tmp, file);
+}
+/** 把一期旧 profile.md 一次性迁移为 JSON 档案（提取 tags/displayName/正文 note；schema 若未提取成功由下次懒探查补齐）。 */
+function migrateLegacyMarkdown(text, init) {
+	let head = text;
+	let body = "";
+	if (text.startsWith("---\n")) {
+		const end = text.indexOf("\n---\n");
+		if (end !== -1) {
+			head = text.slice(4, end);
+			body = text.slice(end + 5).trim();
 		}
-		out.push("  probedAt: " + JSON.stringify(snap.probedAt));
 	}
-	out.push(doc.tags.length === 0 ? "tags: []" : "tags:");
-	for (const t of doc.tags) out.push("  - " + JSON.stringify(t));
-	out.push("access: " + JSON.stringify(doc.access));
-	if (doc.freshness !== void 0) out.push("freshness: " + JSON.stringify(doc.freshness));
-	out.push(doc.rules.length === 0 ? "rules: []" : "rules:");
-	for (const r of doc.rules) {
-		out.push("  - id: " + JSON.stringify(r.id));
-		out.push("    kind: " + JSON.stringify(r.kind));
-		out.push("    subject: " + JSON.stringify(r.subject));
-		out.push("    status: " + JSON.stringify(r.status));
+	const tags = [];
+	const tagMatch = head.match(/^tags:\s*\[([^\]]*)\]/m);
+	if (tagMatch) {
+		for (const m of tagMatch[1].matchAll(/"([^"]*)"/g)) if (m[1]) tags.push(m[1]);
 	}
-	return out.join("\n");
-}
-function indentOf(line) {
-	let n = 0;
-	while (n < line.length && (line[n] === " " || line[n] === "	")) n++;
-	return n;
-}
-function parseScalar(tok) {
-	const t = tok.trim();
-	if (t === "") return null;
-	if (t === "null" || t === "~") return null;
-	if (t === "true") return true;
-	if (t === "false") return false;
-	if (t.startsWith("\"")) {
-		let s = t.slice(1);
-		if (s.endsWith("\"")) s = s.slice(0, -1);
-		return s.split("\\\"").join("\"").split("\\\\").join(BS);
+	const dmMatch = head.match(/^displayName:\s*"?([^"\n]+)"?\s*$/m);
+	const displayName = dmMatch ? dmMatch[1].trim() : void 0;
+	const cleanBody = body.replace(/^##\s*标签\s*/m, "").trim();
+	const draft = createDraftProfile({
+		scope: "table",
+		sourceId: init.sourceId,
+		sourceKind: init.sourceKind,
+		tableName: init.tableId,
+		...displayName ? { displayName } : {},
+		tags,
+		...cleanBody ? { note: cleanBody } : {}
+	});
+	const cols = [];
+	for (const m of head.matchAll(/- name:\s*"([^"]+)"\s*\n\s+type:\s*"([^"]+)"\s*\n\s+nullable:\s*(true|false)(?:\s*\n\s+sample:\s*"([^"]*)")?/g)) cols.push({
+		name: m[1],
+		type: m[2],
+		nullable: m[3] === "true",
+		...m[4] !== void 0 ? { sample: m[4] } : {}
+	});
+	const probedM = head.match(/probedAt:\s*"([^"]+)"/);
+	if (cols.length > 0) {
+		const probedAt = probedM ? probedM[1] : (/* @__PURE__ */ new Date()).toISOString();
+		draft.schemaSnapshot = {
+			columns: cols,
+			probedAt
+		};
+		draft.freshness = probedAt;
 	}
-	if (/^-?[0-9]+([.][0-9]+)?$/.test(t)) return Number(t);
-	return t;
-}
-function looksLikeMap(text) {
-	const t = text.trim();
-	if (t === "" || t.startsWith("- ")) return false;
-	return t.indexOf(":") > 0;
-}
-function toMiniLines(lines) {
-	const out = [];
-	for (const raw of lines) {
-		const t = raw.trim();
-		if (t === "" || t.startsWith("#")) continue;
-		out.push({
-			indent: indentOf(raw),
-			text: t
-		});
-	}
-	return out;
-}
-/** 从 from 起收集缩进 >= childBase 的连续块，重排成「原缩进 + 内容」的原始行（供递归解析）。 */
-function collectBlock(arr, from, childBase) {
-	let j = from;
-	const child = [];
-	while (j < arr.length && arr[j].indent >= childBase) {
-		child.push(" ".repeat(arr[j].indent) + arr[j].text);
-		j++;
-	}
-	return {
-		child,
-		next: j
-	};
-}
-function parseMiniMapRaw(lines, base) {
-	const arr = toMiniLines(lines);
-	let i = 0;
-	const obj = {};
-	while (i < arr.length && arr[i].indent === base && !arr[i].text.startsWith("- ")) {
-		const line = arr[i].text;
-		const ci = line.indexOf(":");
-		if (ci <= 0) {
-			i++;
-			continue;
-		}
-		const key = String(parseScalar(line.slice(0, ci)));
-		const rest = line.slice(ci + 1).trim();
-		i++;
-		if (rest === "") {
-			if (i < arr.length && arr[i].indent > base) {
-				const childBase = arr[i].indent;
-				const { child, next } = collectBlock(arr, i, childBase);
-				obj[key] = (child[0] ?? "").trim().startsWith("- ") ? parseMiniListRaw(child, childBase) : parseMiniMapRaw(child, childBase);
-				i = next;
-			} else obj[key] = null;
-		} else if (rest === "[]") obj[key] = [];
-		else if (rest === "{}") obj[key] = {};
-		else obj[key] = parseScalar(rest);
-	}
-	return obj;
-}
-function parseMiniListRaw(lines, base) {
-	const sub = toMiniLines(lines);
-	let i = 0;
-	const out = [];
-	while (i < sub.length && sub[i].indent === base && sub[i].text.startsWith("- ")) {
-		const text = sub[i].text;
-		i++;
-		const inline = text.slice(2).trim();
-		if (inline === "" || inline === "-") {
-			if (i < sub.length && sub[i].indent > base) {
-				const childBase = sub[i].indent;
-				const { child, next } = collectBlock(sub, i, childBase);
-				const first = (child[0] ?? "").trim();
-				out.push(first.startsWith("- ") ? parseMiniListRaw(child, childBase) : parseMiniMapRaw(child, childBase));
-				i = next;
-			} else out.push(null);
-			continue;
-		}
-		if (inline.indexOf(":") >= 0 && looksLikeMap(inline)) {
-			const block = [" ".repeat(base + 2) + inline];
-			while (i < sub.length && sub[i].indent === base + 2 && !sub[i].text.startsWith("- ")) {
-				block.push(" ".repeat(sub[i].indent) + sub[i].text);
-				i++;
-			}
-			out.push(parseMiniMapRaw(block, base + 2));
-		} else out.push(parseScalar(inline));
-	}
-	return out;
-}
-function parseMiniYaml(text) {
-	const lines = toMiniLines(text.split("\n"));
-	if (lines.length === 0) return null;
-	const raw = lines.map((l) => " ".repeat(l.indent) + l.text);
-	if (lines[0].text.startsWith("- ")) return parseMiniListRaw(raw, lines[0].indent);
-	return parseMiniMapRaw(raw, lines[0].indent);
-}
-function normalizeSnapshot(v) {
-	if (!v || typeof v !== "object" || Array.isArray(v)) return void 0;
-	const s = v;
-	const colsRaw = Array.isArray(s.columns) ? s.columns : void 0;
-	if (!colsRaw) return void 0;
-	return {
-		columns: colsRaw.map((c) => {
-			const o = c ?? {};
-			return {
-				name: String(o.name ?? ""),
-				type: String(o.type ?? "string"),
-				nullable: o.nullable === void 0 ? true : Boolean(o.nullable),
-				...typeof o.sample === "string" ? { sample: o.sample } : {}
-			};
-		}),
-		probedAt: typeof s.probedAt === "string" ? s.probedAt : String(s.probedAt ?? "")
-	};
-}
-function normalizeDoc(raw) {
-	const o = raw ?? {};
-	const src = typeof o.source === "string" ? o.source : String(o.source ?? "");
-	const tbl = typeof o.table === "string" ? o.table : String(o.table ?? "");
-	if (src === "" || tbl === "") throw new DataVoiceError("corrupt-profile", "档案 YAML 头缺 source/table 字段");
-	const tagsRaw = o.tags;
-	const rulesRaw = o.rules;
-	return {
-		source: src,
-		table: tbl,
-		...typeof o.displayName === "string" && o.displayName !== "" ? { displayName: o.displayName } : {},
-		updatedAt: typeof o.updatedAt === "string" ? o.updatedAt : String(o.updatedAt ?? ""),
-		...normalizeSnapshot(o.schemaSnapshot) ? { schemaSnapshot: normalizeSnapshot(o.schemaSnapshot) } : {},
-		tags: Array.isArray(tagsRaw) ? tagsRaw.map((t) => String(t)) : [],
-		access: typeof o.access === "string" ? o.access : String(o.access ?? ""),
-		...typeof o.freshness === "string" ? { freshness: o.freshness } : {},
-		rules: Array.isArray(rulesRaw) ? rulesRaw.map((r) => {
-			const ro = r ?? {};
-			return {
-				id: String(ro.id ?? ""),
-				kind: String(ro.kind ?? ""),
-				subject: String(ro.subject ?? ""),
-				status: String(ro.status ?? "")
-			};
-		}) : []
-	};
+	return draft;
 }
 const GLOBAL_CHAIN_KEY = "__DATA_VOICE_WRITE_CHAIN__";
+async function fsRmSafe(dir) {
+	try {
+		await rm(dir, {
+			recursive: true,
+			force: true
+		});
+	} catch {}
+}
+/** 清洗标签列表：去空白、去重、单标签 ≤20 字、总数 ≤maxItems */
+function cleanTags(input, maxItems = 20) {
+	if (!Array.isArray(input)) return [];
+	const out = [];
+	for (const item of input) {
+		const t = String(item ?? "").trim().slice(0, 20);
+		if (t && !out.includes(t)) out.push(t);
+		if (out.length >= maxItems) break;
+	}
+	return out;
+}
 var DataVoiceStore = class {
 	dataDir;
-	/** 全局串行写链：跨 HMR 模块实例唯一（挂在 globalThis，参照 connect-lark globalThis 链注释，防 nested transactions）。 */
 	writeChain;
-	/** config 驱动模式（v2）：注册表 = config.sources（volatile 实时 getter），写操作经 onPersist 回调落到 configEditor。 */
 	getSources;
 	onPersist;
 	constructor(dataDir, options) {
 		this.dataDir = path.resolve(dataDir && dataDir.trim() !== "" ? dataDir : path.join(homedir(), ".datavoice"));
 		this.getSources = typeof options?.getSources === "function" ? options.getSources : null;
 		this.onPersist = typeof options?.onPersist === "function" ? options.onPersist : null;
-		const target = this.dataDir;
 		if (!dataDir || dataDir.trim() === "") {
 			const legacy = path.join(homedir(), ".data-voice");
+			const target = this.dataDir;
 			(async () => {
 				try {
 					await stat(legacy);
@@ -428,16 +1034,12 @@ var DataVoiceStore = class {
 		this.writeChain = g[GLOBAL_CHAIN_KEY] ?? Promise.resolve();
 		g[GLOBAL_CHAIN_KEY] = this.writeChain;
 	}
-	/** 把一次写操作接进全局串行链：前序失败不阻塞后续（单条坏档案/坏写不阻塞整库）。 */
 	chain(task) {
-		const run = this.writeChain.then(task);
+		const run = (globalThis[GLOBAL_CHAIN_KEY] || this.writeChain).then(task);
 		const next = run.then(() => void 0, () => void 0);
 		this.writeChain = next;
 		globalThis[GLOBAL_CHAIN_KEY] = next;
 		return run;
-	}
-	profilePath(tenant, sourceId, tableId) {
-		return path.join(this.dataDir, "workspaces", tenant, "sources", sourceId, "tables", tableId, "profile.md");
 	}
 	async readSourceList() {
 		return this.getSources ? this.getSources().map((s) => ({ ...s })) : readRegistry(this.dataDir);
@@ -446,10 +1048,29 @@ var DataVoiceStore = class {
 		if (this.getSources && this.onPersist) await this.onPersist(next);
 		else await writeRegistry(this.dataDir, next);
 	}
+	updateSourceParamsPatch(sourceId, patch) {
+		return this.chain(async () => {
+			const all = await this.readSourceList();
+			const idx = all.findIndex((x) => x.id === sourceId);
+			if (idx < 0) throw new DataVoiceError("not-found", "数据源不存在: " + sourceId);
+			const params = { ...all[idx].params || {} };
+			for (const [k, v] of Object.entries(patch)) if (v === void 0 || v === "") delete params[k];
+			else params[k] = String(v);
+			all[idx] = {
+				...all[idx],
+				params
+			};
+			await this.writeSourceList(all);
+		});
+	}
+	removeTableProfile(tenant, sourceId, tableId) {
+		return this.chain(async () => {
+			await fsRmSafe(path.join(this.dataDir, "workspaces", checkId(tenant, "tenantId"), "sources", checkId(sourceId, "sourceId"), "tables", checkId(tableId, "tableId")));
+		});
+	}
 	listSources() {
 		return this.chain(() => this.readSourceList());
 	}
-	/** 原子「读-改-写」统一入口：无论 config 模式还是文件模式都只过一条串行链，杜绝并发覆盖。 */
 	updateSources(mutator) {
 		return this.chain(async () => {
 			const current = await this.readSourceList();
@@ -480,7 +1101,8 @@ var DataVoiceStore = class {
 			params,
 			createdAt: (/* @__PURE__ */ new Date()).toISOString(),
 			...cfg.lastProbe !== void 0 ? { lastProbe: String(cfg.lastProbe) } : {},
-			...cfg.probeOk !== void 0 ? { probeOk: Boolean(cfg.probeOk) } : {}
+			...cfg.probeOk !== void 0 ? { probeOk: Boolean(cfg.probeOk) } : {},
+			...Array.isArray(cfg.tags) && cfg.tags.length ? { tags: Array.from(new Set(cfg.tags.map((t) => String(t).trim()).filter(Boolean))).slice(0, 20) } : {}
 		};
 		await this.updateSources((cur) => {
 			if (cur.some((s) => s.id === id)) throw new DataVoiceError("dup-id", "源 id 已注册: " + id);
@@ -495,69 +1117,597 @@ var DataVoiceStore = class {
 			return next.length === cur.length ? null : next;
 		}).then(() => void 0);
 	}
-	/** 读档案；档案缺失或 YAML 头损坏 → null（单条坏档案不阻塞整库加载，§10；刷新时重建）。 */
-	async readProfile(tenant, sourceId, tableId) {
-		const file = await this.readProfileFile(tenant, sourceId, tableId);
-		return file ? file.doc : null;
+	profileJsonPath(tenant, sourceId, tableId) {
+		const base = path.join(this.dataDir, "workspaces", checkId(tenant, "tenantId"), "sources", checkId(sourceId, "sourceId"));
+		return tableId !== void 0 ? path.join(base, "tables", checkId(tableId, "tableId"), "profile.json") : path.join(base, "source-profile.json");
 	}
-	/** 读档案（扩展方法，供工具渲染「档案全文 = YAML 头键值行 + 正文」）；缺失/损坏 → null。 */
-	async readProfileFile(tenant, sourceId, tableId) {
-		const t = checkId(tenant, "tenantId");
-		const s = checkId(sourceId, "sourceId");
-		const tb = checkId(tableId, "tableId");
-		const file = this.profilePath(t, s, tb);
-		let text;
+	legacyMdPath(tenant, sourceId, tableId) {
+		return path.join(this.dataDir, "workspaces", checkId(tenant, "tenantId"), "sources", checkId(sourceId, "sourceId"), "tables", checkId(tableId, "tableId"), "profile.md");
+	}
+	async readProfileUnlocked(tenant, sourceId, tableId, sourceKindHint) {
+		const file = this.profileJsonPath(tenant, sourceId, tableId);
 		try {
-			text = await readFile(file, "utf8");
-		} catch {
-			return null;
-		}
-		let head = text;
-		let body = "";
-		if (text.startsWith("---\n")) {
-			const end = text.indexOf("\n---", 4);
-			if (end !== -1) {
-				head = text.slice(4, end);
-				const after = text.slice(end + 5);
-				body = after.startsWith("\n") ? after.slice(1) : after;
+			const raw = await readFile(file, "utf8");
+			try {
+				return normalizeLoadedProfile(JSON.parse(raw));
+			} catch (e) {
+				throw new DataVoiceError("corrupt-profile", "数据档案 JSON 损坏或不合规范（已保留原文件不覆盖）: " + file + "（" + e.message + "）");
 			}
+		} catch (error) {
+			if (error.code !== "ENOENT") throw error;
 		}
-		let raw;
-		try {
-			raw = parseMiniYaml(head);
-		} catch {
-			return null;
+		if (tableId !== void 0) try {
+			const migrated = migrateLegacyMarkdown(await readFile(this.legacyMdPath(tenant, sourceId, tableId), "utf8"), {
+				sourceId,
+				tableId,
+				sourceKind: sourceKindHint || "unknown"
+			});
+			await writeJsonAtomic(file, migrated);
+			return migrated;
+		} catch (error) {
+			if (error.code !== "ENOENT") throw error;
 		}
-		try {
-			return {
-				doc: normalizeDoc(raw),
-				body
-			};
-		} catch {
-			return null;
-		}
+		return null;
 	}
-	/** 写档案：路径 workspaces/<tenant>/sources/<sid>/tables/<tid>/profile.md（YAML 头 + 「## 标签」正文），过全局串行写链。 */
-	async writeProfile(tenant, doc) {
-		if (doc === null || typeof doc !== "object") throw new DataVoiceError("bad-profile", "doc 必须是 ProfileDoc");
-		const t = checkId(tenant, "tenantId");
-		const s = checkId(typeof doc.source === "string" ? doc.source : "", "sourceId");
-		const tb = checkId(typeof doc.table === "string" ? doc.table : "", "tableId");
-		if (typeof doc.updatedAt !== "string") throw new DataVoiceError("bad-profile", "updatedAt 必须是字符串");
-		const file = this.profilePath(t, s, tb);
-		const existing = await this.readProfileFile(t, s, tb).catch(() => null);
-		const body = existing && existing.body.trim() ? existing.body.trimEnd() + "\n" : "## 标签\n";
-		const content = "---\n" + emitYaml(doc) + "\n---\n" + body;
+	async writeProfileUnlocked(tenant, profile) {
+		const clean = normalizeLoadedProfile(profile);
+		await writeJsonAtomic(this.profileJsonPath(tenant, clean.source_id, clean.scope === "table" ? clean.table_name : void 0), clean);
+		return clean;
+	}
+	readProfile(tenant, sourceId, tableId, sourceKindHint) {
+		return this.chain(() => this.readProfileUnlocked(tenant, sourceId, tableId, sourceKindHint));
+	}
+	/** schema 探查/懒建档入口：已有档案只更新 schema 快照，绝不覆盖 overview/rules/pending/note。 */
+	upsertSchemaSnapshot(tenant, opts) {
 		return this.chain(async () => {
-			await mkdir(path.dirname(file), { recursive: true });
-			await writeFile(file, content, "utf8");
+			const existing = await this.readProfileUnlocked(tenant, opts.sourceId, opts.tableId, opts.sourceKind);
+			const next = existing ? withSchemaSnapshot(existing, opts.schema, opts.displayName, opts.access) : createDraftProfile({
+				scope: "table",
+				sourceId: opts.sourceId,
+				sourceKind: opts.sourceKind,
+				tableName: opts.tableId,
+				...opts.displayName ? { displayName: opts.displayName } : {},
+				schemaSnapshot: opts.schema,
+				tags: opts.tags || [],
+				...opts.access ? { access: opts.access } : {}
+			});
+			await this.writeProfileUnlocked(tenant, next);
+			return next;
 		});
 	}
+	proposeRule(tenant, opts) {
+		return this.chain(async () => {
+			const res = buildProposal(await this.readProfileUnlocked(tenant, opts.sourceId, opts.tableId, opts.sourceKind) || createDraftProfile({
+				scope: opts.tableId !== void 0 ? "table" : "source",
+				sourceId: opts.sourceId,
+				sourceKind: opts.sourceKind,
+				...opts.tableId !== void 0 ? { tableName: opts.tableId } : {},
+				...opts.displayName ? { displayName: opts.displayName } : {}
+			}), opts.input, { ...opts.skipCategoryCheck ? { skipCategoryCheck: true } : {} });
+			if (res.proposal) await this.writeProfileUnlocked(tenant, res.nextProfile);
+			return {
+				nextProfile: res.nextProfile,
+				...res.proposal ? { proposal: res.proposal } : {},
+				...res.filtered ? { filtered: res.filtered } : {}
+			};
+		});
+	}
+	approveRule(tenant, opts) {
+		return this.chain(async () => {
+			const res = approveProfileChange(await this.readProfileUnlocked(tenant, opts.sourceId, opts.tableId, opts.sourceKind) || createDraftProfile({
+				scope: opts.tableId !== void 0 ? "table" : "source",
+				sourceId: opts.sourceId,
+				sourceKind: opts.sourceKind,
+				...opts.tableId !== void 0 ? { tableName: opts.tableId } : {},
+				...opts.displayName ? { displayName: opts.displayName } : {}
+			}), {
+				...opts.pendingId ? { pendingId: opts.pendingId } : {},
+				...opts.direct ? { direct: opts.direct } : {}
+			});
+			await this.writeProfileUnlocked(tenant, res.nextProfile);
+			return {
+				nextProfile: res.nextProfile,
+				applied: res.applied,
+				...res.assignedRulesId !== void 0 ? { assignedRulesId: res.assignedRulesId } : {}
+			};
+		});
+	}
+	rejectRule(tenant, sourceId, tableId, pendingId) {
+		return this.chain(async () => {
+			const cur = await this.readProfileUnlocked(tenant, sourceId, tableId);
+			if (!cur) throw new DataVoiceError("not-found", "该数据档案不存在，无待审批提案: " + pendingId);
+			const next = rejectProfileChange(cur, pendingId);
+			await this.writeProfileUnlocked(tenant, next);
+			return next;
+		});
+	}
+	deleteRule(tenant, sourceId, tableId, bucket, rulesId) {
+		return this.chain(async () => {
+			const cur = await this.readProfileUnlocked(tenant, sourceId, tableId);
+			if (!cur) throw new DataVoiceError("not-found", "数据档案不存在");
+			const next = removeRuleEntry(cur, bucket, rulesId);
+			await this.writeProfileUnlocked(tenant, next);
+			return next;
+		});
+	}
+	async listTableProfiles(tenant, sourceId) {
+		const safeTenant = checkId(tenant, "tenantId");
+		const sourcesRoot = path.join(this.dataDir, "workspaces", safeTenant, "sources");
+		const sourceIds = sourceId !== void 0 ? [checkId(sourceId, "sourceId")] : await readdir(sourcesRoot).catch(() => []);
+		const tasks = [];
+		for (const sid of sourceIds) {
+			const tRoot = path.join(sourcesRoot, sid, "tables");
+			const tids = await readdir(tRoot, { withFileTypes: true }).catch(() => []);
+			for (const d of tids) {
+				if (!d.isDirectory()) continue;
+				tasks.push(async () => {
+					try {
+						const p = await this.readProfileUnlocked(safeTenant, sid, d.name);
+						return p ? {
+							tableId: d.name,
+							profile: p
+						} : null;
+					} catch {
+						return null;
+					}
+				});
+			}
+		}
+		const out = [];
+		for (let i = 0; i < tasks.length; i += 32) {
+			const batch = await Promise.all(tasks.slice(i, i + 32).map((fn) => fn()));
+			for (const item of batch) if (item) out.push(item);
+		}
+		return out;
+	}
+	async listSourceProfiles(tenant) {
+		const safeTenant = checkId(tenant, "tenantId");
+		const sourcesRoot = path.join(this.dataDir, "workspaces", safeTenant, "sources");
+		const sourceIds = await readdir(sourcesRoot).catch(() => []);
+		const out = [];
+		for (let i = 0; i < sourceIds.length; i += 32) {
+			const batch = await Promise.all(sourceIds.slice(i, i + 32).map(async (sid) => {
+				try {
+					const p = await this.readProfileUnlocked(safeTenant, sid);
+					return p ? {
+						sourceId: sid,
+						profile: p
+					} : null;
+				} catch {
+					return null;
+				}
+			}));
+			for (const item of batch) if (item) out.push(item);
+		}
+		return out;
+	}
 };
+// src/profile-parse.ts
+/** 从模型输出中提取第一个完整 JSON 对象（容忍代码块围栏或前后说明文字）。 */
+function extractJsonObject(text) {
+	const trimmed = text.trim().replace(/^[~\x60]{3}(?:json)?\s*/i, "").replace(/\s*[~\x60]{3}$/i, "").trim();
+	try {
+		return JSON.parse(trimmed);
+	} catch {}
+	const start = trimmed.indexOf("{");
+	const end = trimmed.lastIndexOf("}");
+	if (start >= 0 && end > start) return JSON.parse(trimmed.slice(start, end + 1));
+	throw new Error("模型未返回有效 JSON（返回内容前 120 字：" + trimmed.slice(0, 120) + "）");
+}
+async function collectStreamText(llm, opts) {
+	let text = "";
+	for await (const chunk of llm.stream(opts)) {
+		const t = chunk;
+		if (t.type === "text" && typeof t.text === "string") text += t.text;
+		else if (t.type === "text-delta" && t.delta && typeof t.delta.text === "string") text += t.delta.text;
+		else if (t.type === "text-delta" && typeof t.text === "string") text += t.text;
+		else if (t.type === "finish") {
+			const reason = t.reason;
+			if (reason?.kind === "error") throw new Error("模型调用失败：" + (reason.failure?.message || "unknown"));
+		}
+	}
+	return text;
+}
+async function parseTextIntoProfileProposals(ctx, store, opts) {
+	let rawText = String(opts.rawText || "").trim();
+	if (opts.overviewOnly && rawText.length < 2 && !opts.useSchema) throw new Error("请先粘贴一段说明资料或输入整理要求，再让 AI 总结成概述");
+	if (rawText.length < 5) {
+		const cols = opts.existingProfile && opts.existingProfile.schemaSnapshot ? opts.existingProfile.schemaSnapshot.columns : [];
+		if (!cols || cols.length === 0) throw new Error(opts.overviewOnly ? "暂未获取到字段结构信息，请直接粘贴一段表说明资料让 AI 总结" : "请先粘贴一段资料内容（至少 5 个字），或先刷新表结构后使用「AI 根据表结构生成」");
+		rawText = "请根据当前表的字段结构快照生成该表的「概述（summary/when_to_use/when_not_to_use/grain/keywords）」以及 3~6 条有价值的候选使用规则（用户明确要求你生成概述，因此本次必须填写 overview 字段；字段含义不确定时用概括表述，严禁编造具体魔法数值）。\n字段结构：\n" + cols.map((c) => "- " + c.name + "（" + (c.type || "string") + "）" + (c.sample !== void 0 && c.sample !== null ? "，示例值: " + JSON.stringify(c.sample) : "")).join("\n");
+	}
+	if (rawText.length > 24e3) throw new Error("单次解析资料过长（上限 24000 字），请分段粘贴");
+	const isTable = opts.tableId !== void 0;
+	const scopeLabel = isTable ? "表「" + opts.tableId + "」的数据档案" : "数据源「" + opts.sourceId + "」的数据源档案";
+	const existingSummary = opts.existingProfile ? JSON.stringify(opts.existingProfile.overview) : "（暂无）";
+	const existingRulesText = opts.existingProfile && opts.existingProfile.rules.length ? opts.existingProfile.rules.map((r) => "#" + r.rules_id + " [" + r.kind + "] " + r.rules_name + "：" + r.content).join("\n") : "（暂无正式规则）";
+	const ovOnlySystemPrompt = [
+		"你是数据档案概述撰写助手。你的唯一任务是：根据用户粘贴的资料与提示词，结合该档案当前已有概述，为" + (isTable ? "这张表" : "这个数据源整体") + "整理出高质量的「概述（overview）」。",
+		"【只生成概述】rules 字段必须输出空数组 []，绝不生成任何规则提案！",
+		"【严格只输出 JSON】格式：{\"overview\":{\"summary\":\"一句话说清这是什么数据/库（不超过60字，具体不空泛）\",\"when_to_use\":\"什么时候用它、适合分析什么问题（写清典型业务场景）\",\"when_not_to_use\":\"什么时候不要用/不适合什么（资料未提及的可基于范围谨慎概括）\",\"grain\":\"数据粒度（仅表级填，如一行=一笔订单；源级填空字符串）\",\"keywords\":[\"核心关键词1\",\"关键词2\",\"业务别名3\"]},\"rules\":[]}",
+		"【忠实与融合】以用户本次粘贴的资料与提示词为主要依据；若已有概述中仍有准确、未被推翻的信息请保留融合；keywords 给 5~8 个最能帮助下次检索选表/选源的业务词（包含资料里提到的俗称或同义词）。",
+		"【不编造】绝不编造资料里没有的具体业务事实、魔法数值、计算公式或枚举值。概述描述的是「数据是什么、适合什么场景用」，不要把具体的查询过滤规则或口令写进概述正文（除非用户明确要求写进概述）。"
+	].join("\n");
+	const systemPrompt = opts.overviewOnly ? ovOnlySystemPrompt : [
+		"你是数据治理助手，负责把用户提供的零散资料解析成结构化的「数据档案（Data Profile）」提案。",
+		isTable ? "本次目标对象是表：提取「这张表本身」的使用说明与规则，不要凭空捏造资料里没有的事实。" : "本次目标对象是数据源（库/数据集整体）：提取「整个数据源/库」层面的概述与跨表通用规则，不要把某一张单表专属的字段细节当成数据源级规则。",
+		"",
+		"严格只输出一个 JSON 对象（不要输出代码块围栏，不要多余解释），格式如下：",
+		"{\"overview\":null,\"rules\":[{\"rules_name\":\"具体规则名称(如利润口径确认/剔除测试数据/毛利率公式)\",\"kind\":\"规则类型\",\"content\":\"规则正文说明\",\"origin\":\"engineer或business\"}]}",
+		"【极其重要】overview 字段：只有当用户明确要求「生成/更新/优化概述、介绍、适用场景、关键词」或者这是「根据表结构从零建档」时，才把 overview 填成 {\"summary\":\"...\",\"when_to_use\":\"...\",\"when_not_to_use\":\"...\",\"grain\":\"...\",\"keywords\":[...]}；否则 overview 一律输出 null，绝不自作主张修改概述！",
+		"【规则完整性】用户资料里提到的每一条具体规则、固定要求、暗号约定、过滤口径都必须逐条提取成独立的 rule 放进 rules 数组，绝不能只写进 content 或漏掉某一条！",
+		"",
+		"规则类型 kind 取值说明：推荐从 [" + SUGGESTED_RULE_KINDS.join("、") + "] 中选最贴切的，也允许使用资料中出现的更具体类型名；「业务规则」是最通用类别。",
+		"特殊类型附加字段要求：",
+		"- 若 kind 为「示例 SQL」，必须额外给出 \"sql\" 字段（只读 SELECT，且含 WHERE/GROUP BY/JOIN 之一），content 写该 SQL 适用场景；",
+		"- 若 kind 为「枚举场景」，必须额外给出 \"cases\":[{\"scene\":\"场景名\",\"values\":[\"枚举值A\",\"枚举值B\"]}]，content 写总体说明；",
+		"- 其他类型只给 rules_name/kind/content/origin 即可（不要硬凑 sql 或 cases）。",
+		"",
+		"origin 判断：资料明确来自数据工程规范/表设计/SQL 规范写 \"engineer\"；来自业务描述/业务习惯写 \"business\"。",
+		"不要编造公式或枚举值：如果用户还附加了指令要求，优先遵循用户的指令要求（包括用户明确指定的自定义规则类型名），但只允许基于提供的资料整理。",
+		"重要：用户粘贴的内容里可能混合了「整理要求」（例如：“帮我把汇率这条归为 A 规则”、“只提取过滤条件不要写公式”、“重点补充一下这张表是干嘛的”），请识别并执行这些整理要求，但不要把整理要求本身当成一条业务规则写进 rules 列表。"
+	].join("\n");
+	const ovOnlyUserPrompt = [
+		"目标对象：" + scopeLabel + "（sourceId=" + opts.sourceId + "）",
+		"",
+		"【当前已有概述】（在此基础上融合优化；若当前为空则直接新建）",
+		existingSummary,
+		"",
+		opts.instruction && opts.instruction.trim() ? "【整理要求】" + opts.instruction.trim() + "\n" : "",
+		"【用户粘贴的资料与提示词（请据此总结概述）】",
+		rawText
+	].join("\n");
+	const userPrompt = opts.overviewOnly ? ovOnlyUserPrompt : [
+		"目标对象：" + scopeLabel + "（sourceId=" + opts.sourceId + "）",
+		"",
+		"【当前档案已有概述】（默认不要改动它！除非用户明确要求改概述才输出 overview，否则保持 null）",
+		existingSummary,
+		"",
+		"【当前档案已有正式规则】（避免重复提取已有规则；若资料是对已有规则的更精确补充，可在 rules_name 上区分）",
+		existingRulesText,
+		"",
+		opts.instruction && opts.instruction.trim() ? "【用户附加解析要求】\n" + opts.instruction.trim() + "\n" : "",
+		"【用户提供的原始资料】",
+		rawText
+	].join("\n");
+	const runStreamWith = async (llmSvc, dmSvc) => {
+		let sel = dmSvc && typeof dmSvc.currentSelection === "function" ? dmSvc.currentSelection() : null;
+		if (!sel || !sel.provider || !sel.model) {
+			const anyLlm = llmSvc;
+			if (typeof anyLlm.listProviders === "function" && typeof anyLlm.listModels === "function") {
+				const provs = anyLlm.listProviders() || [];
+				for (const pv of provs) try {
+					const ms = await anyLlm.listModels(pv.id);
+					if (ms && ms.length > 0) {
+						sel = {
+							provider: pv.id,
+							model: ms[0].id
+						};
+						break;
+					}
+				} catch {}
+			}
+		}
+		if (!sel || !sel.provider || !sel.model) throw new Error("未找到可用的宿主模型配置");
+		return collectStreamText(llmSvc, {
+			provider: sel.provider,
+			model: sel.model,
+			system: systemPrompt,
+			messages: [{
+				role: "user",
+				content: [{
+					type: "text",
+					text: userPrompt
+				}]
+			}],
+			temperature: .2,
+			maxTokens: 4096
+		});
+	};
+	const llmSvc = ctx.get ? ctx.get("llm") : ctx.llm;
+	const dmSvc = ctx.get ? ctx.get("agentDefaultModel") : ctx.agentDefaultModel;
+	if (!llmSvc) throw new Error("当前宿主未提供可用的模型服务（llm），无法运行 AI 解析。你可以手动新增规则，或直接在对话中让 AI 帮你整理后提交提案。");
+	let timer;
+	const timeoutP = new Promise((_, rej) => {
+		timer = setTimeout(() => rej(/* @__PURE__ */ new Error("AI 解析超时（120 秒未返回），请缩短材料后重试")), 12e4);
+	});
+	let outText = "";
+	try {
+		outText = await Promise.race([runStreamWith(llmSvc, dmSvc), timeoutP]);
+	} finally {
+		if (timer) clearTimeout(timer);
+	}
+	const parsed = extractJsonObject(outText);
+	let overviewProposal = false;
+	let ruleProposals = 0;
+	let skipped = 0;
+	if (parsed.overview && typeof parsed.overview === "object") {
+		const ov = parsed.overview;
+		if (String(ov.summary || "").trim() && String(ov.when_to_use || "").trim()) {
+			const ovInput = {
+				action: "update_overview",
+				overview: {
+					summary: String(ov.summary).trim(),
+					when_to_use: String(ov.when_to_use).trim(),
+					...ov.when_not_to_use ? { when_not_to_use: String(ov.when_not_to_use).trim() } : {},
+					...ov.grain ? { grain: String(ov.grain).trim() } : {},
+					keywords: Array.isArray(ov.keywords) ? ov.keywords.map(String).filter(Boolean) : []
+				},
+				rationale: "AI 根据用户提供资料自动整理的概述（本人确认后生效）"
+			};
+			try {
+				if (!isTable) delete ovInput.overview.grain;
+				if ((await store.proposeRule(opts.tenant, {
+					sourceId: opts.sourceId,
+					...opts.tableId ? { tableId: opts.tableId } : {},
+					sourceKind: opts.sourceKind,
+					displayName: opts.displayName,
+					input: ovInput,
+					skipCategoryCheck: true
+				})).proposal) overviewProposal = true;
+				else skipped++;
+			} catch {
+				skipped++;
+			}
+		}
+	}
+	const rawRules = opts.overviewOnly ? [] : Array.isArray(parsed.rules) ? parsed.rules.slice(0, 30) : [];
+	for (const r of rawRules) {
+		if (!r || !r.rules_name || !r.content) {
+			skipped++;
+			continue;
+		}
+		const inp = {
+			action: "add_rule",
+			rules_name: String(r.rules_name),
+			kind: r.kind ? String(r.kind) : "业务规则",
+			content: String(r.content),
+			origin: r.origin === "engineer" ? "engineer" : "business",
+			...r.sql ? { sql: String(r.sql) } : {},
+			...Array.isArray(r.cases) ? { cases: r.cases } : {},
+			rationale: "AI 根据用户粘贴资料自动解析提取（本人确认后生效）"
+		};
+		try {
+			if ((await store.proposeRule(opts.tenant, {
+				sourceId: opts.sourceId,
+				...opts.tableId ? { tableId: opts.tableId } : {},
+				sourceKind: opts.sourceKind,
+				displayName: opts.displayName,
+				input: inp,
+				skipCategoryCheck: true
+			})).proposal) ruleProposals++;
+			else skipped++;
+		} catch {
+			skipped++;
+		}
+	}
+	if (!overviewProposal && ruleProposals === 0) {
+		if (opts.overviewOnly) throw new Error("AI 未能整理出完整概述（需包含一句话概述与适用场景），请补充更具体的说明资料后再试");
+		throw new Error("AI 已阅读资料，但未解析出符合格式的新提案" + (skipped ? "（" + skipped + " 条因缺少必填字段或 SQL 格式不合规范被过滤）" : "（可能资料内容为空泛或与已有档案完全重复）"));
+	}
+	const msg = opts.overviewOnly ? "AI 已根据你粘贴的内容整理出概述提案，已进入下方「待确认提案」区。请确认后点「批准写入」覆盖生效。" : "AI 解析完成：生成 " + (overviewProposal ? "1 项概述更新 + " : "") + ruleProposals + " 条规则提案，已进入下方「待确认提案」区" + (skipped ? "（另跳过 " + skipped + " 条不合规范项）" : "") + "。请确认后点「批准」正式写入。";
+	return {
+		overviewProposal,
+		ruleProposals,
+		skipped,
+		message: msg
+	};
+}
+// src/profile-skills.ts
+const TABLE_MATCHING_SKILL = {
+	name: "datavoice-table-matching",
+	description: "数据档案渐进式找表与规则执行规范（当用户想查数据、指定或 @ 了表、需要按数据档案规则分析时使用）：指定表直接遵守预读注入的档案规则；未指定表时用核心关键词召回 Top 候选、批量读取 2~3 张表档案对比与样本验证，减少工具轮次；多轮才找准后触发回溯反哺。",
+	whenToUse: "用户提出数据查询/分析需求（无论是否指定表或 @ 了表），需要找表、按数据档案规则取数分析时使用。",
+	content: [
+		"# datavoice-table-matching — 数据档案驱动的找表与规则执行规范",
+		"",
+		"## 一、两种入口与「档案规则什么时候生效」",
+		"1. **入口 A：用户已指定了表/源（如 @demo.orders、直接说用 sales_dw 的 orders 表）**",
+		"   - 数说插件会在用户消息旁自动预读并注入该表的【数据档案正式规则】（含表规则与源级规则）和少量样本（消息中带 <referenced-data-sources> 与「目标表数据档案」段）。",
+		"   - **必须逐条阅读并严格遵守这些已注入的正式规则**——包括其中的「暗号/固定话术要求」「反问规则（先问用户再查）」「业务过滤规则」「计算公式」「连表规则」。这些规则的优先级高于样本数据的直觉推断！",
+		"   - 若上下文里已经附带了数据档案规则，**不要再重复调用 datavoice_read_profile**，直接按规则执行；若上下文只有样本没附规则（例如旧格式标签），才主动调 datavoice_read_profile 读取。",
+		"   - **取数工具使用要点（避免绕路与误判口径）**：优先直接用 datavoice_query 的只读 SQL 完成统计（一次 queries 数组可批量跑多条 SQL）。sqlite / pg / mysql / bq(BigQuery) / clickhouse 均已支持原生 SQL 下推，返回 scope=\"full\" 即为源库全表精确结果（tableId 传唯一短表名或 dataset.table 均可自动匹配；SQL 正文里推荐写 dataset.table 完整表名（BQ 也可写 project.dataset.table 或反引号全名），写唯一裸表名时插件也会自动补全源配置的 dataset 前缀）。**严禁**把 scope=\"sample\"（含 scopeNote 样本警告）的内存库统计结果当作全表精确数字汇报；若意外拿到 sample 结果或原生下推报错，先用清晰错误信息修正 SQL（1~2 次内解决），不要无目的盲试表名或默认转去 bash 调 bq CLI（bash 双引号内反引号会被 shell 当命令替换吃掉）。",
+		"2. **入口 B：用户只说了想查什么数据，没有指定具体表** → 按下面「少轮次渐进找表四步」执行。",
+		"",
+		"## 二、未指定表时：少轮次渐进找表（目标 2~4 次工具内找准候选表）",
+		"- **第 1 步 · 提炼核心关键词并检索（1 次工具）**：先理解用户到底想分析什么业务对象/指标，提炼 **2~5 个核心业务名词关键词**（例如用户问「这个月各平台卖货收入如何」→ 提炼「订单 销售 收入 渠道」，不要整句照搬），调用一次 datavoice_profile_overviews({ keyword: \"词1 词2\", limit: 12 })（若已知限定某数据源可加 sourceId）。",
+		"  工具会在所有档案头部元数据（概述 summary / 适用 when_to_use / 不适用 when_not_to_use / 关键词 keywords）中打分排序，只返回 Top 候选（带 totalMatchingTables / returnedTables）。若返回 zeroKeywordHit: true，换一组更贴近业务的上位词再试**最多 1 次**；仍 0 命中就停止穷举，直接问用户确认数据方向。",
+		"- **第 2 步 · 批量读取 2~3 张候选表完整档案对比（1~2 次工具）**：从上一步结果里挑最像的 **2~3 张候选表**（结合 overview_status、summary、when_to_use、when_not_to_use），调 datavoice_read_profile({ sourceId, tableIds: [\"表A\", \"表B\"] }) **一次批量读取它们的正式规则与源级规则进行对比**（若候选在不同数据源，可同时发多个 datavoice_read_profile 调用）。",
+		"- **第 3 步 · 一次批量样本反查验证（0~1 次工具）**：如果对比规则后仍分不清哪张表最合适（或字段枚举值不确定），用**一次** datavoice_query({ sourceId, queries: [{ name: \"t1\", sql: \"...\" }, { name: \"t2\", sql: \"...\" }] }) 批量拉少量样本/枚举分布同时验证多张表，选定最契合用户需求的表。",
+		"- **第 4 步 · 先澄清再取数**：若选定表的规则中存在「反问规则」且命中当前问题，必须先向用户提问澄清（用 ask_user_question 给选项）；确认后按全部正式规则执行 datavoice_query 完成分析。",
+		"",
+		"## 三、严格节制的回溯意识（联动 datavoice-rules-archive，禁止每次使用都回溯！）",
+		"正常使用且顺利找到表、1~2 次 SQL 就准确拿到结果时**绝对不要发起回溯**，严禁「每用一次表就写一条规则/关键词」。只有出现明显的「高成本探索才找到」「因为档案没写清而错失了本该用的表返工」「用户补充了档案外的新信息」或「取数绕路/口径踩坑或用户主动复盘」时，才在回答完用户问题后按 datavoice-rules-archive Skill 提出精简的回溯补全建议。"
+	].join("\n")
+};
+const RULES_ARCHIVE_SKILL = {
+	name: "datavoice-rules-archive",
+	description: "数据档案规范、经验反哺与回溯回填（当用户补充口径/规则、纠正 AI 错误、AI 找表或用表取数多轮绕路/样本口径踩坑、或用户复盘追问「刚才怎么绕了弯路/要不要把口径或示例 SQL 沉淀进数据档案/回填档案」时使用）：三分类判断、规则与自定义类型、概述关键词增量补充、提交待确认提案由用户审批。",
+	whenToUse: "用户纠正口径或补充规范、说「记住/写进数据档案/回填档案」，用户追问复盘刚才为什么绕路/问有哪些经验值得沉淀，或 AI 在找表/用表取数中经历 3 次以上报错或绕路才拿到准确结果、因样本口径造成误导需要回溯时，加载本 Skill。",
+	content: [
+		"# datavoice-rules-archive — 数据档案规范、经验反哺与回溯回传",
+		"",
+		"## 一、铁律与写入纪律",
+		"- 数据档案落盘为纯 JSON，只有代码能写文件；你只能通过工具传参，绝不能直接改文件。",
+		"- 未获用户批准的内容只进 pending 待审批区，不分配正式编号；用户批准后才入库发号。pending 里的提案不得当作正式规则执行。",
+		"",
+		"## 二、三分类写入过滤（工具强制校验 category_check）",
+		"- must_write（真正必须写）：跨会话稳定复用的业务口径、固定过滤条件、指标公式、通用反问规则、稳定的连表规则，或用户明确要求长期记住的约定（如使用某表时要说的暗号）。进入 pending。",
+		"- not_allowed（不能写）：一次性临时条件、具体数值结果（如「今天成交额 338163 元」——数字是数据会过时，不是规则！）、密钥/密码等敏感信息、未确认的猜测。直接丢弃。",
+		"- not_now（暂不需要现在写）：只在单次场景用过未验证通用性、schema 已有的字段清单、完全重复的内容。",
+		"- AI 调 datavoice_rule_propose 时必须提供 rationale（写入理由 ≥10 字）。",
+		"",
+		"## 三、规则结构（规则名称 + 类型标签）",
+		"每条规则由 rules_name（规则名称，如「使用暗号要求」）、kind（规则类型标签，默认「业务规则」，可选计算公式/枚举场景/反问规则/连表规则/示例 SQL，也支持用户自定义如「A 规则」）、content（规则正文）组成。附加字段：sql（示例 SQL 类型必填，其它类型也可选填只读 SQL）、cases（枚举场景可选 [{scene, values}]）。注意：origin（engineer/business）只是来源元数据，界面不单独作为分类展示，不用纠结。",
+		"",
+		"## 四、标准操作（提案、对话确认直接写入、批准 pending）",
+		"1. 先读档案查重（避免重复）。用户未确认时调 datavoice_rule_propose（category_check=\"must_write\", rationale, rules_name, kind, content）提交待审批。",
+		"2. 用户在对话中已明确同意（如「同意」「写进去」）：调 datavoice_rule_review（action=\"approve_direct\"，传 rules_name、kind、content 等）立即入库；若批准已有 pending 调 action=\"approve\"（带 pendingId）或 \"approve_all\"。",
+		"3. 概述更新：action=\"update_overview\" 只传需要修改的字段；其中 keywords 会做「并集合并（只增不减）」，方便只补充新关键词而不冲掉旧关键词。",
+		"",
+		"## 五、回溯自进化（什么时候触发、改哪个位置、严禁滥用）",
+		"### 【最高铁律：严禁每次使用都回溯】",
+		"- **绝大多数正常使用（1~2 次检索就找准表、用户没有补充新信息、计算顺利）绝对不要触发回溯、不要提任何补全建议、不要写提案！**",
+		"- 回溯的目的是「**让 AI 下一次更快、更准地找到这张表、用对这张表**」，只针对真实暴露出来的找表/用表障碍或用户新教给你的知识，不做无信息增量的形式主义优化，不给档案刷垃圾规则。",
+		"",
+		"### 【触发条件：只有以下情况才做回溯自进化】",
+		"**条件 1：探索成本过高才找到表（花很久、调了很多轮工具才找到）**",
+		"- 你为了找准表调用了 **3 次以上**检索/列源/列工具才锁定目标表，耗费了很多轮次。",
+		"- 反思根因：目标表的**关键词（keywords）、一句话概述（summary）或适用场景（when_to_use）**里是不是漏了用户这次提需求用的业务叫法/概念？",
+		"",
+		"**条件 2：因为档案没写清楚而「错失了这张表」，绕路后才发现是它（最典型的自进化场景）**",
+		"- 你一开始根据某张表的概述或 when_to_use / when_not_to_use 判断它**「不是目标表」而排除了它**，先去试了别的表、查了数据发现不对，绕了一大圈最后才不得不回来用它、结果它正好是对的！",
+		"- 反思根因：这张表的概述把它**写窄了、写偏了，或者 when_not_to_use（不适用场景）里误写了本不该排除的边界**。",
+		"- 优化方向（要能防止下次再次误排除）：补充缺失的关键词/业务别名，修正或扩充 summary 与 when_to_use，**特别检查并修正 when_not_to_use 里误导你排除它的描述**！",
+		"",
+		"**条件 3：用户在沟通中补充了档案里没有的信息（含用户问「这个表是干什么的」之后纠偏/补充）**",
+		"- 用户主动问你「这个表是干什么的、用来分析什么的」，你解释后用户纠正了你，或补充了一些**AI 原本不知道、档案里也没写**的业务背景、实际用途、口径细节；",
+		"- 或者用户在对话中直接告诉你关于某张表的新的业务事实与用法规范。",
+		"- 此时把用户补充的信息整理清楚，**先判断它应该写在哪个位置、叫什么名字/类型**，并在提交前向用户说明你的归口理由：",
+		"  - **帮助找表/选表的信息**（这张表真实是干啥的、什么业务场景用、有什么别名/俗称、什么时候不该用它）→ 写进**概述 overview**（summary / when_to_use / when_not_to_use / keywords），不占用规则编号；",
+		"  - **规范怎么用/算/过滤/关联的约束**（如有效状态口径、金额公式、剔除测试数据、必须先问用户什么、固定约定等）→ 写成一条**正式规则**（选好 kind 类型如「业务规则」「计算公式」「反问规则」等，起一个见名知意的 rules_name 如「有效订单口径」「使用暗号约定」）；",
+		"  - **便于人工/分类管理的分组标签**（如「零售」「售后」「核心主表」等简短分类词）→ 建议作为**标签 tags**（若写源标签需用户确认源范围），说明标签与概述关键词的区别。",
+		"",
+		"**条件 4：用表取数绕路、口径被样本误导纠偏，或用户主动复盘追问「要不要回填数据档案」**",
+		"- 触发信号（满足任一即可进入本 Skill 评估，但仍需过三分类过滤）：",
+		"  ① 表虽然已由用户 @ 指定，但你在**取数或确认口径**上连续报错/盲试了 **3 次以上**（例如 tableId 格式反复报错、把工具抽样内存库的聚合数字误当全表结果、转去 bash 手写 SQL 因引号/方言问题多次失败）才拿到可信全量结果；",
+		"  ② 你在回答后发现了「样本口径 vs 全量口径」「漏过滤某状态/标记字段」等会影响统计结果准确性的口径问题并做了纠偏；",
+		"  ③ **用户在对话中追问复盘**：如「刚才怎么绕了弯路」「有没有值得沉淀的口径/规则」「看看能不能触发数据档案回填/帮我把经验回填一下」——遇到这类明确复盘或回填请求，**必须立即加载本 Skill 并执行三分类评估与提案动作**，不要只口头总结不调用工具！",
+		"- 这类场景怎么提炼（只写跨会话有用的知识，不写临时现象）：",
+		"  - **值得写（must_write）**：① 该表稳定的业务统计口径/分组维度（如「按什么字段区分业务分类、分类枚举值代表什么业务含义」）；② 验证过正确的标准只读**示例 SQL**（kind=\"示例 SQL\" 或在规则中附带 sql，让下次 AI 直接照写一次查准）；③ 稳定的查询边界/先问规则（如「统计总数时需先确认是否包含 inactive/已停用记录」这类稳定的口径前提可写成**反问规则**，不必武断写死包含或排除）。",
+		"  - **严禁写（not_allowed / not_now）**：① 本次查询查到的具体数字结果（如「SH 有 395 条、AI 有 257 条」——数字会变，不是规则！）；② 已修复的工具 bug 或一次性报错描述（如「datavoice_query 对 BQ 只抽 500 行有缺陷」——这属于工具代码问题，不该变成给未来用户的业务规则）；③ 你没验证过、靠猜的过滤口径（如未确认就直接写「必须排除 inactive」，应写成反问规则或先问用户）。",
+		"- **提交方式**：若用户已明确要求「回填/帮我提交提案/看看能不能触发回填」，直接调用 datavoice_rule_propose（category_check=\"must_write\"，填 rules_name、kind、content、可选 sql、rationale ≥10 字）提交到侧边栏「待确认提案」（**未经用户明确说批准，不要用 approve_direct 直接生效**），提交后在回复里用清单列出你提交了哪几条、分别属于什么类型，并提示用户去侧边栏「数据档案 → 待确认提案」审批。若用户只是随口一问未授权提交，则先列出建议清单并询问是否提交提案。",
+		"### 【回溯反馈怎么说与怎么落地（克制、具体、用户拍板）】",
+		"- 在答完用户当前问题之后，用 **2~4 句话**反馈：① 这次为什么费了几轮/错失了哪张表，档案里具体哪段描述或哪个关键词缺失/误导了；② 建议具体改哪个位置、补成什么内容（例如「建议在关键词里补『履约』『发货时效』，并把 when_not_to_use 中『不用于时效分析』改为『明细履约时长分析需关联 xxx 表』」）；③ 询问用户「要不要按这个方案更新到这张表的档案里？」。",
+		"- 若用户明确同意：调 datavoice_rule_review（action=\"approve_direct\"）直接写入对应位置（更新概述传 overview，补关键词会自动做并集合并只增不减；新增规则传 rules_name、kind、content）。",
+		"- 若用户未明确同意、只让你先列方案：调 datavoice_rule_propose（action=\"update_overview\" 或默认 add_rule，category_check=\"must_write\"，rationale ≥10 字）提交到侧边栏「待确认提案」，等用户点批准后才正式生效。"
+	].join("\n")
+};
+const DATA_PROFILE_SKILLS = [TABLE_MATCHING_SKILL, RULES_ARCHIVE_SKILL];
+// src/optional-deps.ts
+const execFileP$7 = promisify(execFile);
+const localRequire = createRequire(import.meta.url);
+const OPTIONAL_DEPS = {
+	xlsx: {
+		key: "xlsx",
+		pkg: "xlsx",
+		version: "0.18.5",
+		moduleId: "xlsx",
+		label: "Excel 文件支持（.xlsx / .xls）",
+		sizeHint: "约 7 MB"
+	},
+	mysql2: {
+		key: "mysql2",
+		pkg: "mysql2",
+		version: "3.27.0",
+		moduleId: "mysql2/promise",
+		label: "MySQL 数据库连接器",
+		sizeHint: "约 2 MB"
+	},
+	hyparquet: {
+		key: "hyparquet",
+		pkg: "hyparquet",
+		version: "1.35.3",
+		moduleId: "hyparquet",
+		label: "Parquet 文件支持（.parquet）",
+		sizeHint: "约 0.3 MB"
+	}
+};
+let currentDataDir = path.join(os.homedir(), ".datavoice");
+function configureOptionalDeps(dataDir) {
+	if (dataDir && typeof dataDir === "string" && dataDir.trim()) currentDataDir = dataDir;
+}
+function optionalDepsDir() {
+	return path.join(currentDataDir, "optional-deps");
+}
+function getOptionalDepSpec(key) {
+	const spec = OPTIONAL_DEPS[String(key || "")];
+	if (!spec) throw new DataVoiceError("bad-params", "未知的可选组件标识: " + String(key));
+	return spec;
+}
+/** 供其它模块按说明文案提示用的组件信息 */
+function optionalDepMeta(key) {
+	const s = OPTIONAL_DEPS[key];
+	return s ? {
+		label: s.label,
+		sizeHint: s.sizeHint
+	} : null;
+}
+/** 构造 npm 安装参数数组（纯函数，供单测验证白名单与参数安全性） */
+function buildOptionalInstallArgs(key, targetDir) {
+	const spec = getOptionalDepSpec(key);
+	return [
+		"install",
+		"--prefix",
+		targetDir || optionalDepsDir(),
+		"--no-save",
+		"--no-audit",
+		"--no-fund",
+		"--ignore-scripts",
+		spec.pkg + "@" + spec.version
+	];
+}
+/** 从两个允许的位置解析模块入口文件绝对路径：1) 插件常规依赖路径 2) 数说 optional-deps 目录 */
+function resolveEntryFile(spec) {
+	if (process.env.DATAVOICE_DISABLE_BUNDLED_OPT_DEPS !== "1") try {
+		return localRequire.resolve(spec.moduleId);
+	} catch {}
+	try {
+		return createRequire(path.join(optionalDepsDir(), "package.json")).resolve(spec.moduleId);
+	} catch {}
+	throw new DataVoiceError("optional-dep-missing", "[可选组件未安装:" + spec.key + "] " + spec.label + "需安装 " + spec.pkg + "@" + spec.version + "（" + spec.sizeHint + "）。仅在首次使用时安装一次，不使用则无需安装；点下方「立即安装」即可自动完成。");
+}
+/** 同步加载可选 CJS 依赖（xlsx、mysql2/promise） */
+function loadOptionalSync(key) {
+	const entry = resolveEntryFile(getOptionalDepSpec(key));
+	return (entry.startsWith(optionalDepsDir()) ? createRequire(path.join(optionalDepsDir(), "package.json")) : localRequire)(entry);
+}
+/** 异步加载可选依赖（ESM 如 hyparquet 或 CJS 通用） */
+async function loadOptionalAsync(key) {
+	const entry = resolveEntryFile(getOptionalDepSpec(key));
+	const mod = await import(pathToFileURL(entry).href);
+	return mod && mod.default && !mod.asyncBufferFromFile && typeof mod.default === "object" ? {
+		...mod.default,
+		...mod
+	} : mod && mod.default && typeof mod.read === "function" ? mod.default : mod;
+}
+const installingMap = /* @__PURE__ */ new Map();
+/** 用户点击确认后才执行：将白名单组件安装到 <dataDir>/optional-deps（并发去重，同一组件只装一次） */
+async function installOptionalDep(key) {
+	const spec = getOptionalDepSpec(key);
+	const exist = installingMap.get(key);
+	if (exist) {
+		await exist;
+		return spec.label + " 已安装";
+	}
+	const dir = optionalDepsDir();
+	const task = (async () => {
+		fs.mkdirSync(dir, { recursive: true });
+		const args = buildOptionalInstallArgs(key, dir);
+		try {
+			await execFileP$7("npm", args, {
+				timeout: 15e4,
+				maxBuffer: 16777216
+			});
+		} catch (e) {
+			const msg = String(e?.stderr || e?.message || e).replace(/\s+/g, " ").trim().slice(0, 220);
+			throw new DataVoiceError("optional-install-failed", "安装「" + spec.label + "」未完成：" + msg + "。你可以稍后重试，或在终端手动执行：npm install --prefix " + dir + " " + spec.pkg + "@" + spec.version);
+		}
+		const entry = path.join(dir, "node_modules", spec.pkg);
+		if (!fs.existsSync(entry)) throw new DataVoiceError("optional-install-failed", "安装目录未生成 " + spec.pkg + " 文件，请重试");
+		resolveEntryFile(spec);
+	})();
+	installingMap.set(key, task);
+	try {
+		await task;
+	} finally {
+		installingMap.delete(key);
+	}
+	return spec.label + " 已安装（" + spec.pkg + "@" + spec.version + "）";
+}
 // src/adapters/local.ts
-const nodeRequire = createRequire(import.meta.url);
 function xlsxMod() {
-	return nodeRequire("xlsx");
+	return loadOptionalSync("xlsx");
 }
 function sheetVal(v) {
 	if (v instanceof Date) return v.toISOString().slice(0, 10);
@@ -581,6 +1731,7 @@ async function readSheetRecords(file) {
 			return out;
 		});
 	} catch (error) {
+		if (error?.code === "optional-dep-missing") throw error;
 		throw new DataVoiceError("bad-data", "Excel 文件读取失败（非有效 xlsx/xls 或无数据）: " + path.basename(file) + "（" + error.message + "）");
 	}
 }
@@ -652,17 +1803,136 @@ function inferColumnType(values) {
 async function resolveTableFile(root, tableId) {
 	const st = await stat(root).catch(() => null);
 	const candidates = [];
-	if (st?.isFile()) candidates.push(root);
-	else if (st?.isDirectory()) {
-		const rel = tableId.split("__").join(path.sep);
-		for (const ext of TABLE_EXTS) candidates.push(path.join(root, rel + "." + ext));
+	const rawTid = String(tableId || "").trim();
+	if (!rawTid || rawTid.includes("..") || rawTid.startsWith("/") || rawTid.startsWith("\\") || rawTid.includes("\0")) throw new DataVoiceError("bad-table", "表名不合法: " + tableId);
+	if (st?.isFile()) {
+		const baseName = path.basename(root);
+		const stem = baseName.slice(0, baseName.length - extOf(baseName).length - 1);
+		if (rawTid !== baseName && rawTid !== stem) throw new DataVoiceError("bad-table", "单文件源中不存在表: " + tableId);
+		candidates.push(root);
+	} else if (st?.isDirectory()) {
+		const rootAbs = path.resolve(root);
+		const rootPrefix = rootAbs.endsWith(path.sep) ? rootAbs : rootAbs + path.sep;
+		const rel = rawTid.split("__").join(path.sep);
+		for (const ext of TABLE_EXTS) {
+			const full = path.resolve(rootAbs, rel + "." + ext);
+			if (!full.startsWith(rootPrefix)) throw new DataVoiceError("bad-table", "表路径超出数据源目录范围，已拒绝: " + tableId);
+			candidates.push(full);
+		}
 	}
-	for (const c of candidates) if ((await stat(c).catch(() => null))?.isFile()) return c;
+	const realRoot = await realpath(root).catch(() => path.resolve(root));
+	const realPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+	for (const c of candidates) if ((await stat(c).catch(() => null))?.isFile()) {
+		const realFile = await realpath(c).catch(() => "");
+		if (st?.isDirectory() && (!realFile || !realFile.startsWith(realPrefix))) throw new DataVoiceError("bad-table", "表路径经符号链接指向数据源目录之外，已拒绝: " + tableId);
+		return realFile || c;
+	}
 	throw new DataVoiceError("bad-table", "表未找到: " + tableId);
+}
+/** 流式读取 CSV/TSV 前 limit+1 条逻辑记录（支持引号内逗号与换行），读满即关闭流，避免大文件全量载入内存 */
+async function readDelimitedHead(file, delim, maxRecords) {
+	const { createReadStream } = await import("node:fs");
+	return new Promise((resolve, reject) => {
+		const stream = createReadStream(file, {
+			encoding: "utf8",
+			highWaterMark: 65536
+		});
+		const out = [];
+		let cur = [], field = "", inQuotes = false, firstChunk = true, settled = false, carry = false;
+		const finish = () => {
+			if (settled) return;
+			settled = true;
+			stream.destroy();
+			resolve(out.filter((r) => !(r.length === 1 && r[0].trim() === "")));
+		};
+		const pushField = () => {
+			cur.push(field);
+			field = "";
+		};
+		const pushRow = () => {
+			pushField();
+			if (cur.length > 1 || cur.length === 1 && cur[0] !== "") out.push(cur);
+			cur = [];
+		};
+		stream.on("data", (chunk) => {
+			if (settled) return;
+			let s = String(chunk);
+			if (firstChunk) {
+				firstChunk = false;
+				if (s.charCodeAt(0) === 65279) s = s.slice(1);
+			}
+			let startIdx = 0;
+			if (carry) {
+				carry = false;
+				if (s[0] === String.fromCharCode(34)) {
+					field += String.fromCharCode(34);
+					startIdx = 1;
+				} else inQuotes = false;
+			}
+			for (let i = startIdx; i < s.length; i++) {
+				const c = s[i];
+				if (inQuotes) {
+					if (c === String.fromCharCode(34)) {
+						if (i === s.length - 1) {
+							carry = true;
+							break;
+						}
+						if (s[i + 1] === String.fromCharCode(34)) {
+							field += String.fromCharCode(34);
+							i++;
+						} else inQuotes = false;
+					} else field += c;
+				} else if (c === String.fromCharCode(34)) inQuotes = true;
+				else if (c === delim) pushField();
+				else if (c === "\n" || c === "\r") {
+					if (c === "\r" && i + 1 < s.length && s[i + 1] === "\n") i++;
+					pushRow();
+					if (out.length >= maxRecords) {
+						finish();
+						return;
+					}
+				} else field += c;
+			}
+		});
+		stream.on("end", () => {
+			if (settled) return;
+			if (field !== "" || cur.length) pushRow();
+			settled = true;
+			resolve(out.filter((r) => !(r.length === 1 && r[0].trim() === "")));
+		});
+		stream.on("error", (e) => {
+			if (!settled) {
+				settled = true;
+				reject(e);
+			}
+		});
+	});
+}
+/** shared：root + tableId → 归一化 ColumnSchema（各库 schema 差异在此归一化，设计 §6）。 */
+function extOf(file) {
+	return path.extname(file).toLowerCase().replace(/^\./, "");
+}
+function describeRecords(recs, label) {
+	if (recs.length === 0) throw new DataVoiceError("bad-data", "表为空或无对象记录: " + label);
+	const keys = [];
+	for (const r of recs) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
+	return {
+		columns: keys.map((name) => {
+			const values = recs.map((r) => r[name] === void 0 || r[name] === null ? "" : String(r[name])).filter((v) => v !== "");
+			const nullable = recs.some((r) => r[name] === void 0 || r[name] === null || r[name] === "");
+			return {
+				name,
+				type: inferColumnType(values),
+				nullable,
+				...values.length > 0 ? { sample: values[0] } : {}
+			};
+		}),
+		probedAt: (/* @__PURE__ */ new Date()).toISOString()
+	};
 }
 async function readParquetRecords(file, limit = 2e3) {
 	try {
-		const { asyncBufferFromFile, parquetRead, toJson } = await import("hyparquet");
+		const { asyncBufferFromFile, parquetRead, toJson } = await loadOptionalAsync("hyparquet");
 		const buf = await asyncBufferFromFile(file);
 		const records = [];
 		await parquetRead({
@@ -683,31 +1953,11 @@ async function readParquetRecords(file, limit = 2e3) {
 			return o;
 		});
 	} catch (error) {
+		if (error?.code === "optional-dep-missing") throw error;
 		throw new DataVoiceError("bad-data", "Parquet 文件读取失败: " + path.basename(file) + "（" + error.message + "）");
 	}
 }
-function describeRecords(recs, label) {
-	if (recs.length === 0) throw new DataVoiceError("bad-data", "表为空或无对象记录: " + label);
-	const keys = [];
-	for (const r of recs) for (const k of Object.keys(r)) if (!keys.includes(k)) keys.push(k);
-	return {
-		columns: keys.map((name) => {
-			const values = recs.map((r) => r[name] === void 0 || r[name] === null ? "" : String(r[name])).filter((v) => v !== "");
-			const nullable = recs.some((r) => r[name] === void 0 || r[name] === null || r[name] === "");
-			return {
-				name,
-				type: inferColumnType(values),
-				nullable,
-				...values.length > 0 ? { sample: values[0] } : {}
-			};
-		}),
-		probedAt: (/* @__PURE__ */ new Date()).toISOString()
-	};
-}
-function extOf(file) {
-	return path.extname(file).toLowerCase().replace(/^\./, "");
-}
-/** shared：root（目录或文件）→ 表清单。demo 适配器复用（设计：demo = rootPath 指向包内 assets/demo 的 local 特例）。 */
+/** shared：root（目录或文件）→ 表清单。demo 适配器复用。 */
 async function listTablesInRoot(root, cfg) {
 	let st;
 	try {
@@ -735,7 +1985,6 @@ async function listTablesInRoot(root, cfg) {
 	}
 	return refs;
 }
-/** shared：root + tableId → 归一化 ColumnSchema（各库 schema 差异在此归一化，设计 §6）。 */
 async function describeTableInRoot(root, _cfg, tableId) {
 	const file = await resolveTableFile(root, tableId);
 	const ext = extOf(file);
@@ -796,7 +2045,7 @@ async function sampleTableInRoot(root, _cfg, tableId, n) {
 	const file = await resolveTableFile(root, tableId);
 	const ext = extOf(file);
 	if (ext === "csv" || ext === "tsv") {
-		const rows = parseDelimited(await readFile(file, "utf8"), ext === "tsv" ? "	" : ",");
+		const rows = await readDelimitedHead(file, ext === "tsv" ? "	" : ",", limit + 1);
 		if (rows.length === 0) return [];
 		const header = rows[0].map((h) => h.trim());
 		return rows.slice(1, 1 + limit).map((r) => {
@@ -937,7 +2186,7 @@ const sqliteAdapter = {
 	}
 };
 // src/adapters/pg.ts
-const execFileP$7 = promisify(execFile);
+const execFileP$6 = promisify(execFile);
 const MAX_ROWS$2 = 2e3;
 const TABLE_ID = /^[A-Za-z0-9_.-]+$/;
 function findPsql() {
@@ -1049,7 +2298,7 @@ async function queryPg(conn, sql, mode, readOnly, timeoutMs = 3e4) {
 				"-c",
 				sql
 			];
-			const { stdout } = await execFileP$7(psql, args, {
+			const { stdout } = await execFileP$6(psql, args, {
 				env: {
 					...env,
 					PGCONNECT_TIMEOUT: "5"
@@ -1162,7 +2411,7 @@ const pgAdapter = {
 		guide: "推荐安装 psql 客户端；若本机无 psql，插件自动使用 python3 + psycopg2（pip install psycopg2-binary）"
 	}],
 	async listTables(cfg) {
-		return parseCsv(await runPsql(pgConnOf(cfg), "SELECT table_schema, table_name FROM information_schema.tables WHERE table_type='BASE TABLE' AND table_schema NOT IN ('pg_catalog','information_schema') ORDER BY table_schema, table_name")).map((r) => {
+		return parseCsv(await runPsql(pgConnOf(cfg), "SELECT table_schema, table_name FROM information_schema.tables WHERE table_type='BASE TABLE' AND table_schema NOT IN ('pg_catalog','information_schema') ORDER BY table_schema, table_name LIMIT 2000")).map((r) => {
 			const schema = String(r.table_schema || "public");
 			const name = String(r.table_name || "");
 			const tid = schema === "public" ? name : schema + "." + name;
@@ -1281,7 +2530,7 @@ function scopeHasSheets(sc) {
 function scopeHasBq(sc) {
 	return sc.includes("bigquery") || sc.includes("cloud-platform");
 }
-const execFileP$6 = promisify(execFile);
+const execFileP$5 = promisify(execFile);
 let configuredDataDir = "";
 function configureCredentials(dataDir) {
 	configuredDataDir = dataDir;
@@ -1609,7 +2858,7 @@ let cachedProfiles = null;
 async function listLarkProfiles(force = false) {
 	if (!force && cachedProfiles && Date.now() - cachedProfiles.at < 2e4) return cachedProfiles.list;
 	try {
-		const { stdout } = await execFileP$6("lark-cli", ["profile", "list"], {
+		const { stdout } = await execFileP$5("lark-cli", ["profile", "list"], {
 			timeout: 1e4,
 			maxBuffer: 4194304
 		});
@@ -2169,7 +3418,7 @@ async function feishuDirectApi(appId, appSecret, brand, method, apiPath, params,
 	return j.data !== void 0 ? j.data : j;
 }
 // src/adapters/remote-links.ts
-const execFileP$5 = promisify(execFile);
+const execFileP$4 = promisify(execFile);
 function findCli(name, envVar) {
 	const cands = [];
 	if (envVar && process.env[envVar]) cands.push(process.env[envVar]);
@@ -2183,7 +3432,7 @@ function findCli(name, envVar) {
 }
 async function runCliJson(cli, args, timeoutMs = 3e4) {
 	try {
-		const { stdout } = await execFileP$5(cli, args, {
+		const { stdout } = await execFileP$4(cli, args, {
 			timeout: timeoutMs,
 			maxBuffer: 33554432
 		});
@@ -2977,7 +4226,7 @@ async function resolveLinkInfo(rawUrl) {
 	}
 }
 // src/adapters/bq.ts
-const execFileP$4 = promisify(execFile);
+const execFileP$3 = promisify(execFile);
 function safeIdent(s, label) {
 	const v = String(s || "").trim();
 	if (!/^[A-Za-z0-9_]+$/.test(v)) throw new DataVoiceError("bad-table", label + " 标识符不合法: " + v.slice(0, 60));
@@ -3017,7 +4266,7 @@ let gcloudProjectCache = null;
 async function gcloudDefaultProject() {
 	if (gcloudProjectCache && Date.now() - gcloudProjectCache.at < 6e4) return gcloudProjectCache.val;
 	try {
-		const { stdout } = await execFileP$4("gcloud", [
+		const { stdout } = await execFileP$3("gcloud", [
 			"config",
 			"get-value",
 			"project"
@@ -3140,7 +4389,7 @@ async function inspectBqAccess() {
 	const activeOptionId = String(settings.bqGoogleOptionId || settings.bqActiveOptionId || "gcloud-adc:default");
 	let accountEmail = "";
 	try {
-		const { stdout } = await execFileP$4("gcloud", [
+		const { stdout } = await execFileP$3("gcloud", [
 			"config",
 			"get-value",
 			"account"
@@ -3291,7 +4540,7 @@ async function cliSample(cfg, ds, tbl, limit) {
 	const p = await resolveProjectId(cfg);
 	const n = Math.max(1, Math.min(500, limit));
 	const sql = "SELECT * FROM `" + p + "." + ds + "." + tbl + "` LIMIT " + n;
-	const r = await execFileP$4(cli, [
+	const r = await execFileP$3(cli, [
 		"query",
 		"--project_id=" + p,
 		"--nouse_legacy_sql",
@@ -3305,6 +4554,93 @@ async function cliSample(cfg, ds, tbl, limit) {
 	});
 	const arr = JSON.parse(r.stdout || "[]");
 	return Array.isArray(arr) ? arr : [];
+}
+function coerceBqNumeric(v, fieldType) {
+	if (v === null || v === void 0) return null;
+	if (fieldType === "BOOLEAN" && typeof v === "string") return v === "true";
+	if ((fieldType === "INT64" || fieldType === "INTEGER" || fieldType === "FLOAT64" || fieldType === "FLOAT" || fieldType === "NUMERIC" || fieldType === "BIGNUMERIC") && typeof v === "string") {
+		if (fieldType.startsWith("INT") || fieldType.startsWith("NUMERIC")) {
+			const n = Number(v);
+			if (Number.isFinite(n) && Math.abs(n) < 9e15) return n;
+		} else {
+			const n = Number(v);
+			if (Number.isFinite(n)) return n;
+		}
+	}
+	return v;
+}
+/**
+* BigQuery 原生只读 SQL 下推（全量精确执行，绝不只抽 500 行进内存库）：
+* 优先走 BigQuery REST POST /queries（useLegacySql=false + maximumBytesBilled 费用护栏 + 只读校验），
+* 失败时回退 bq CLI 的 execFile 参数数组调用（不经 shell，反引号标识符绝不会被 bash 命令替换吃掉）。
+*/
+async function runBqReadOnlyQuery(cfg, sql, limit) {
+	const clean = assertReadOnlySql(sql, "bq");
+	const maxRows = Math.max(1, Math.min(2e3, Math.trunc(limit) || 50));
+	const wrapped = wrapSqlWithLimit(clean, maxRows, "bq");
+	const p = await resolveProjectId(cfg);
+	const optId = cfg.params && (cfg.params.googleOptionId || cfg.params.bqOptionId) ? String(cfg.params.googleOptionId || cfg.params.bqOptionId) : void 0;
+	try {
+		let d = await bqRestRequest("POST", "/projects/" + encodeURIComponent(p) + "/queries", {
+			query: wrapped,
+			useLegacySql: false,
+			maxResults: maxRows,
+			timeoutMs: 2e4,
+			maximumBytesBilled: "10737418240"
+		}, optId);
+		if (d && d.jobComplete === false && d.jobReference && d.jobReference.jobId) {
+			const jid = String(d.jobReference.jobId);
+			for (let i = 0; i < 18 && d && d.jobComplete === false; i++) {
+				await new Promise((r) => setTimeout(r, 2e3));
+				d = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/queries/" + encodeURIComponent(jid) + "?maxResults=" + maxRows, void 0, optId);
+			}
+			if (d && d.jobComplete === false) throw new DataVoiceError("bq-timeout", "BigQuery 查询超过 40 秒仍未完成（已提交任务不会重复重跑），请缩小过滤范围或改用预聚合表后重试");
+		}
+		if (d && d.jobComplete !== false) {
+			const fields = (d.schema && Array.isArray(d.schema.fields) ? d.schema.fields : []).map((f) => ({
+				name: String(f.name),
+				type: String(f.type || "STRING")
+			}));
+			return (Array.isArray(d.rows) ? d.rows : []).slice(0, maxRows).map((r) => {
+				const o = {};
+				fields.forEach((f, idx) => {
+					o[f.name] = coerceBqNumeric(r && Array.isArray(r.f) && r.f[idx] ? unwrapCell(r.f[idx].v) : null, f.type);
+				});
+				return o;
+			});
+		}
+	} catch (restErr) {
+		const e = restErr;
+		const msg = String(e && e.message || "");
+		if (!(e && (e.code === "http-transport" || msg.includes("暂无可用访问令牌")))) throw restErr;
+	}
+	const cli = findBqCli();
+	if (!cli) throw new DataVoiceError("bq-query", "BigQuery SQL 查询失败：REST 接口不可用且本机未找到 bq CLI");
+	try {
+		const r = await execFileP$3(cli, [
+			"query",
+			"--project_id=" + p,
+			"--nouse_legacy_sql",
+			"--format=json",
+			"--max_rows=" + maxRows,
+			"--maximum_bytes_billed=10737418240",
+			wrapped
+		], {
+			timeout: 9e4,
+			maxBuffer: 67108864
+		});
+		const arr = JSON.parse(String(r.stdout || "[]").trim() || "[]");
+		if (!Array.isArray(arr)) return [];
+		return arr.slice(0, maxRows).map((row) => {
+			const o = {};
+			for (const [k, v] of Object.entries(row || {})) if (typeof v === "string" && /^-?(0|[1-9]\d{0,14})$/.test(v)) o[k] = Number(v);
+			else if (typeof v === "string" && /^-?(0|[1-9]\d{0,14})\.\d+$/.test(v)) o[k] = Number(v);
+			else o[k] = v === void 0 ? null : v;
+			return o;
+		});
+	} catch (e) {
+		throw new DataVoiceError("bq-query", "BigQuery SQL 执行失败：" + String(e && (e.stderr || e.message) || e).replace(/\s+/g, " ").trim().slice(0, 260));
+	}
 }
 const bqAdapter = {
 	kind: "bq",
@@ -3396,7 +4732,7 @@ const bqAdapter = {
 		}
 		const cli = findBqCli();
 		if (!cli) throw new DataVoiceError("bq-auth", "BigQuery 暂无可用读取权限。请在上方切换/新增 BQ 账号，或点「一键授权 BigQuery」。");
-		const dsOut = await execFileP$4(cli, [
+		const dsOut = await execFileP$3(cli, [
 			"ls",
 			"--project_id=" + p,
 			"--format=json",
@@ -3410,7 +4746,7 @@ const bqAdapter = {
 		for (const d of Array.isArray(dsList) ? dsList.slice(0, 20) : []) {
 			const ds = safeIdent(d.datasetReference && d.datasetReference.datasetId, "dataset");
 			try {
-				const tOut = await execFileP$4(cli, [
+				const tOut = await execFileP$3(cli, [
 					"ls",
 					"--project_id=" + p,
 					"--format=json",
@@ -3460,7 +4796,7 @@ const bqAdapter = {
 			probedAt
 		};
 		const p = await resolveProjectId(cfg);
-		const { stdout } = await execFileP$4(cli, [
+		const { stdout } = await execFileP$3(cli, [
 			"show",
 			"--format=json",
 			p + ":" + ds + "." + tbl
@@ -3520,13 +4856,8 @@ function mysqlConnOf(cfg) {
 function loadMysql2() {
 	try {
 		return require("mysql2/promise");
-	} catch {
-		try {
-			return createRequire(process.cwd() + "/package.json")("mysql2/promise");
-		} catch {
-			throw new DataVoiceError("mysql-driver-missing", "MySQL 适配器需要 mysql2 驱动（插件目录执行 npm install mysql2）");
-		}
-	}
+	} catch {}
+	return loadOptionalSync("mysql2");
 }
 function qPart(name, label) {
 	const s = String(name || "");
@@ -3737,6 +5068,17 @@ function resolveChTable(cfg, tableId) {
 		tbl
 	};
 }
+/** ClickHouse 原生只读 SQL 下推：URL readonly=1 由服务端强制拒绝一切写操作，全量精确执行 */
+async function runClickhouseReadOnlyQuery(cfg, sql, limit) {
+	const clean = assertReadOnlySql(sql, "clickhouse");
+	const maxRows = Math.max(1, Math.min(2e3, Math.trunc(limit) || 50));
+	return (await chQuery(cfg, wrapSqlWithLimit(clean, maxRows, "clickhouse"), maxRows)).slice(0, maxRows).map((r) => {
+		const o = {};
+		for (const [k, v] of Object.entries(r || {})) if (typeof v === "string" && /^-?(0|[1-9]\d{0,14})$/.test(v)) o[k] = Number(v);
+		else o[k] = v === void 0 ? null : v;
+		return o;
+	});
+}
 const clickhouseAdapter = {
 	kind: "clickhouse",
 	auth: "connection-params",
@@ -3799,8 +5141,1644 @@ function getAdapter(kind) {
 	if (!a) throw new DataVoiceError("not-supported", "源类型 " + kind + " 暂未实现（支持 demo/local/sqlite/pg/mysql/clickhouse/bq/lark-base/lark-sheet/gws-sheet）");
 	return a;
 }
+// src/query-tool.ts
+function toSqlValue(v) {
+	if (v === null || v === void 0) return null;
+	if (typeof v === "number") return Number.isFinite(v) ? v : null;
+	if (typeof v === "boolean") return v ? 1 : 0;
+	if (typeof v === "bigint") return Number(v);
+	const s = String(v);
+	if (/^-?\d+(\.\d+)?$/.test(s) && s.length < 18) {
+		const n = Number(s);
+		if (Number.isFinite(n)) return n;
+	}
+	return s;
+}
+async function resolveSource(store, sourceId) {
+	const all = await store.listSources();
+	const found = all.find((s) => s.id === sourceId) || all.find((s) => s.name === sourceId);
+	if (!found) throw new DataVoiceError("not-found", "未找到数据源 '" + sourceId + "'，可用 datavoice_list_sources 查看当前可用源");
+	return found;
+}
+const SAMPLE_SCOPE_NOTE = "注意：本次统计在样本内存库上执行（scope=sample，非全量数据），COUNT/SUM/GROUP BY 等数字仅代表已载入样本，不可当作全表精确结果汇报！";
+function isNativeSqlKind(kind) {
+	return kind === "sqlite" || kind === "pg" || kind === "mysql" || kind === "bq" || kind === "clickhouse";
+}
+/** 把用户传入的 tableId（可能是裸表名 orders、dataset.table 或带反引号的 project.dataset.table）解析为源内已登记的规范 tableId */
+/**
+* 原生 SQL 下推前自动补全 FROM/JOIN 后的裸表名前缀（针对 bq/mysql/clickhouse）：
+* 若 SQL 里只写了表名（如 FROM all_subreddit_type）而源配置了 dataset/database（或由 tableId 参数可推出 dataset），
+* 自动补成带引号前缀的完整表名，避免源库报 table not found；已带前缀的表名原样保留。
+*/
+function qualifyBareTablesInSql(sql, cfg, args) {
+	const kind = cfg.kind;
+	if (kind !== "bq" && kind !== "mysql" && kind !== "clickhouse") return sql;
+	const p = cfg.params || {};
+	let qualifier = kind === "bq" ? String(p.dataset || "").trim() : String(p.database || "").trim();
+	if (!qualifier && args) {
+		const cand = args.tableId || (Array.isArray(args.tables) ? args.tables[0] : "");
+		const parts = String(cand || "").replace(/[^A-Za-z0-9_.$]/g, "").split(",")[0].trim().split(".");
+		if (kind === "bq" && parts.length >= 2) qualifier = parts[parts.length - 2].trim();
+	}
+	if (!qualifier) return sql;
+	const q = String.fromCharCode(96);
+	const dq = String.fromCharCode(34);
+	const bs = String.fromCharCode(92);
+	const quoted = (delim) => bs + delim + "[^" + delim + "]+\\" + delim;
+	const idSrc = "(?:" + quoted(q) + "|" + quoted(dq) + "|[A-Za-z_][A-Za-z0-9_$-]*)";
+	const masked = maskLiteralsKeepLen(sql, {
+		dialect: kind,
+		doubleQuoteIsString: kind !== "clickhouse"
+	});
+	const cteNames = /* @__PURE__ */ new Set();
+	const nameAlt = "(?:" + quoted(q) + "|" + quoted(dq) + "|[A-Za-z_][A-Za-z0-9_$]*)";
+	const wRe = new RegExp("(?:\\bWITH\\b(?:\\s+RECURSIVE)?|,)\\s*(" + nameAlt + ")\\s*(?:\\([^)]*\\)\\s*)?AS\\s*\\(", "gi");
+	let cm = null;
+	const cteScanText = maskLiteralsKeepLen(sql, {
+		dialect: kind,
+		doubleQuoteIsString: false
+	});
+	while ((cm = wRe.exec(cteScanText)) !== null) {
+		const nm = String(cm[1] || "").split(q).join("").split(dq).join("").trim().toLowerCase();
+		if (nm) cteNames.add(nm);
+	}
+	const stripQ = (s) => s.split(q).join("").split(dq).join("").trim();
+	const qualifyBare = (rawIdent) => {
+		const bare = stripQ(rawIdent);
+		if (!bare || bare.includes(".") || cteNames.has(bare.toLowerCase()) || bare.toLowerCase().startsWith("information_schema")) return null;
+		return kind === "bq" ? q + qualifier + "." + bare + q : q + qualifier + "`.`" + bare + q;
+	};
+	const re = new RegExp("\\b(FROM|JOIN)\\s+(" + idSrc + ")((?:\\s*\\.\\s*)" + idSrc + ")*", "gi");
+	let out = "", cursor = 0, m = null;
+	while ((m = re.exec(masked)) !== null) {
+		const full = sql.slice(m.index, m.index + m[0].length);
+		const kw = m[1], seg = m[2], more = m[3];
+		let replacement = full;
+		const mEnd = m.index + m[0].length;
+		if (!(/* @__PURE__ */ new RegExp("^\\s*\\(")).test(masked.slice(mEnd)) && !more) {
+			const qual = qualifyBare(seg);
+			if (qual) replacement = kw + " " + qual;
+		}
+		out += sql.slice(cursor, m.index) + replacement;
+		cursor = mEnd;
+		if (m[0].length === 0) re.lastIndex++;
+	}
+	return out + sql.slice(cursor);
+}
+async function resolveCanonicalTableIds(adapter, cfg, requested) {
+	const errors = /* @__PURE__ */ new Map();
+	const cleanReqs = requested.map((x) => String(x || "").trim()).filter(Boolean);
+	let refs = [];
+	try {
+		refs = await adapter.listTables(cfg);
+	} catch {
+		refs = [];
+	}
+	const stripQ = (s) => s.replace(/[`"]/g, "").trim();
+	const canonical = [];
+	const pushUnique = (id) => {
+		if (!canonical.includes(id)) canonical.push(id);
+	};
+	for (const tid of cleanReqs) {
+		const nt = stripQ(tid);
+		if (!refs.length) {
+			pushUnique(tid);
+			continue;
+		}
+		const exact = refs.filter((r) => stripQ(r.tableId) === nt);
+		if (exact.length) {
+			pushUnique(exact[0].tableId);
+			continue;
+		}
+		const suffix = refs.filter((r) => nt.endsWith("." + stripQ(r.tableId)) || stripQ(r.tableId).endsWith("." + nt));
+		if (suffix.length === 1) {
+			pushUnique(suffix[0].tableId);
+			continue;
+		}
+		if (suffix.length > 1) {
+			errors.set(tid, "表名「" + tid + "」匹配到多张表（" + suffix.slice(0, 8).map((r) => r.tableId).join("、") + "），请传入完整 tableId 消歧");
+			continue;
+		}
+		const sampleList = refs.slice(0, 12).map((r) => r.tableId).join(", ");
+		errors.set(tid, "在该数据源未找到表「" + tid + "」。源内可用 tableId 示例（共 " + refs.length + " 张）：" + sampleList + (refs.length > 12 ? " 等" : ""));
+	}
+	return {
+		canonical,
+		errors,
+		refTableIds: refs.map((r) => r.tableId)
+	};
+}
+async function execNativeReadOnlySql(cfg, sql, limit) {
+	const clean = assertReadOnlySql(sql, cfg.kind);
+	const wrapped = wrapSqlWithLimit(clean, limit, cfg.kind);
+	if (cfg.kind === "sqlite") return {
+		rows: runSqliteReadOnlyQuery(cfg, wrapped, limit + 1).slice(0, limit),
+		scope: "full"
+	};
+	if (cfg.kind === "mysql") return {
+		rows: (await runMysqlReadOnlyQuery(cfg, wrapped, limit + 1)).slice(0, limit),
+		scope: "full"
+	};
+	if (cfg.kind === "pg") return {
+		rows: parseCsv(await runPsql(pgConnOf(cfg), wrapSqlWithLimit(clean, limit, cfg.kind), true, 3e4)).slice(0, limit).map((r) => toLossless(r)),
+		scope: "full"
+	};
+	if (cfg.kind === "bq") return {
+		rows: (await runBqReadOnlyQuery(cfg, clean, limit)).map((r) => toLossless(r)),
+		scope: "full"
+	};
+	if (cfg.kind === "clickhouse") return {
+		rows: (await runClickhouseReadOnlyQuery(cfg, clean, limit)).map((r) => toLossless(r)),
+		scope: "full"
+	};
+	throw new Error("kind " + cfg.kind + " 不支持原生 SQL 下推");
+}
+async function querySourceData(deps, args) {
+	const sourceId = String(args?.sourceId || "").trim();
+	if (!sourceId) throw new DataVoiceError("bad-params", "sourceId 必填（取自 @ 引用标签的 sourceId 属性）");
+	const cfg = await resolveSource(deps.store, sourceId);
+	const adapter = getAdapter(cfg.kind);
+	const limit = Math.min(500, clampLimit(args?.limit, 50, 500) || 50);
+	const sqlTasks = [];
+	if (Array.isArray(args?.queries) && args.queries.length) args.queries.slice(0, 20).forEach((q, i) => {
+		sqlTasks.push({
+			label: String(q && (q.name || q.title) || "查询" + (i + 1)),
+			sql: String(q && q.sql || "")
+		});
+	});
+	else if (args?.sql && String(args.sql).trim()) sqlTasks.push({
+		label: "查询结果",
+		sql: String(args.sql)
+	});
+	if (!sqlTasks.length) {
+		let targetIds = [];
+		if (Array.isArray(args?.tables) && args.tables.length) targetIds = args.tables.map(String).map((s) => s.trim()).filter(Boolean);
+		else if (args?.tableId && String(args.tableId).trim()) targetIds = [String(args.tableId).trim()];
+		if (!targetIds.length) targetIds = (await adapter.listTables(cfg)).slice(0, 8).map((r) => r.tableId);
+		const resolvedIds = await resolveCanonicalTableIds(adapter, cfg, targetIds);
+		const results = [];
+		for (const rawTid of targetIds.slice(0, 10)) {
+			if (resolvedIds.errors.has(rawTid)) {
+				results.push({
+					label: rawTid,
+					table: rawTid,
+					columns: [],
+					rows: [],
+					rowCount: 0,
+					scope: "sample",
+					error: resolvedIds.errors.get(rawTid)
+				});
+				continue;
+			}
+			const cid = resolvedIds.canonical.find((c) => c === rawTid || c.endsWith("." + String(rawTid).replace(/[`"]/g, "").trim())) || rawTid;
+			try {
+				const cleanRows = (await adapter.sampleRows(cfg, cid, limit)).map((r) => toLossless(r));
+				const cols = Array.from(new Set(cleanRows.flatMap((r) => Object.keys(r)))).slice(0, 30);
+				results.push({
+					label: rawTid,
+					table: cid,
+					columns: cols,
+					rows: cleanRows,
+					rowCount: cleanRows.length,
+					scope: cleanRows.length >= limit ? "sample" : "full",
+					...cleanRows.length >= limit ? { scopeNote: "仅展示前 " + cleanRows.length + " 行（已达返回上限），如需统计全量请用只读 SQL 走原生下推或指定 maxRows" } : {}
+				});
+			} catch (e) {
+				results.push({
+					label: rawTid,
+					table: cid,
+					columns: [],
+					rows: [],
+					rowCount: 0,
+					scope: "sample",
+					error: String(e?.message || e).slice(0, 200)
+				});
+			}
+		}
+		return toLossless({
+			sourceId: cfg.id,
+			sourceName: cfg.name,
+			kind: cfg.kind,
+			results
+		});
+	}
+	if (isNativeSqlKind(cfg.kind)) {
+		const results = [];
+		for (const t of sqlTasks) try {
+			const { rows } = await execNativeReadOnlySql(cfg, qualifyBareTablesInSql(t.sql, cfg, args), limit);
+			const cleanRows = rows.map((r) => toLossless(r));
+			results.push({
+				label: t.label,
+				columns: cleanRows.length ? Object.keys(cleanRows[0]).slice(0, 30) : [],
+				rows: cleanRows,
+				rowCount: cleanRows.length,
+				scope: "full",
+				...cleanRows.length >= limit ? { scopeNote: "SQL 已在源库全量执行（scope=full，聚合结果为全表精确值）；明细行仅返回前 " + limit + " 行展示（如需更多明细可增大 limit）。" } : {}
+			});
+		} catch (e) {
+			results.push({
+				label: t.label,
+				columns: [],
+				rows: [],
+				rowCount: 0,
+				scope: "full",
+				error: String(e?.message || e).slice(0, 240)
+			});
+		}
+		return toLossless({
+			sourceId: cfg.id,
+			sourceName: cfg.name,
+			kind: cfg.kind,
+			results
+		});
+	}
+	const db = new DatabaseSync(":memory:");
+	try {
+		let targetIds = [];
+		if (Array.isArray(args?.tables) && args.tables.length) targetIds = args.tables.map(String);
+		else if (args?.tableId && String(args.tableId).trim()) targetIds = [String(args.tableId).trim()];
+		if (!targetIds.length) targetIds = (await adapter.listTables(cfg)).slice(0, 12).map((r) => r.tableId);
+		const resolved = await resolveCanonicalTableIds(adapter, cfg, targetIds);
+		let canonicalTargets = Array.from(new Set(resolved.canonical));
+		let truncatedTables = false;
+		if (canonicalTargets.length > 20) {
+			canonicalTargets = canonicalTargets.slice(0, 20);
+			truncatedTables = true;
+		}
+		const maxScan = Math.max(200, Math.min(5e3, Math.trunc(Number(args?.maxRows) || 2e3)));
+		const used = /* @__PURE__ */ new Set();
+		const loadErrors = [];
+		if (truncatedTables) loadErrors.push("指定表数量超过单次上限，本次仅载入前 20 张表");
+		for (const errMsg of resolved.errors.values()) loadErrors.push(errMsg);
+		for (const tid of canonicalTargets) try {
+			const rs = await adapter.sampleRows(cfg, tid, maxScan);
+			const cols = Array.from(new Set(rs.flatMap((r) => Object.keys(r || {})))).slice(0, 40);
+			const shortName = tid.includes(".") ? tid.split(".").pop() : tid;
+			const pName = !used.has(shortName) ? shortName : !used.has(tid) ? tid : "t_" + used.size;
+			db.exec("CREATE TABLE " + quoteIdent(pName) + " (" + (cols.length ? cols.map((c) => quoteIdent(c)).join(", ") : "__empty TEXT") + ")");
+			used.add(pName);
+			if (cols.length) {
+				const stmt = db.prepare("INSERT INTO " + quoteIdent(pName) + " VALUES (" + cols.map(() => "?").join(",") + ")");
+				for (const r of rs) stmt.run(...cols.map((c) => toSqlValue(r[c])));
+			}
+			if (tid !== pName && !used.has(tid)) try {
+				db.exec("CREATE VIEW " + quoteIdent(tid) + " AS SELECT * FROM " + quoteIdent(pName));
+				used.add(tid);
+			} catch {}
+		} catch (e) {
+			loadErrors.push("表 " + tid + " 载入样本失败: " + String(e?.message || e).slice(0, 120));
+		}
+		const results = [];
+		const defaultTargets = !args.tableId && !args.tables && canonicalTargets.length < 20 ? "（本次未指定 tableId，仅载入了部分表：" + canonicalTargets.map((x) => x.split(".").pop()).join("、") + "；如需跨全源查表请传 tableId 或 tables）" : "";
+		for (const t of sqlTasks) try {
+			const clean = assertReadOnlySql(t.sql, "sqlite");
+			const cleanRows = db.prepare("SELECT * FROM (" + clean + ") LIMIT " + limit).all().map((r) => toLossless(r));
+			results.push({
+				label: t.label,
+				columns: cleanRows.length ? Object.keys(cleanRows[0]).slice(0, 30) : [],
+				rows: cleanRows,
+				rowCount: cleanRows.length,
+				scope: "sample",
+				scopeNote: SAMPLE_SCOPE_NOTE
+			});
+		} catch (e) {
+			const extraHint = loadErrors.length ? "；载入表警告: " + loadErrors.slice(0, 3).join(" | ") : defaultTargets;
+			results.push({
+				label: t.label,
+				columns: [],
+				rows: [],
+				rowCount: 0,
+				scope: "sample",
+				error: String(e?.message || e).slice(0, 180) + extraHint
+			});
+		}
+		return toLossless({
+			sourceId: cfg.id,
+			sourceName: cfg.name,
+			kind: cfg.kind,
+			results
+		});
+	} finally {
+		try {
+			db.close();
+		} catch {}
+	}
+}
+function makeQueryTool(deps) {
+	return {
+		name: "datavoice_query",
+		description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计。返回 results 数组，每项含 { label, table?, columns, rows, rowCount, scope, scopeNote?, error? }。tableId 支持完整标识（如 dataset.table）或唯一裸表名（自动匹配）。SQL 模式：sqlite/pg/mysql/bq(BigQuery)/clickhouse 全部走原生数据库只读 SQL 下推，返回 scope=full（全表精确结果）；仅飞书/Google 表格、CSV/Excel 等非 SQL 源在隔离内存库计算并返回 scope=sample（此时聚合数字仅为样本统计，详见 scopeNote 警告，不可当作全表精确数字汇报）。原生 SQL 下推时请直接使用该源的原生 SQL 语法（如 BigQuery 可用反引号全名 `project.dataset.table` 或 `dataset.table`），一次批量 queries 传入多条统计即可，无需再用 bash 调用 bq/psql CLI。",
+		parameters: {
+			type: "object",
+			properties: {
+				sourceId: {
+					type: "string",
+					description: "数据源 id（取自 @ 引用标签的 sourceId 属性）"
+				},
+				tableId: {
+					type: "string",
+					description: "可选：指定单张表拉取数据行或辅助 SQL 定位（支持完整 tableId 或唯一短表名，不传则拉该源多张表的行）"
+				},
+				tables: {
+					type: "array",
+					items: { type: "string" },
+					description: "可选：指定多张表的 tableId 列表"
+				},
+				sql: {
+					type: "string",
+					description: "可选：单条只读 SELECT/WITH SQL"
+				},
+				queries: {
+					type: "array",
+					items: {
+						type: "object",
+						properties: {
+							name: { type: "string" },
+							sql: { type: "string" }
+						},
+						required: ["sql"],
+						additionalProperties: false
+					},
+					description: "可选：批量只读 SELECT 列表（最多 20 条），一次调用返回全部统计结果到 results 数组"
+				},
+				limit: {
+					type: "number",
+					description: "可选：每个结果集返回的最大行数，默认 50，最大 500"
+				},
+				maxRows: {
+					type: "number",
+					description: "可选：非 SQL 源在内存计算时每表载入的最大样本行数（默认 2000）"
+				}
+			},
+			required: ["sourceId"],
+			additionalProperties: false
+		},
+		output: {
+			schema: {
+				type: "object",
+				properties: {
+					sourceId: { type: "string" },
+					sourceName: { type: "string" },
+					kind: { type: "string" },
+					results: { type: "array" }
+				},
+				required: [
+					"sourceId",
+					"sourceName",
+					"kind",
+					"results"
+				]
+			},
+			render: (_args, value) => {
+				const v = value;
+				const lines = ["数据源: " + v.sourceName + "（id=" + v.sourceId + "，类型=" + v.kind + "）"];
+				const list = Array.isArray(v.results) ? v.results : [];
+				lines.push("共 " + list.length + " 个结果块（结构：results[] 数组，每项含 label / columns / rows / rowCount / error）：");
+				for (const item of list) {
+					lines.push("");
+					lines.push("### " + item.label + (item.error ? "（执行失败: " + item.error + "）" : "（返回 " + item.rowCount + " 行 · " + (item.scope === "full" ? "scope=full 源库全量执行/全量结果" : "scope=sample 抽样或限量结果") + "）"));
+					if (item.scopeNote && !item.error) lines.push("> " + item.scopeNote);
+					if (!item.error) lines.push(renderMarkdownTable(item.rows || [], item.columns));
+				}
+				return [{
+					type: "text",
+					text: lines.join("\n")
+				}];
+			}
+		},
+		async execute(args) {
+			return toLossless(await querySourceData({
+				store: deps.store,
+				tenant: deps.tenant
+			}, args || {}));
+		}
+	};
+}
+// src/probes.ts
+const execFileP$2 = promisify(execFile);
+const PREREQ_DOC_URLS = {
+	"lark-cli": "https://github.com/larksuite/cli",
+	"gws": "https://github.com/googleworkspace/cli",
+	"bq": "https://cloud.google.com/bigquery/docs/bq-cli"
+};
+async function checkPrerequisites(kind) {
+	const adapter = getAdapter(kind);
+	const out = [];
+	for (const p of adapter.prerequisites || []) {
+		const bin = p.check ? p.check.split(/\s+/)[0] : p.name;
+		let installed = false;
+		try {
+			await execFileP$2("sh", ["-c", "command -v " + bin.replace(/[^A-Za-z0-9_-]/g, "")], { timeout: 3e3 });
+			installed = true;
+		} catch {
+			installed = false;
+		}
+		const optional = [
+			"pg",
+			"bq",
+			"lark-base",
+			"lark-sheet",
+			"gws-sheet"
+		].includes(kind);
+		out.push({
+			name: p.name,
+			installed,
+			optional,
+			guide: p.guide,
+			...PREREQ_DOC_URLS[p.name] ? { docUrl: PREREQ_DOC_URLS[p.name] } : {}
+		});
+	}
+	return out;
+}
+async function runSourceProbeCheck(cfg) {
+	const res = await probeSource(cfg);
+	const prereqs = await checkPrerequisites(cfg.kind);
+	return {
+		ok: res.ok,
+		detail: res.detail,
+		checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+		prereqs
+	};
+}
+async function probeSource(cfg) {
+	if (!cfg || !cfg.kind) return {
+		ok: false,
+		detail: "缺少数据源类型 kind"
+	};
+	try {
+		if (cfg.kind === "demo" && !cfg.params?.demoRoot) {
+			const tables = await getAdapter("demo").listTables(cfg);
+			return {
+				ok: tables.length > 0,
+				detail: "内置示例数据（包内 CSV）可用，共 " + tables.length + " 张表"
+			};
+		}
+		if (cfg.kind === "local" || cfg.kind === "demo" && cfg.params?.demoRoot) {
+			const root = cfg.kind === "local" ? cfg.params?.rootPath : cfg.params?.demoRoot;
+			if (!root) return {
+				ok: false,
+				detail: "缺路径参数（本地文件夹或文件路径 rootPath）"
+			};
+			const s = await stat(root).catch(() => null);
+			return s ? {
+				ok: true,
+				detail: (s.isDirectory() ? "目录" : "文件") + "存在且可读: " + root
+			} : {
+				ok: false,
+				detail: "路径不存在或不可读: " + root
+			};
+		}
+		if (cfg.kind === "sqlite") {
+			const dbPath = cfg.params?.dbPath;
+			if (!dbPath) return {
+				ok: false,
+				detail: "缺 params.dbPath（本地 SQLite 文件路径）"
+			};
+			new DatabaseSync(dbPath, { readOnly: true }).close();
+			return {
+				ok: true,
+				detail: "SQLite 只读连接成功: " + dbPath
+			};
+		}
+		const tables = await getAdapter(cfg.kind).listTables(cfg);
+		return {
+			ok: true,
+			detail: cfg.kind + " 连接成功，共 " + tables.length + " 张表"
+		};
+	} catch (error) {
+		return {
+			ok: false,
+			detail: error?.message || String(error)
+		};
+	}
+}
+// src/source-preview.ts
+const previewCache = /* @__PURE__ */ new Map();
+const MAX_PREVIEW_KEYS = 600;
+function setPreview(sourceId, tableId, rows) {
+	const key = sourceId + "\0" + tableId;
+	if (previewCache.size >= MAX_PREVIEW_KEYS && !previewCache.has(key)) {
+		const first = previewCache.keys().next();
+		if (!first.done) previewCache.delete(first.value);
+	}
+	previewCache.set(key, rows);
+}
+function getPreview(sourceId, tableId) {
+	return previewCache.get(sourceId + "\0" + tableId);
+}
+function candidatePreviewKey(kind, params) {
+	const cleanParams = sanitizeParamsForSnapshot(params || {});
+	const sorted = {};
+	for (const k of Object.keys(cleanParams).sort()) sorted[k] = cleanParams[k];
+	return JSON.stringify({
+		kind,
+		params: sorted
+	});
+}
+async function sampleOneForPreview(adapter, cfg, tableId, displayName, keepError) {
+	let sampleErr = "";
+	let rows = [];
+	try {
+		rows = await adapter.sampleRows(cfg, tableId, 5);
+	} catch (e) {
+		sampleErr = String(e?.message || e).slice(0, 200);
+	}
+	const cleanRows = sanitizePreviewRows(rows, 5);
+	const schema = cleanRows.length ? null : await adapter.describeSchema(cfg, tableId).catch(() => null);
+	const columns = cleanRows.length ? colNamesOf(cleanRows) : schema ? schema.columns.map((c) => c.name).slice(0, 60) : [];
+	return {
+		tableId,
+		displayName: displayName || tableId,
+		columns,
+		sampleRows: cleanRows,
+		...keepError && sampleErr && cleanRows.length === 0 ? { error: sampleErr } : {}
+	};
+}
+async function buildCandidatePreview(kind, params) {
+	const key = candidatePreviewKey(kind, params);
+	const typeLabel = KIND_LABEL[kind] || String(kind);
+	const now = (/* @__PURE__ */ new Date()).toISOString();
+	const cfg = {
+		id: "preview-cand",
+		kind,
+		name: typeLabel,
+		visibility: "personal",
+		owner: "preview",
+		params,
+		createdAt: now
+	};
+	try {
+		const adapter = getAdapter(kind);
+		const refs = await adapter.listTables(cfg);
+		const allTables = refs.slice(0, 1e3).map((r) => ({
+			tableId: r.tableId,
+			displayName: r.displayName || r.tableId
+		}));
+		const slice = refs.slice(0, 6);
+		const tables = new Array(slice.length);
+		let cursor = 0;
+		const worker = async () => {
+			while (cursor < slice.length) {
+				const idx = cursor++;
+				const ref = slice[idx];
+				tables[idx] = await sampleOneForPreview(adapter, cfg, ref.tableId, ref.displayName || ref.tableId, false);
+			}
+		};
+		await Promise.all([
+			worker(),
+			worker(),
+			worker()
+		]);
+		return {
+			key,
+			ok: true,
+			kind,
+			typeLabel,
+			totalTables: refs.length,
+			tables,
+			allTables,
+			...refs.length > 1e3 ? { allTablesTruncated: true } : {},
+			...refs.length > 6 ? { truncated: true } : {},
+			updatedAt: now
+		};
+	} catch (e) {
+		const ex = e;
+		return {
+			key,
+			ok: false,
+			kind,
+			typeLabel,
+			totalTables: 0,
+			tables: [],
+			error: String(ex?.message || e).slice(0, 260),
+			...ex?.code ? { code: ex.code } : {},
+			updatedAt: now
+		};
+	}
+}
+/** 按需单表样本预览：只拉用户点选的那 1 张表的 5 行样本与列结构，返回相同 key 供前端精确匹配当前预览对象 */
+async function buildCandidateTableSample(kind, params, tableId) {
+	const tId = String(tableId || "").trim();
+	const cleanId = tId.slice(0, 300);
+	if (!tId || tId.length > 300 || /[;\u0000\r\n]/.test(tId)) return {
+		tableId: cleanId,
+		displayName: cleanId,
+		columns: [],
+		sampleRows: [],
+		error: "无效的表名格式"
+	};
+	const cfg = {
+		id: "preview-cand",
+		kind,
+		name: KIND_LABEL[kind] || String(kind),
+		visibility: "personal",
+		owner: "preview",
+		params,
+		createdAt: (/* @__PURE__ */ new Date()).toISOString()
+	};
+	try {
+		const out = await sampleOneForPreview(getAdapter(kind), cfg, tId, tId, true);
+		return {
+			...out,
+			tableId: tId,
+			displayName: tId === out.tableId ? out.displayName : out.displayName || tId
+		};
+	} catch (e) {
+		return {
+			tableId: tId,
+			displayName: tId,
+			columns: [],
+			sampleRows: [],
+			error: String(e?.message || e).slice(0, 200)
+		};
+	}
+}
+// src/tools.ts
+const LIST_TABLES_LIMIT = 200;
+function accessText(kind) {
+	return "adapter:" + kind + "（" + (KIND_LABEL[kind] || kind) + "，只读）";
+}
+async function findSource(store, sourceId) {
+	const cfg = (await store.listSources()).find((s) => s.id === sourceId);
+	if (!cfg) throw new DataVoiceError("not-found", "数据源未注册: " + sourceId + "（先登记，或用 datavoice_list_sources 看现有源）");
+	return cfg;
+}
+async function fillPreviewCache(adapter, cfg, tableId) {
+	try {
+		const rows = await adapter.sampleRows(cfg, tableId, 5);
+		setPreview(cfg.id, tableId, sanitizePreviewRows(rows, 5));
+	} catch {}
+}
+/** 懒建档：无 schema 快照档案时探查 schema 写入（已有档案只读不重复打源）。 */
+async function ensureProfile(store, tenant, cfg, tableId, displayName) {
+	const existing = await store.readProfile(tenant, cfg.id, tableId, cfg.kind);
+	if (existing && existing.schemaSnapshot) return existing;
+	const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
+	await fillPreviewCache(getAdapter(cfg.kind), cfg, tableId);
+	return store.upsertSchemaSnapshot(tenant, {
+		sourceId: cfg.id,
+		tableId,
+		sourceKind: cfg.kind,
+		schema,
+		displayName,
+		access: accessText(cfg.kind)
+	});
+}
+function jsonText(_args, value) {
+	return [{
+		type: "text",
+		text: JSON.stringify(value, null, 2)
+	}];
+}
+function createDataVoiceTools(deps) {
+	const { store, tenant } = deps;
+	const listSources = {
+		name: "datavoice_list_sources",
+		description: "列出 data-voice 已登记的全部数据源（id、kind、名称、visibility/owner 登记、连接参数与最近探查状态）。无参数。需要分析数据时先调用它拿到 sourceId，再用 datavoice_list_tables 看该源的表清单。",
+		parameters: {
+			type: "object",
+			properties: {},
+			additionalProperties: false
+		},
+		output: {
+			schema: {
+				type: "array",
+				items: {
+					type: "object",
+					properties: {
+						id: { type: "string" },
+						kind: { type: "string" },
+						name: { type: "string" },
+						visibility: { type: "string" },
+						owner: { type: "string" },
+						params: { type: "object" },
+						createdAt: { type: "string" },
+						lastProbe: { type: "string" },
+						probeOk: { type: "boolean" }
+					}
+				}
+			},
+			render: jsonText
+		},
+		async execute() {
+			return (await store.listSources()).map((s) => ({
+				...s,
+				params: sanitizeParamsForSnapshot(s.params)
+			}));
+		}
+	};
+	const listTables = {
+		name: "datavoice_list_tables",
+		description: "列出数据源下的全部表（tableId + displayName）；无档案的表自动懒建档（登记 schema 快照），无需再单独建档。单次最多返回 200 张表，超出部分被截断。",
+		parameters: {
+			type: "object",
+			properties: { sourceId: {
+				type: "string",
+				description: "数据源 id，取自 datavoice_list_sources（如 demo / 本地源 id）"
+			} },
+			required: ["sourceId"],
+			additionalProperties: false
+		},
+		output: {
+			schema: {
+				type: "array",
+				items: {
+					type: "object",
+					properties: {
+						sourceId: { type: "string" },
+						tableId: { type: "string" },
+						displayName: { type: "string" },
+						tags: {
+							type: "array",
+							items: { type: "string" }
+						}
+					}
+				}
+			},
+			render: jsonText
+		},
+		async execute(args) {
+			const sourceId = String(args?.sourceId ?? "").trim();
+			const cfg = await findSource(store, sourceId);
+			const refs = await getAdapter(cfg.kind).listTables(cfg);
+			const out = [];
+			const toLazy = [];
+			const existingProfiles = await store.listTableProfiles(tenant).catch(() => []);
+			const hasSchemaSet = new Set(existingProfiles.filter((x) => String(x.profile.source_id) === cfg.id && x.profile.schemaSnapshot).map((x) => x.tableId));
+			for (const ref of refs) {
+				if (out.length >= LIST_TABLES_LIMIT) break;
+				out.push(ref);
+				if (toLazy.length < 20 && !hasSchemaSet.has(ref.tableId)) toLazy.push(ref);
+			}
+			for (let i = 0; i < toLazy.length; i += 4) await Promise.all(toLazy.slice(i, i + 4).map((ref) => ensureProfile(store, tenant, cfg, ref.tableId).catch(() => null)));
+			if (toLazy.length > 0) await deps.sync?.();
+			return out;
+		}
+	};
+	const readProfile = {
+		name: "datavoice_read_profile",
+		description: "读取一张表（或一个数据源）的完整数据档案 Data Profile（第一部分概述 overview + 第二部分全部已批准业务规则 rules + schema 快照）。用于拿到候选表后读取口径、指标公式、枚举场景、连表规则和示例 SQL。样本数据行请用 datavoice_query。",
+		parameters: {
+			type: "object",
+			properties: {
+				sourceId: {
+					type: "string",
+					description: "数据源 id"
+				},
+				tableId: {
+					type: "string",
+					description: "表的 tableId（传它读单表数据档案；不传则读该源的源级数据档案）"
+				},
+				tableIds: {
+					type: "array",
+					items: { type: "string" },
+					description: "可选：一次批量读取同一数据源下多张候选表（建议 2~3 张，最多 5 张）的完整档案用于对比选择，优先于 tableId"
+				}
+			},
+			required: ["sourceId"],
+			additionalProperties: false
+		},
+		output: {
+			schema: {
+				type: "object",
+				properties: {
+					scope: { type: "string" },
+					sourceId: { type: "string" },
+					tableId: { type: "string" },
+					profile: { type: "object" },
+					tables: { type: "array" },
+					message: { type: "string" }
+				},
+				required: [
+					"scope",
+					"sourceId",
+					"message"
+				]
+			},
+			render: jsonText
+		},
+		async execute(args) {
+			const sourceId = String(args?.sourceId ?? "").trim();
+			const tableId = args?.tableId ? String(args.tableId).trim() : void 0;
+			const cfg = await findSource(store, sourceId);
+			const srcProf = await store.readProfile(tenant, sourceId, void 0, cfg.kind);
+			const srcRules = srcProf ? srcProf.rules : [];
+			const batchIds = Array.isArray(args.tableIds) ? args.tableIds.map(String).filter(Boolean).slice(0, 5) : [];
+			if (batchIds.length > 0) {
+				const items = [];
+				for (const tid of batchIds) {
+					const d = await ensureProfile(store, tenant, cfg, tid);
+					items.push({
+						tableId: tid,
+						overview: d.overview,
+						overview_status: d.overview_status,
+						rules: d.rules,
+						pendingCount: d.pending.length,
+						columns: d.schemaSnapshot?.columns || void 0
+					});
+				}
+				await deps.sync?.();
+				return {
+					scope: "tables-batch",
+					sourceId,
+					tableId: "",
+					tableIds: batchIds,
+					profile: {},
+					source_overview: srcProf ? srcProf.overview : void 0,
+					source_rules: srcRules,
+					tables: items,
+					message: "已一次读取 " + items.length + " 张候选表的完整规则（连同所属数据源档案的源级规则 source_rules），请对比各表概述与规则选出最匹配的 1~2 张表；未批准的 pending 不得当作正式规则执行。若多轮才找准或曾选错表，完成后请回溯反馈概述关键词缺口。"
+				};
+			}
+			if (tableId) {
+				const doc = await ensureProfile(store, tenant, cfg, tableId);
+				await deps.sync?.();
+				return {
+					scope: "table",
+					sourceId,
+					tableId,
+					profile: {
+						...doc,
+						pending: doc.pending.map((p) => ({
+							...p,
+							status: "待审批未生效"
+						})),
+						source_overview: srcProf ? srcProf.overview : void 0,
+						source_rules: srcRules
+					},
+					message: "已读取表级数据档案（profile.rules 为本表正式规则，profile.source_rules 为所属数据源档案的源级通用规则，两者都必须在本次查询中遵守，包括其中的暗号/固定话术或反问规则；pending 为尚未批准的提案，仅供参考不可当作正式规则）"
+				};
+			}
+			let onlyTableBlock = {};
+			try {
+				const mine = (await store.listTableProfiles(tenant)).filter((x) => String(x.profile.source_id || "") === sourceId);
+				if (mine.length === 1) {
+					const tDoc = mine[0].profile;
+					const effOv = srcProf && srcProf.overview && srcProf.overview.summary && srcProf.overview_status === "ready" ? srcProf.overview : tDoc.overview;
+					onlyTableBlock = {
+						single_table_profile: {
+							tableId: mine[0].tableId,
+							overview: effOv,
+							rules: tDoc.rules,
+							columns: tDoc.schemaSnapshot?.columns || void 0
+						},
+						source_rules: srcRules
+					};
+					return {
+						scope: "source",
+						sourceId,
+						tableId: "",
+						profile: {
+							...srcProf || {},
+							overview: effOv,
+							rules: srcRules
+						},
+						...onlyTableBlock,
+						message: "本数据源当前仅收录 1 张表（" + mine[0].tableId + "），已把这张表的数据档案一并附上（single_table_profile）。查询该源时请同时遵守源级规则 profile.rules/source_rules 与表级规则 single_table_profile.rules，概述参考 single_table_profile.overview；无需再额外调用 read_profile 读取表档案。"
+					};
+				}
+			} catch {}
+			return {
+				scope: "source",
+				sourceId,
+				tableId: "",
+				profile: srcProf || {},
+				message: srcProf ? "已读取源级数据档案（库级定位与跨表规则；每张表的粒度与单表规则见各表自己的数据档案）" : "该数据源暂未建立源级数据档案（overview 可在侧边栏「数据源档案」页补全或提规则提案）"
+			};
+		}
+	};
+	const profileOverviews = {
+		name: "datavoice_profile_overviews",
+		description: "获取所有数据源与数据表的实时「数据档案概述」清单（每张表仅含一句话介绍、什么时候用、什么时候不用与关键词，轻量）。用于用户未指定表时渐进式找表：先读此清单选出 2~5 张候选表，再用 datavoice_read_profile 读候选表完整规则。数据实时读取，无缓存索引文件。",
+		parameters: {
+			type: "object",
+			properties: {
+				keyword: {
+					type: "string",
+					description: "可选检索关键词（支持中文长词组）。不填则返回全部概述。"
+				},
+				sourceId: {
+					type: "string",
+					description: "可选：指定某个数据源 id，只看该数据源档案及该源下的表概述（适合先看源再选表的两层渐进）"
+				},
+				limit: {
+					type: "number",
+					description: "可选：关键词召回最多返回多少张最相关候选表（默认 12，范围 1~50，避免一次塞太多无关元数据）"
+				}
+			},
+			additionalProperties: false
+		},
+		output: {
+			schema: {
+				type: "object",
+				properties: {
+					generated_at: { type: "string" },
+					guide: { type: "string" },
+					sourceCount: { type: "number" },
+					sources: { type: "array" },
+					totalMatchingTables: { type: "number" },
+					tablesTruncated: { type: "boolean" },
+					tables: { type: "array" }
+				},
+				required: [
+					"generated_at",
+					"guide",
+					"sourceCount",
+					"sources",
+					"totalMatchingTables",
+					"tablesTruncated",
+					"tables"
+				]
+			},
+			render: jsonText
+		},
+		async execute(args) {
+			const keyword = args?.keyword ? String(args.keyword).trim() : void 0;
+			const sources = await store.listSources();
+			const srcNameById = new Map(sources.map((s) => [s.id, s.name]));
+			const srcProfList = await store.listSourceProfiles(tenant);
+			return buildOverviewCatalog(sources.map((s) => {
+				const hit = srcProfList.find((x) => x.sourceId === s.id);
+				return {
+					profile: hit ? hit.profile : {
+						source_id: s.id,
+						table_source: s.kind,
+						overview_status: "draft",
+						overview: {
+							summary: s.name,
+							when_to_use: "（尚未编写源级概述）",
+							keywords: []
+						}
+					},
+					sourceName: s.name
+				};
+			}), (await store.listTableProfiles(tenant)).map(({ tableId, profile }) => ({
+				tableId,
+				profile,
+				sourceName: srcNameById.get(profile.source_id) || profile.source_id
+			})), keyword, args?.sourceId ? String(args.sourceId) : void 0, args?.limit !== void 0 ? Number(args.limit) : void 0);
+		}
+	};
+	const rulePropProps = {
+		sourceId: {
+			type: "string",
+			description: "数据源 id"
+		},
+		tableId: {
+			type: "string",
+			description: "表 tableId；处理数据源档案时不传"
+		},
+		kind: {
+			type: "string",
+			description: "规则类型（可自由命名！推荐：" + SUGGESTED_RULE_KINDS.join("、") + "；也支持用户自定义类型名如「A 规则」「财务口径」，不填默认「业务规则」）"
+		},
+		bucket: {
+			type: "string",
+			description: "兼容旧参数名：等同于 kind（若同时传以 kind 为准）"
+		},
+		target_id: {
+			type: "number",
+			description: "仅 action=update_rule 时必填：要修改的已有规则编号"
+		},
+		rules_name: {
+			type: "string",
+			description: "规则名称（≤60 字）"
+		},
+		content: {
+			type: "string",
+			description: "规则正文说明（口径、条件或场景说明）"
+		},
+		origin: {
+			type: "string",
+			enum: ["engineer", "business"],
+			description: "来源：engineer=数据工程师规范，business=业务使用经验"
+		},
+		sql: {
+			type: "string",
+			description: "可选：典型 SQL 代码（示例 SQL 类型必填；其它类型也可附带参考 SQL，须为含条件的只读查询）"
+		},
+		cases: {
+			type: "array",
+			description: "枚举对照（枚举场景类型必填；其它类型可附带）：[{ scene: \"场景\", values: [\"枚举值1\",\"枚举值2\"] }]"
+		},
+		overview: {
+			type: "object",
+			description: "action=update_overview 或 save_overview 时使用：{ summary, when_to_use, when_not_to_use?, grain?, keywords? }"
+		},
+		rationale: {
+			type: "string",
+			description: "写入理由（≥10 字），说明为什么这条属于值得长期沉淀的稳定规则"
+		}
+	};
+	const extractProposalInput = (args) => ({
+		action: args.action === "update_rule" || args.action === "update_overview" ? args.action : "add_rule",
+		...args.kind !== void 0 || args.bucket !== void 0 ? { kind: String(args.kind !== void 0 ? args.kind : args.bucket) } : {},
+		...args.target_id !== void 0 ? { target_id: Number(args.target_id) } : {},
+		...args.rules_name !== void 0 ? { rules_name: args.rules_name } : {},
+		...args.content !== void 0 ? { content: args.content } : {},
+		...args.origin !== void 0 ? { origin: args.origin } : {},
+		...args.sql !== void 0 ? { sql: args.sql } : {},
+		...args.cases !== void 0 ? { cases: args.cases } : {},
+		...args.overview !== void 0 ? { overview: args.overview } : {},
+		rationale: args.rationale !== void 0 ? String(args.rationale) : ""
+	});
+	const rulePropose = {
+		name: "datavoice_rule_propose",
+		description: "提交数据档案规则或概述提案到「待审批」区（默认不会直接写入正式规则）。必须先做三分类判断并用 category_check 申报（只有 must_write 才进待审批；not_allowed/not_now 会被拦截不写入），并填 rationale 说明理由。规则编号在审批通过那一刻才按顺序分配。",
+		parameters: {
+			type: "object",
+			properties: {
+				...rulePropProps,
+				action: {
+					type: "string",
+					enum: [
+						"add_rule",
+						"update_rule",
+						"update_overview"
+					],
+					description: "add_rule 新增规则（默认）/ update_rule 修改已有规则（配 target_id）/ update_overview 补充修改概述（配 overview）"
+				},
+				category_check: {
+					type: "string",
+					enum: [
+						"must_write",
+						"not_allowed",
+						"not_now"
+					],
+					description: "三分类写入判断：must_write=真正必须写；not_allowed=不能写（一次性/具体数值/敏感/猜测）；not_now=暂不需要现在写"
+				}
+			},
+			required: [
+				"sourceId",
+				"category_check",
+				"rationale"
+			],
+			additionalProperties: false
+		},
+		output: {
+			schema: {
+				type: "object",
+				properties: {
+					result: { type: "string" },
+					pendingId: { type: "string" },
+					target: { type: "string" },
+					message: { type: "string" }
+				},
+				required: [
+					"result",
+					"pendingId",
+					"target",
+					"message"
+				]
+			},
+			render: jsonText
+		},
+		async execute(args) {
+			const sourceId = String(args?.sourceId ?? "").trim();
+			const tableId = args?.tableId ? String(args.tableId).trim() : void 0;
+			const cfg = await findSource(store, sourceId);
+			if (tableId) await ensureProfile(store, tenant, cfg, tableId);
+			const input = {
+				...extractProposalInput(args),
+				category_check: String(args?.category_check || "")
+			};
+			const res = await store.proposeRule(tenant, {
+				sourceId,
+				...tableId ? { tableId } : {},
+				sourceKind: cfg.kind,
+				displayName: cfg.name,
+				input
+			});
+			await deps.sync?.();
+			if (res.filtered || !res.proposal) return {
+				result: "filtered",
+				pendingId: "",
+				target: "",
+				message: res.filtered?.message || "未进入待审批队列"
+			};
+			const p = res.proposal;
+			return {
+				result: "pending",
+				pendingId: p.pending_id,
+				target: ruleTargetDescription(p),
+				message: "已提交到「" + (tableId || sourceId) + "」数据档案的待审批区（未写入正式规则，未占用正式编号）。请在侧边栏「数据档案」页提醒用户审批；若用户在对话中已明确表示同意写入，可用 datavoice_rule_review（action=\"approve\", pendingId=\"" + p.pending_id + "\"）直接批准。"
+			};
+		}
+	};
+	const ruleReview = {
+		name: "datavoice_rule_review",
+		description: "浏览或处理数据档案待审批提案、或在用户明确同意后直接写入规则/概述。action=list 列出待审批（可跨全部表）；approve 批准提案（后端在串行锁内现场分配正式编号）；reject 驳回；approve_direct 用于对话中用户已明确同意后立即写入；save_overview / delete_rule 用于直接维护概述或删除规则。",
+		parameters: {
+			type: "object",
+			properties: {
+				...rulePropProps,
+				action: {
+					type: "string",
+					enum: [
+						"list",
+						"approve",
+						"approve_all",
+						"reject",
+						"approve_direct",
+						"save_overview",
+						"delete_rule"
+					],
+					description: "list=列出待审批；approve=批准指定提案(需 pendingId)；approve_all=批准该档案全部待批提案(需 sourceId)；reject=驳回(需 pendingId)；approve_direct=用户已同意时直接写入；save_overview=保存概述；delete_rule=删除正式规则(需 rulesId)"
+				},
+				pendingId: {
+					type: "string",
+					description: "approve 或 reject 时的待审批提案 pendingId"
+				},
+				rulesId: {
+					type: "number",
+					description: "delete_rule 时要删除的正式规则 rules_id"
+				}
+			},
+			required: ["action"],
+			additionalProperties: false
+		},
+		output: {
+			schema: {
+				type: "object",
+				properties: {
+					result: { type: "string" },
+					assignedRulesId: { type: "number" },
+					items: { type: "array" },
+					profile: { type: "object" },
+					message: { type: "string" }
+				},
+				required: [
+					"result",
+					"assignedRulesId",
+					"items",
+					"profile",
+					"message"
+				]
+			},
+			render: jsonText
+		},
+		async execute(args) {
+			const action = String(args?.action || "list");
+			const sourceId = args?.sourceId ? String(args.sourceId).trim() : "";
+			const tableId = args?.tableId ? String(args.tableId).trim() : void 0;
+			if (action === "list") {
+				const items = [];
+				if (sourceId) {
+					const prof = await store.readProfile(tenant, sourceId, tableId);
+					for (const p of prof?.pending || []) items.push({
+						...p,
+						sourceId,
+						...tableId ? { tableId } : {},
+						targetLabel: ruleTargetDescription(p),
+						kind: String(p.kind || p.bucket || "业务规则")
+					});
+				} else {
+					for (const { tableId: tid, profile } of await store.listTableProfiles(tenant)) for (const p of profile.pending) items.push({
+						...p,
+						sourceId: profile.source_id,
+						tableId: tid,
+						targetLabel: ruleTargetDescription(p)
+					});
+					for (const { sourceId: sid, profile } of await store.listSourceProfiles(tenant)) for (const p of profile.pending) items.push({
+						...p,
+						sourceId: sid,
+						targetLabel: ruleTargetDescription(p)
+					});
+				}
+				return {
+					result: "list",
+					assignedRulesId: 0,
+					items,
+					profile: {},
+					message: "共 " + items.length + " 条待审批提案"
+				};
+			}
+			if (!sourceId) throw new DataVoiceError("bad-rule", "该操作必须提供 sourceId");
+			const cfg = await findSource(store, sourceId);
+			if (tableId) await ensureProfile(store, tenant, cfg, tableId);
+			if (action === "approve_all") {
+				const ids = ((await store.readProfile(tenant, sourceId, tableId))?.pending || []).map((p) => p.pending_id);
+				let lastAssigned = 0;
+				for (const pid of ids) {
+					const r = await store.approveRule(tenant, {
+						sourceId,
+						...tableId ? { tableId } : {},
+						sourceKind: cfg.kind,
+						pendingId: pid
+					});
+					if (r.assignedRulesId) lastAssigned = r.assignedRulesId;
+				}
+				const next = await store.readProfile(tenant, sourceId, tableId);
+				await deps.sync?.();
+				return {
+					result: "approved_all",
+					assignedRulesId: lastAssigned,
+					items: [],
+					profile: next || {},
+					message: "已一次性批准 " + ids.length + " 条待审批提案（正式规则编号已按顺序分配）"
+				};
+			}
+			if (action === "approve") {
+				const pid = String(args?.pendingId || "").trim();
+				if (!pid) throw new DataVoiceError("bad-rule", "approve 必须提供 pendingId");
+				const res = await store.approveRule(tenant, {
+					sourceId,
+					...tableId ? { tableId } : {},
+					sourceKind: cfg.kind,
+					pendingId: pid
+				});
+				await deps.sync?.();
+				return {
+					result: "approved",
+					assignedRulesId: res.assignedRulesId || 0,
+					items: [],
+					profile: res.nextProfile,
+					message: res.assignedRulesId ? "已批准并写入正式规则，分配编号 #" + res.assignedRulesId + "（类型「" + (res.applied.kind || "业务规则") + "」）" : "已批准并应用（概述已更新为已完善状态）"
+				};
+			}
+			if (action === "reject") {
+				const pid = String(args?.pendingId || "").trim();
+				if (!pid) throw new DataVoiceError("bad-rule", "reject 必须提供 pendingId");
+				const next = await store.rejectRule(tenant, sourceId, tableId, pid);
+				await deps.sync?.();
+				return {
+					result: "rejected",
+					assignedRulesId: 0,
+					items: [],
+					profile: next,
+					message: "已驳回提案 " + pid + "（未占用任何正式编号）"
+				};
+			}
+			if (action === "approve_direct") {
+				const d = {
+					...extractProposalInput(args),
+					action: args.overview && !args.kind && !args.bucket ? "update_overview" : args.target_id ? "update_rule" : "add_rule"
+				};
+				if (!d.rationale) d.rationale = "用户在对话中明确确认写入数据档案";
+				const res = await store.approveRule(tenant, {
+					sourceId,
+					...tableId ? { tableId } : {},
+					sourceKind: cfg.kind,
+					direct: d
+				});
+				await deps.sync?.();
+				return {
+					result: "approved",
+					assignedRulesId: res.assignedRulesId || 0,
+					items: [],
+					profile: res.nextProfile,
+					message: res.assignedRulesId ? "已按你的确认直接写入正式数据档案，编号 #" + res.assignedRulesId : "已按你的确认更新概述"
+				};
+			}
+			if (action === "save_overview") {
+				if (!args.overview || typeof args.overview !== "object") throw new DataVoiceError("bad-rule", "save_overview 必须提供 overview 对象");
+				const res = await store.approveRule(tenant, {
+					sourceId,
+					...tableId ? { tableId } : {},
+					sourceKind: cfg.kind,
+					direct: {
+						action: "update_overview",
+						overview: args.overview,
+						rationale: "本人直接编辑保存概述"
+					}
+				});
+				await deps.sync?.();
+				return {
+					result: "saved",
+					assignedRulesId: 0,
+					items: [],
+					profile: res.nextProfile,
+					message: "数据档案概述已保存并标记为已完善（ready）"
+				};
+			}
+			if (action === "delete_rule") {
+				const rulesId = Number(args?.rulesId);
+				if (!Number.isInteger(rulesId) || rulesId <= 0) throw new DataVoiceError("bad-rule", "delete_rule 必须提供合法的 rulesId");
+				const next = await store.deleteRule(tenant, sourceId, tableId, "", rulesId);
+				await deps.sync?.();
+				return {
+					result: "deleted",
+					assignedRulesId: 0,
+					items: [],
+					profile: next,
+					message: "已删除规则 #" + rulesId + "（其余规则编号保持不变，后续新增从最大号继续递增）"
+				};
+			}
+			throw new DataVoiceError("bad-rule", "不支持的 action: " + action);
+		}
+	};
+	const refreshSchema = {
+		name: "datavoice_refresh_schema",
+		description: "手动刷新一张表的 schema 快照：重新探查源侧列结构并更新档案的 schemaSnapshot 与 freshness（最后探查时间）；标签/规则保留不动。真实取数始终以源为准，快照只是上下文缓存——怀疑源表结构变化后再调用。",
+		parameters: {
+			type: "object",
+			properties: {
+				sourceId: {
+					type: "string",
+					description: "数据源 id，取自 datavoice_list_sources"
+				},
+				tableId: {
+					type: "string",
+					description: "表的 tableId（datavoice_list_tables 返回值）"
+				}
+			},
+			required: ["sourceId", "tableId"],
+			additionalProperties: false
+		},
+		output: {
+			schema: {
+				type: "object",
+				properties: {
+					sourceId: { type: "string" },
+					tableId: { type: "string" },
+					probedAt: { type: "string" },
+					columnCount: { type: "number" },
+					freshness: { type: "string" }
+				},
+				additionalProperties: false
+			},
+			render: jsonText
+		},
+		async execute(args) {
+			const sourceId = String(args?.sourceId ?? "").trim();
+			const tableId = String(args?.tableId ?? "").trim();
+			const cfg = await findSource(store, sourceId);
+			await refreshTableProfile(store, tenant, cfg.id, tableId);
+			const doc = await store.readProfile(tenant, cfg.id, tableId);
+			await deps.sync?.();
+			return {
+				sourceId: cfg.id,
+				tableId,
+				probedAt: doc?.schemaSnapshot?.probedAt || "",
+				columnCount: doc?.schemaSnapshot?.columns.length || 0,
+				freshness: doc?.freshness || ""
+			};
+		}
+	};
+	const addSource = {
+		name: "datavoice_add_source",
+		description: "测试连接通过后添加并登记数据源到数说（连接失败不保存）：kind 支持 demo（内置示例）、local（本地文件/文件夹，params.rootPath 支持 CSV/TSV/JSON/JSONL/Excel xlsx,xls/Parquet）、sqlite（params.dbPath）、pg/mysql/clickhouse（params 填 host/port/user/password/database，pg 可选 password）、bq（BigQuery，可用统一 Google 凭据或 projectId/dataset）以及飞书 lark-base/lark-sheet、Google Sheets（gws-sheet，params.url 填链接）。登记后用 datavoice_list_tables 浏览表。",
+		parameters: {
+			type: "object",
+			properties: {
+				id: {
+					type: "string",
+					description: "源 id，字母数字点连字符，如 bq-sjsj 或 local-sales；登记后用于 @引用前缀"
+				},
+				kind: {
+					type: "string",
+					enum: [
+						"demo",
+						"local",
+						"sqlite",
+						"pg",
+						"mysql",
+						"clickhouse",
+						"bq",
+						"lark-base",
+						"lark-sheet",
+						"gws-sheet"
+					],
+					description: "数据源类型；mysql=MySQL/MariaDB，pg=PostgreSQL，clickhouse=ClickHouse，bq=BigQuery，lark-base=飞书多维表格，lark-sheet=飞书电子表格，gws-sheet=Google Sheets"
+				},
+				name: {
+					type: "string",
+					description: "显示名，如 销售本地文件"
+				},
+				visibility: {
+					type: "string",
+					enum: ["personal", "shared"],
+					description: "personal=仅本人可见；shared=团队共享（登记权约束由配置层表达，工具不判定）"
+				},
+				owner: {
+					type: "string",
+					description: "登记人署名；缺省填 current-user"
+				},
+				params: {
+					type: "object",
+					description: "连接参数键值对：local→{rootPath}；sqlite→{dbPath}；pg/mysql/clickhouse→{host,port,user,database,password(可选)}；bq→{projectId,dataset?}；lark-base/lark-sheet/gws-sheet→{url}；demo→{}",
+					properties: {},
+					additionalProperties: { type: "string" }
+				},
+				tags: {
+					type: "array",
+					items: { type: "string" },
+					description: "业务标签（初始维度键：订单/客户/财务等，可自定义），写入源级默认，建档时带入"
+				}
+			},
+			required: [
+				"id",
+				"kind",
+				"name",
+				"visibility"
+			],
+			additionalProperties: false
+		},
+		output: {
+			schema: {
+				type: "object",
+				properties: {
+					id: { type: "string" },
+					probeOk: { type: "boolean" },
+					probeDetail: { type: "string" },
+					visibility: { type: "string" }
+				},
+				required: [
+					"id",
+					"probeOk",
+					"visibility"
+				],
+				additionalProperties: false
+			},
+			render: jsonText
+		},
+		async execute(args) {
+			const paramsRaw = args?.params ?? {};
+			const params = {};
+			for (const [k, v] of Object.entries(paramsRaw)) params[k] = String(v);
+			const probe = await probeSource({
+				id: String(args?.id ?? ""),
+				kind: String(args?.kind ?? ""),
+				params
+			});
+			if (!probe.ok) throw new DataVoiceError("probe-failed", "测试连接未通过，未保存数据源：" + probe.detail);
+			const cfg = await store.addSource({
+				id: String(args?.id ?? "").trim(),
+				kind: String(args?.kind ?? ""),
+				name: String(args?.name ?? "").trim() || String(args?.id ?? ""),
+				visibility: args?.visibility === "shared" ? "shared" : "personal",
+				owner: String(args?.owner ?? "current-user").trim(),
+				params,
+				...Array.isArray(args.tags) ? { tags: args.tags.map(String) } : {}
+			});
+			await store.updateSources((cur) => cur.map((s) => s.id === cfg.id ? {
+				...s,
+				lastProbe: (/* @__PURE__ */ new Date()).toISOString(),
+				probeOk: true
+			} : s));
+			await deps.sync?.();
+			return {
+				id: cfg.id,
+				probeOk: true,
+				probeDetail: probe.detail,
+				visibility: cfg.visibility
+			};
+		}
+	};
+	const removeSource = {
+		name: "datavoice_remove_source",
+		description: "注销一个 data-voice 数据源（从注册表移除；已生成的表档案保留在磁盘，重登记同 id 可复用）。删除前向用户确认。",
+		parameters: {
+			type: "object",
+			properties: { id: {
+				type: "string",
+				description: "要注销的数据源 id"
+			} },
+			required: ["id"],
+			additionalProperties: false
+		},
+		output: {
+			schema: {
+				type: "object",
+				properties: {
+					id: { type: "string" },
+					removed: { type: "boolean" }
+				},
+				required: ["id", "removed"],
+				additionalProperties: false
+			},
+			render: jsonText
+		},
+		async execute(args) {
+			const id = String(args?.id ?? "").trim();
+			await store.removeSource(id);
+			await deps.sync?.();
+			return {
+				id,
+				removed: true
+			};
+		}
+	};
+	return [
+		makeQueryTool(deps),
+		listSources,
+		listTables,
+		profileOverviews,
+		readProfile,
+		rulePropose,
+		ruleReview,
+		refreshSchema,
+		addSource,
+		removeSource
+	];
+}
+function excludedSet(cfg) {
+	const raw = cfg.params && cfg.params.excludedTables ? String(cfg.params.excludedTables).trim() : "";
+	if (!raw) return /* @__PURE__ */ new Set();
+	try {
+		const j = JSON.parse(raw);
+		return new Set(Array.isArray(j) ? j.map(String) : []);
+	} catch {
+		return new Set(raw.split(",").map((x) => x.trim()).filter(Boolean));
+	}
+}
+async function probeSourceTables(store, tenant, sourceId, sync) {
+	const cfg = await findSource(store, sourceId);
+	const excl = excludedSet(cfg);
+	const refs = (await getAdapter(cfg.kind).listTables(cfg)).filter((r) => !excl.has(r.tableId));
+	let done = 0;
+	for (const ref of refs) {
+		if (done >= LIST_TABLES_LIMIT) break;
+		await ensureProfile(store, tenant, cfg, ref.tableId, ref.displayName);
+		done++;
+	}
+	await sync?.();
+	return done;
+}
+/** 刷新单表 schema 快照（标签/规则不动），供面板一键刷新与工具复用。 */
+async function refreshTableProfile(store, tenant, sourceId, tableId, displayName) {
+	const cfg = await findSource(store, sourceId);
+	const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
+	await fillPreviewCache(getAdapter(cfg.kind), cfg, tableId);
+	await store.upsertSchemaSnapshot(tenant, {
+		sourceId: cfg.id,
+		tableId,
+		sourceKind: cfg.kind,
+		schema,
+		...displayName ? { displayName } : {},
+		access: accessText(cfg.kind)
+	});
+}
+/** 刷新一个数据源的全部表：新表懒建档、已有表重探 schema（标签/规则保留）。 */
+async function refreshSourceTables(store, tenant, sourceId, sync) {
+	const cfg = await findSource(store, sourceId);
+	const excl = excludedSet(cfg);
+	const refs = (await getAdapter(cfg.kind).listTables(cfg)).filter((r) => !excl.has(r.tableId));
+	let done = 0;
+	for (const ref of refs) {
+		if (done >= LIST_TABLES_LIMIT) break;
+		if (!await store.readProfile(tenant, cfg.id, ref.tableId).catch(() => null)) await ensureProfile(store, tenant, cfg, ref.tableId, ref.displayName);
+		else await refreshTableProfile(store, tenant, cfg.id, ref.tableId, ref.displayName).catch(() => void 0);
+		done++;
+	}
+	await sync?.();
+	return done;
+}
+/** 注册全部 10 个数说工具（查数、源/表清单、数据档案概述与读取、提案审批、刷新 schema、源登记/注销）到宿主工具注册表。 */
+/**
+* 工具返回值的统一 lossless JSON 清洗：递归剔除值为 undefined 的属性（绝不保留 undefined 键），
+* NaN/Infinity 转 null、bigint 转 number、Date 转 ISO、循环引用安全跳过，保证宿主 PTC 桥接校验 100% 通过。
+*/
+function cleanToolOutput(v, depth = 0, seen = /* @__PURE__ */ new WeakSet()) {
+	if (v === void 0 || v === null) return v === void 0 ? void 0 : null;
+	if (typeof v === "number") return Number.isFinite(v) ? v : null;
+	if (typeof v === "boolean" || typeof v === "string") return v;
+	if (typeof v === "bigint") return Number(v);
+	if (v instanceof Date) return v.toISOString();
+	if (typeof v !== "object") return String(v);
+	if (seen.has(v) || depth >= 18) return null;
+	seen.add(v);
+	let out;
+	if (Array.isArray(v)) out = v.map((x) => {
+		const c = cleanToolOutput(x, depth + 1, seen);
+		return c === void 0 ? null : c;
+	});
+	else {
+		const o = {};
+		for (const [k, val] of Object.entries(v)) {
+			const c = cleanToolOutput(val, depth + 1, seen);
+			if (c !== void 0) o[k] = c;
+		}
+		out = o;
+	}
+	seen.delete(v);
+	return out;
+}
+function registerDataVoiceTools(ctx, deps) {
+	const disposers = [];
+	for (const rawDef of createDataVoiceTools(deps)) {
+		const reg = ctx?.tools?.register;
+		if (typeof reg !== "function") continue;
+		try {
+			const origExecute = rawDef.execute || (async () => ({}));
+			const def = {
+				...rawDef,
+				execute: async (...a) => cleanToolOutput(await origExecute.apply(rawDef, a))
+			};
+			const d = reg.call(ctx.tools, def);
+			if (typeof d === "function") disposers.push(d);
+		} catch (error) {
+			ctx?.logger?.warn?.("[data-voice] 工具注册失败 " + rawDef.name + ": " + error.message);
+		}
+	}
+	return () => {
+		for (const d of disposers) try {
+			d();
+		} catch {}
+	};
+}
 // src/db-discovery.ts
-const execFileP$3 = promisify(execFile);
+const execFileP$1 = promisify(execFile);
 function localUser() {
 	return process.env.USER || process.env.USERNAME || "postgres";
 }
@@ -3886,7 +6864,7 @@ async function ensureLocalPgCluster(dataDir) {
 		let freshlyInitialized = false;
 		let running = false;
 		try {
-			await execFileP$3(pgCtl, [
+			await execFileP$1(pgCtl, [
 				"status",
 				"-D",
 				pgdata
@@ -3899,7 +6877,7 @@ async function ensureLocalPgCluster(dataDir) {
 			const port = await tcpOpen("127.0.0.1", 5432, 300) ? 55432 : 5432;
 			if (!existsSync(path.join(pgdata, "PG_VERSION"))) {
 				await mkdir(pgdata, { recursive: true });
-				await execFileP$3(initdb, [
+				await execFileP$1(initdb, [
 					"-D",
 					pgdata,
 					"-U",
@@ -3912,7 +6890,7 @@ async function ensureLocalPgCluster(dataDir) {
 			}
 			await mkdir(dataDir, { recursive: true });
 			const logFile = path.join(dataDir, "pg.log");
-			await execFileP$3(pgCtl, [
+			await execFileP$1(pgCtl, [
 				"-D",
 				pgdata,
 				"-l",
@@ -4108,7 +7086,7 @@ async function discoverLocalDatabases(dataDir, workspaceRoots = [], autoStartPg 
 	return Array.from(out.values());
 }
 // src/credential-controller.ts
-const execFileP$2 = promisify(execFile);
+const execFileP = promisify(execFile);
 function createCredentialController(deps) {
 	const testResults = {};
 	let oauthFlow = {
@@ -4118,7 +7096,9 @@ function createCredentialController(deps) {
 	let currentServer = null;
 	let pendingResolveUrl = "";
 	let running = false;
-	let pendingAction = null;
+	let disposedCc = false;
+	const pendingTimersCc = /* @__PURE__ */ new Set();
+	const pendingQueue = [];
 	let gcloudLoginInflight = false;
 	let migratedOnce = false;
 	let lastBqInfo = void 0;
@@ -4196,7 +7176,7 @@ function createCredentialController(deps) {
 				"auth",
 				"status"
 			];
-			const { stdout } = await execFileP$2("lark-cli", args, {
+			const { stdout } = await execFileP("lark-cli", args, {
 				timeout: 1e4,
 				maxBuffer: 4194304
 			});
@@ -4486,7 +7466,7 @@ function createCredentialController(deps) {
 			};
 			await buildAndPublish();
 			try {
-				await execFileP$2("gcloud", [
+				await execFileP("gcloud", [
 					"auth",
 					"login",
 					"--update-adc"
@@ -4767,7 +7747,7 @@ function createCredentialController(deps) {
 		let qrDataUrl;
 		try {
 			const qrFile = path.join(dir, "google-oauth-qr.png");
-			await execFileP$2("lark-cli", [
+			await execFileP("lark-cli", [
 				"auth",
 				"qrcode",
 				authUrl,
@@ -4790,8 +7770,9 @@ function createCredentialController(deps) {
 		await finished;
 	};
 	const handle = async (raw) => {
+		if (disposedCc) return;
 		if (running) {
-			pendingAction = raw;
+			if (pendingQueue.length < 50) pendingQueue.push(raw);
 			return;
 		}
 		running = true;
@@ -4805,16 +7786,24 @@ function createCredentialController(deps) {
 			await buildAndPublish().catch(() => {});
 		} finally {
 			running = false;
-			if (pendingAction) {
-				const next = pendingAction;
-				pendingAction = null;
-				setTimeout(() => {
-					handle(next);
+			const next = pendingQueue.shift();
+			if (next && !disposedCc) {
+				const t = setTimeout(() => {
+					pendingTimersCc.delete(t);
+					if (!disposedCc) handle(next).catch(() => {});
 				}, 100);
+				pendingTimersCc.add(t);
+				try {
+					t.unref?.();
+				} catch {}
 			}
 		}
 	};
 	const dispose = () => {
+		disposedCc = true;
+		pendingQueue.length = 0;
+		for (const t of pendingTimersCc) clearTimeout(t);
+		pendingTimersCc.clear();
 		if (currentServer) {
 			try {
 				currentServer.close();
@@ -4825,1360 +7814,7 @@ function createCredentialController(deps) {
 	return {
 		handle,
 		buildAndPublish,
-		getSnapshotState: () => oauthFlow,
 		dispose
-	};
-}
-// src/feishu-setup.ts
-const execFileP$1 = promisify(execFile);
-function createFeishuSetup(deps) {
-	let state = {
-		status: "idle",
-		message: "",
-		updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-	};
-	let authGen = 0;
-	let pendingAfterAuth = null;
-	const setState = async (patch) => {
-		state = {
-			...state,
-			...patch,
-			updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-		};
-		await deps.publish(state);
-	};
-	const larkBin = () => findCli("lark-cli", "DATAVOICE_LARK_CLI");
-	const runJson = async (args, timeoutMs = 3e4) => {
-		const bin = larkBin();
-		if (!bin) throw new Error("lark-cli 未安装");
-		try {
-			const { stdout } = await execFileP$1(bin, args, {
-				timeout: timeoutMs,
-				maxBuffer: 16777216
-			});
-			return JSON.parse(stdout);
-		} catch (e) {
-			const ex = e;
-			if (ex.stdout) try {
-				return JSON.parse(ex.stdout);
-			} catch {}
-			throw new Error(String(ex.stderr || ex.message || e).slice(0, 200));
-		}
-	};
-	const makeQrDataUrl = async (url) => {
-		const bin = larkBin();
-		if (!bin) return void 0;
-		try {
-			const file = "lark-auth-qr.png";
-			await execFileP$1(bin, [
-				"auth",
-				"qrcode",
-				url,
-				"--output",
-				file
-			], {
-				cwd: deps.dataDir,
-				timeout: 15e3
-			});
-			return "data:image/png;base64," + (await readFile(path.join(deps.dataDir, file))).toString("base64");
-		} catch {
-			return;
-		}
-	};
-	const check = async (force = false) => {
-		if (!force && (state.status === "authorizing" || state.status === "installing-cli" || state.status === "config-init")) return;
-		if (!larkBin()) {
-			await setState({
-				status: "need-cli",
-				message: "本机还没有 lark-cli（飞书官方命令行工具）",
-				detail: "点击下方「一键安装」，装好后会自动进入飞书授权"
-			});
-			return;
-		}
-		try {
-			const s = await runJson(["auth", "status"], 15e3);
-			const userReady = !!s?.identities?.user?.available;
-			const botReady = !!s?.identities?.bot?.available;
-			const appId = s?.appId || "";
-			const scopeApplyUrl = appId ? "https://open.feishu.cn/page/scope-apply?clientID=" + encodeURIComponent(appId) + "&scopes=sheets%3Aspreadsheet%3Aread%2Csheets%3Aspreadsheet%3Areadonly%2Cbitable%3Aapp%3Areadonly%2Cwiki%3Awiki%3Areadonly%2Cdrive%3Adrive%3Areadonly" : "";
-			state.appId = appId;
-			state.scopeApplyUrl = scopeApplyUrl;
-			if (userReady) await setState({
-				status: "ready",
-				message: "飞书已授权登录，可直接读取你有权限的表格",
-				qrDataUrl: void 0,
-				verificationUrl: void 0,
-				detail: void 0
-			});
-			else if (!appId && !botReady) await setState({
-				status: "need-app-config",
-				message: "lark-cli 尚未绑定飞书应用",
-				detail: "点击「一键配置飞书应用」自动创建并绑定，无需手动填写密钥"
-			});
-			else await setState({
-				status: "need-user-auth",
-				message: "飞书个人身份未登录（授权后可读取你的知识库与个人表格）",
-				qrDataUrl: void 0,
-				verificationUrl: void 0,
-				detail: botReady ? "机器人身份已就绪；若文档已分享给机器人也可直接读取" : void 0
-			});
-		} catch (e) {
-			await setState({
-				status: "need-app-config",
-				message: "飞书应用配置尚未完成",
-				detail: "点击「一键配置飞书应用」自动完成，或在文档里授权后重试"
-			});
-		}
-	};
-	const runAuthFlow = async () => {
-		const myGen = ++authGen;
-		await setState({
-			status: "authorizing",
-			message: "正在准备授权二维码…",
-			detail: void 0,
-			qrDataUrl: void 0
-		});
-		let j;
-		try {
-			j = await runJson([
-				"auth",
-				"login",
-				"--scope",
-				"wiki:wiki:readonly sheets:spreadsheet:read sheets:spreadsheet:readonly bitable:app:readonly drive:drive:readonly",
-				"--no-wait",
-				"--json"
-			], 25e3);
-		} catch (e) {
-			await setState({
-				status: "need-app-config",
-				message: "发起飞书授权失败：需要先完成飞书应用配置",
-				detail: String(e.message || e).slice(0, 160)
-			});
-			return;
-		}
-		if (myGen !== authGen) return;
-		if (!j || !j.verification_url || !j.device_code) {
-			await setState({
-				status: "need-app-config",
-				message: "飞书授权服务暂不可用（可能未配置应用）",
-				detail: String(j?.error?.message || "").slice(0, 140)
-			});
-			return;
-		}
-		const verificationUrl = String(j.verification_url);
-		const deviceCode = String(j.device_code);
-		const expiresIn = Number(j.expires_in || 600);
-		const qrDataUrl = await makeQrDataUrl(verificationUrl);
-		await setState({
-			status: "authorizing",
-			message: "请用飞书 App 扫码，或在浏览器中打开授权页确认",
-			detail: "授权完成后本页会自动识别文档并填入标题，无需再告诉我",
-			verificationUrl,
-			qrDataUrl
-		});
-		(async () => {
-			try {
-				const r = await runJson([
-					"auth",
-					"login",
-					"--device-code",
-					deviceCode,
-					"--json"
-				], (expiresIn + 30) * 1e3);
-				if (myGen !== authGen) return;
-				if (r && r.ok === false) throw new Error(String(r.error?.message || "授权未完成"));
-				await setState({
-					status: "checking",
-					message: "授权成功！正在为你读取所有表…",
-					qrDataUrl: void 0,
-					verificationUrl: void 0
-				});
-				await check(true);
-				if (deps.onAuthorized) try {
-					await deps.onAuthorized();
-				} catch {}
-				const pending = pendingAfterAuth;
-				pendingAfterAuth = null;
-				if (pending && pending.kind === "resolve-link") {
-					const res = await resolveLinkInfo(pending.url);
-					await deps.onResolvedLink(res);
-				} else if (pending && pending.kind === "create-base") await createBase(pending.name);
-			} catch (e) {
-				if (myGen !== authGen) return;
-				await setState({
-					status: "need-user-auth",
-					message: "授权未完成或二维码已过期",
-					detail: "点击下方「重新授权」获取新的二维码"
-				});
-			}
-		})();
-	};
-	const installCli = async () => {
-		++authGen;
-		await setState({
-			status: "installing-cli",
-			message: "正在安装 lark-cli…",
-			detail: "从国内 npm 镜像下载安装，通常 10~30 秒，装完自动进入授权"
-		});
-		const npmBin = findCli("npm") || "npm";
-		try {
-			await execFileP$1(npmBin, [
-				"install",
-				"-g",
-				"lark-cli",
-				"--registry=https://registry.npmmirror.com"
-			], {
-				timeout: 3e5,
-				maxBuffer: 16777216
-			});
-		} catch {
-			try {
-				await setState({
-					status: "installing-cli",
-					message: "镜像源较慢，切换官方源继续安装 lark-cli…"
-				});
-				await execFileP$1(npmBin, [
-					"install",
-					"-g",
-					"lark-cli"
-				], {
-					timeout: 3e5,
-					maxBuffer: 16777216
-				});
-			} catch (e) {
-				await setState({
-					status: "error",
-					message: "lark-cli 自动安装未完成",
-					detail: String(e.message || e).slice(0, 180) + "；也可手动执行 npm i -g lark-cli 后点下方重试"
-				});
-				return;
-			}
-		}
-		await setState({
-			status: "checking",
-			message: "lark-cli 安装完成，正在检查飞书配置…"
-		});
-		await check(true);
-		if (state.status === "need-user-auth" || state.status === "ready") await runAuthFlow();
-	};
-	const configInit = async () => {
-		++authGen;
-		const bin = larkBin();
-		if (!bin) {
-			await check();
-			return;
-		}
-		await setState({
-			status: "config-init",
-			message: "正在为你创建并绑定飞书应用…",
-			detail: "下方按钮/二维码打开后按提示确认即可，完成后自动进入登录授权"
-		});
-		await new Promise((resolve) => {
-			const child = spawn(bin, [
-				"config",
-				"init",
-				"--new"
-			], { cwd: deps.dataDir });
-			let buf = "";
-			let pushedUrl = false;
-			const onChunk = (d) => {
-				buf += d.toString("utf8");
-				if (pushedUrl) return;
-				const m = buf.match(/https?:\/\/[^\s"'<>）)]+/);
-				if (m && (m[0].includes("feishu") || m[0].includes("larksuite") || m[0].includes("open"))) {
-					pushedUrl = true;
-					const u = m[0];
-					makeQrDataUrl(u).then((qr) => setState({
-						status: "config-init",
-						message: "请打开链接完成飞书应用创建与授权",
-						detail: "完成后会自动继续，无需回来通知",
-						verificationUrl: u,
-						qrDataUrl: qr
-					}));
-				}
-			};
-			child.stdout?.on("data", onChunk);
-			child.stderr?.on("data", onChunk);
-			const timer = setTimeout(() => {
-				try {
-					child.kill("SIGTERM");
-				} catch {}
-				resolve();
-			}, 3e5);
-			child.on("close", () => {
-				clearTimeout(timer);
-				resolve();
-			});
-			child.on("error", () => {
-				clearTimeout(timer);
-				resolve();
-			});
-		});
-		if (authGen < 0) return;
-		await check();
-		if (state.status === "need-user-auth") await runAuthFlow();
-	};
-	const createBase = async (nameHint) => {
-		await check(true);
-		if (state.status !== "ready") {
-			pendingAfterAuth = {
-				kind: "create-base",
-				name: nameHint
-			};
-			if (state.status === "need-user-auth") await runAuthFlow();
-			else if (state.status === "need-app-config") await configInit();
-			return;
-		}
-		const now = /* @__PURE__ */ new Date();
-		const pad = (n) => String(n).padStart(2, "0");
-		const name = nameHint && nameHint.trim() || "数说数据表 " + (now.getMonth() + 1) + "-" + now.getDate() + " " + pad(now.getHours()) + ":" + pad(now.getMinutes());
-		await setState({
-			status: "creating",
-			message: "正在为你新建飞书多维表格《" + name + "》…"
-		});
-		const fields = JSON.stringify([
-			{
-				name: "标题",
-				type: "text"
-			},
-			{
-				name: "分类",
-				type: "text"
-			},
-			{
-				name: "数值",
-				type: "number"
-			}
-		]);
-		try {
-			const bin = larkBin();
-			const args = [
-				"base",
-				"+base-create",
-				"--name",
-				name,
-				"--table-name",
-				"数据表",
-				"--fields",
-				fields,
-				"--as",
-				"user",
-				"--format",
-				"json"
-			];
-			let r;
-			try {
-				const { stdout } = await execFileP$1(bin, args, {
-					timeout: 45e3,
-					maxBuffer: 16777216
-				});
-				r = JSON.parse(stdout);
-			} catch (e) {
-				const ex = e;
-				if (ex.stdout) try {
-					r = JSON.parse(ex.stdout);
-				} catch {
-					r = null;
-				}
-				if (!r) throw e;
-			}
-			if (r && r.ok === false) throw new Error(String(r.error?.message || "创建失败").slice(0, 160));
-			const findKey = (obj, keys, depth = 0) => {
-				if (!obj || typeof obj !== "object" || depth > 5) return "";
-				for (const k of keys) if (typeof obj[k] === "string" && obj[k]) return obj[k];
-				for (const v of Object.values(obj)) {
-					const f = findKey(v, keys, depth + 1);
-					if (f) return f;
-				}
-				return "";
-			};
-			const appToken = findKey(r, [
-				"app_token",
-				"appToken",
-				"base_token"
-			]);
-			let url = findKey(r, ["url", "app_url"]);
-			if (!url || !url.startsWith("http")) url = appToken ? "https://my.feishu.cn/base/" + appToken : "";
-			if (!url) throw new Error("已创建但未解析到新表格链接");
-			await setState({
-				status: "ready",
-				message: "已为你创建飞书多维表格《" + name + "》",
-				createdUrl: url
-			});
-			const res = {
-				url,
-				ok: true,
-				created: true,
-				kind: "lark-base",
-				title: name,
-				typeLabel: "飞书多维表格",
-				tableCount: 1,
-				previewTables: ["数据表"],
-				appToken
-			};
-			await deps.onResolvedLink(res);
-		} catch (e) {
-			await setState({
-				status: "need-user-auth",
-				message: "新建飞书表格暂未完成（飞书写权限需在授权页确认）",
-				detail: String(e.message || e).slice(0, 140)
-			});
-		}
-	};
-	const handle = async (action, param) => {
-		if (action === "check") {
-			await check(true);
-			return;
-		}
-		if (action === "install-cli") {
-			await installCli();
-			return;
-		}
-		if (action === "auth") {
-			if (param) pendingAfterAuth = {
-				kind: "resolve-link",
-				url: param
-			};
-			await runAuthFlow();
-			return;
-		}
-		if (action === "config-init") {
-			await configInit();
-			return;
-		}
-		if (action === "create-base") {
-			await createBase(param || void 0);
-			return;
-		}
-	};
-	return {
-		handle,
-		check,
-		getState: () => state
-	};
-}
-// src/probes.ts
-const execFileP = promisify(execFile);
-const PREREQ_DOC_URLS = {
-	"lark-cli": "https://github.com/larksuite/cli",
-	"gws": "https://github.com/googleworkspace/cli",
-	"bq": "https://cloud.google.com/bigquery/docs/bq-cli"
-};
-async function checkPrerequisites(kind) {
-	const adapter = getAdapter(kind);
-	const out = [];
-	for (const p of adapter.prerequisites || []) {
-		const bin = p.check ? p.check.split(/\s+/)[0] : p.name;
-		let installed = false;
-		try {
-			await execFileP("sh", ["-c", "command -v " + bin.replace(/[^A-Za-z0-9_-]/g, "")], { timeout: 3e3 });
-			installed = true;
-		} catch {
-			installed = false;
-		}
-		const optional = [
-			"pg",
-			"bq",
-			"lark-base",
-			"lark-sheet",
-			"gws-sheet"
-		].includes(kind);
-		out.push({
-			name: p.name,
-			installed,
-			optional,
-			guide: p.guide,
-			...PREREQ_DOC_URLS[p.name] ? { docUrl: PREREQ_DOC_URLS[p.name] } : {}
-		});
-	}
-	return out;
-}
-async function runSourceProbeCheck(cfg) {
-	const res = await probeSource(cfg);
-	const prereqs = await checkPrerequisites(cfg.kind);
-	return {
-		ok: res.ok,
-		detail: res.detail,
-		checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
-		prereqs
-	};
-}
-async function probeSource(cfg) {
-	if (!cfg || !cfg.kind) return {
-		ok: false,
-		detail: "缺少数据源类型 kind"
-	};
-	try {
-		if (cfg.kind === "demo" && !cfg.params?.demoRoot) {
-			const tables = await getAdapter("demo").listTables(cfg);
-			return {
-				ok: tables.length > 0,
-				detail: "内置示例数据（包内 CSV）可用，共 " + tables.length + " 张表"
-			};
-		}
-		if (cfg.kind === "local" || cfg.kind === "demo" && cfg.params?.demoRoot) {
-			const root = cfg.kind === "local" ? cfg.params?.rootPath : cfg.params?.demoRoot;
-			if (!root) return {
-				ok: false,
-				detail: "缺路径参数（本地文件夹或文件路径 rootPath）"
-			};
-			const s = await stat(root).catch(() => null);
-			return s ? {
-				ok: true,
-				detail: (s.isDirectory() ? "目录" : "文件") + "存在且可读: " + root
-			} : {
-				ok: false,
-				detail: "路径不存在或不可读: " + root
-			};
-		}
-		if (cfg.kind === "sqlite") {
-			const dbPath = cfg.params?.dbPath;
-			if (!dbPath) return {
-				ok: false,
-				detail: "缺 params.dbPath（本地 SQLite 文件路径）"
-			};
-			new DatabaseSync(dbPath, { readOnly: true }).close();
-			return {
-				ok: true,
-				detail: "SQLite 只读连接成功: " + dbPath
-			};
-		}
-		const tables = await getAdapter(cfg.kind).listTables(cfg);
-		return {
-			ok: true,
-			detail: cfg.kind + " 连接成功，共 " + tables.length + " 张表"
-		};
-	} catch (error) {
-		return {
-			ok: false,
-			detail: error?.message || String(error)
-		};
-	}
-}
-// src/query-tool.ts
-function toSqlValue(v) {
-	if (v === null || v === void 0) return null;
-	if (typeof v === "number") return Number.isFinite(v) ? v : null;
-	if (typeof v === "boolean") return v ? 1 : 0;
-	if (typeof v === "bigint") return Number(v);
-	const s = String(v);
-	if (/^-?\d+(\.\d+)?$/.test(s) && s.length < 18) {
-		const n = Number(s);
-		if (Number.isFinite(n)) return n;
-	}
-	return s;
-}
-async function resolveSource(store, sourceId) {
-	const all = await store.listSources();
-	const found = all.find((s) => s.id === sourceId) || all.find((s) => s.name === sourceId);
-	if (!found) throw new DataVoiceError("not-found", "未找到数据源 '" + sourceId + "'，可用 datavoice_list_sources 查看当前可用源");
-	return found;
-}
-function isNativeSqlKind(kind) {
-	return kind === "sqlite" || kind === "pg" || kind === "mysql";
-}
-async function execNativeReadOnlySql(cfg, sql, limit) {
-	const wrapped = "SELECT * FROM (" + assertReadOnlySql(sql) + ") AS _dv_sub LIMIT " + Math.max(1, Math.min(1e3, limit));
-	if (cfg.kind === "sqlite") return {
-		rows: runSqliteReadOnlyQuery(cfg, wrapped, limit + 1).slice(0, limit),
-		scope: "full"
-	};
-	if (cfg.kind === "mysql") return {
-		rows: (await runMysqlReadOnlyQuery(cfg, wrapped, limit + 1)).slice(0, limit),
-		scope: "full"
-	};
-	if (cfg.kind === "pg") return {
-		rows: parseCsv(await runPsql(pgConnOf(cfg), wrapped, true, 3e4)).slice(0, limit).map((r) => toLossless(r)),
-		scope: "full"
-	};
-	throw new Error("kind " + cfg.kind + " 不支持原生 SQL 下推");
-}
-async function querySourceData(deps, args) {
-	const sourceId = String(args?.sourceId || "").trim();
-	if (!sourceId) throw new DataVoiceError("bad-params", "sourceId 必填（取自 @ 引用标签的 sourceId 属性）");
-	const cfg = await resolveSource(deps.store, sourceId);
-	const adapter = getAdapter(cfg.kind);
-	const limit = Math.min(500, clampLimit(args?.limit, 50, 500) || 50);
-	const sqlTasks = [];
-	if (Array.isArray(args?.queries) && args.queries.length) args.queries.slice(0, 20).forEach((q, i) => {
-		sqlTasks.push({
-			label: String(q && (q.name || q.title) || "查询" + (i + 1)),
-			sql: String(q && q.sql || "")
-		});
-	});
-	else if (args?.sql && String(args.sql).trim()) sqlTasks.push({
-		label: "查询结果",
-		sql: String(args.sql)
-	});
-	if (!sqlTasks.length) {
-		let targetIds = [];
-		if (Array.isArray(args?.tables) && args.tables.length) targetIds = args.tables.map(String).map((s) => s.trim()).filter(Boolean);
-		else if (args?.tableId && String(args.tableId).trim()) targetIds = [String(args.tableId).trim()];
-		if (!targetIds.length) targetIds = (await adapter.listTables(cfg)).slice(0, 8).map((r) => r.tableId);
-		const results = [];
-		for (const tid of targetIds.slice(0, 10)) try {
-			const cleanRows = (await adapter.sampleRows(cfg, tid, limit)).map((r) => toLossless(r));
-			const cols = Array.from(new Set(cleanRows.flatMap((r) => Object.keys(r)))).slice(0, 30);
-			results.push({
-				label: tid,
-				table: tid,
-				columns: cols,
-				rows: cleanRows,
-				rowCount: cleanRows.length,
-				scope: cleanRows.length >= limit ? "sample" : "full"
-			});
-		} catch (e) {
-			results.push({
-				label: tid,
-				table: tid,
-				columns: [],
-				rows: [],
-				rowCount: 0,
-				scope: "sample",
-				error: String(e?.message || e).slice(0, 200)
-			});
-		}
-		return toLossless({
-			sourceId: cfg.id,
-			sourceName: cfg.name,
-			kind: cfg.kind,
-			results
-		});
-	}
-	if (isNativeSqlKind(cfg.kind)) {
-		const results = [];
-		for (const t of sqlTasks) try {
-			const { rows } = await execNativeReadOnlySql(cfg, t.sql, limit);
-			const cleanRows = rows.map((r) => toLossless(r));
-			results.push({
-				label: t.label,
-				columns: cleanRows.length ? Object.keys(cleanRows[0]).slice(0, 30) : [],
-				rows: cleanRows,
-				rowCount: cleanRows.length,
-				scope: "full"
-			});
-		} catch (e) {
-			results.push({
-				label: t.label,
-				columns: [],
-				rows: [],
-				rowCount: 0,
-				scope: "full",
-				error: String(e?.message || e).slice(0, 240)
-			});
-		}
-		return toLossless({
-			sourceId: cfg.id,
-			sourceName: cfg.name,
-			kind: cfg.kind,
-			results
-		});
-	}
-	const db = new DatabaseSync(":memory:");
-	try {
-		let targetIds = [];
-		if (Array.isArray(args?.tables) && args.tables.length) targetIds = args.tables.map(String);
-		else if (args?.tableId && String(args.tableId).trim()) targetIds = [String(args.tableId).trim()];
-		if (!targetIds.length) targetIds = (await adapter.listTables(cfg)).slice(0, 12).map((r) => r.tableId);
-		const maxScan = Math.max(200, Math.min(5e3, Math.trunc(Number(args?.maxRows) || 2e3)));
-		const used = /* @__PURE__ */ new Set();
-		const loadedNotes = [];
-		for (const tid of targetIds) try {
-			const rs = await adapter.sampleRows(cfg, tid, maxScan);
-			const cols = Array.from(new Set(rs.flatMap((r) => Object.keys(r || {})))).slice(0, 40);
-			const shortName = tid.includes(".") ? tid.split(".").pop() : tid;
-			const pName = !used.has(shortName) ? shortName : !used.has(tid) ? tid : "t_" + used.size;
-			db.exec("CREATE TABLE " + quoteIdent(pName) + " (" + (cols.length ? cols.map((c) => quoteIdent(c)).join(", ") : "__empty TEXT") + ")");
-			used.add(pName);
-			if (cols.length) {
-				const stmt = db.prepare("INSERT INTO " + quoteIdent(pName) + " VALUES (" + cols.map(() => "?").join(",") + ")");
-				for (const r of rs) stmt.run(...cols.map((c) => toSqlValue(r[c])));
-			}
-			if (tid !== pName && !used.has(tid)) try {
-				db.exec("CREATE VIEW " + quoteIdent(tid) + " AS SELECT * FROM " + quoteIdent(pName));
-				used.add(tid);
-			} catch {}
-			loadedNotes.push(tid + "→" + pName + "(" + rows_len(rs) + "行, 列:" + cols.slice(0, 10).join("/") + ")");
-		} catch (e) {
-			loadedNotes.push(tid + " 载入失败: " + String(e.message).slice(0, 80));
-		}
-		const results = [];
-		for (const t of sqlTasks) try {
-			const clean = assertReadOnlySql(t.sql);
-			const cleanRows = db.prepare("SELECT * FROM (" + clean + ") LIMIT " + limit).all().map((r) => toLossless(r));
-			results.push({
-				label: t.label,
-				columns: cleanRows.length ? Object.keys(cleanRows[0]).slice(0, 30) : [],
-				rows: cleanRows,
-				rowCount: cleanRows.length,
-				scope: "sample"
-			});
-		} catch (e) {
-			results.push({
-				label: t.label,
-				columns: [],
-				rows: [],
-				rowCount: 0,
-				scope: "sample",
-				error: String(e?.message || e).slice(0, 180)
-			});
-		}
-		return toLossless({
-			sourceId: cfg.id,
-			sourceName: cfg.name,
-			kind: cfg.kind,
-			results: results.map((r) => ({
-				...r,
-				scope: "sample"
-			}))
-		});
-	} finally {
-		try {
-			db.close();
-		} catch {}
-	}
-}
-function rows_len(r) {
-	return Array.isArray(r) ? r.length : 0;
-}
-function makeQueryTool(deps) {
-	return {
-		name: "datavoice_query",
-		description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计（补充工具；被 @ 的数据源初始样本已由插件自动附在上下文中，通常无需先调本工具，仅在需要更多数据或精确统计时使用）。返回结果结构固定为 results 数组，每项含 { label, columns, rows, rowCount, scope, error? }。SQL 模式支持 sqlite/pg/mysql 原生只读下推（全量精确）及其它源的隔离内存库跨表 JOIN/GROUP BY。",
-		parameters: {
-			type: "object",
-			properties: {
-				sourceId: {
-					type: "string",
-					description: "数据源 id（取自 @ 引用标签的 sourceId 属性）"
-				},
-				tableId: {
-					type: "string",
-					description: "可选：指定单张表拉取数据行（不传则拉该源多张表的行）"
-				},
-				tables: {
-					type: "array",
-					items: { type: "string" },
-					description: "可选：指定多张表的 tableId 列表"
-				},
-				sql: {
-					type: "string",
-					description: "可选：单条只读 SELECT/WITH SQL"
-				},
-				queries: {
-					type: "array",
-					items: {
-						type: "object",
-						properties: {
-							name: { type: "string" },
-							sql: { type: "string" }
-						},
-						required: ["sql"],
-						additionalProperties: false
-					},
-					description: "可选：批量只读 SELECT 列表（最多 20 条），一次调用返回全部统计结果到 results 数组"
-				},
-				limit: {
-					type: "number",
-					description: "可选：每个结果集返回的最大行数，默认 50，最大 500"
-				},
-				maxRows: {
-					type: "number",
-					description: "可选：非 SQL 源在内存计算时每表载入的最大样本行数（默认 2000）"
-				}
-			},
-			required: ["sourceId"],
-			additionalProperties: false
-		},
-		output: {
-			schema: {
-				type: "object",
-				properties: {
-					sourceId: { type: "string" },
-					sourceName: { type: "string" },
-					kind: { type: "string" },
-					results: { type: "array" }
-				},
-				required: [
-					"sourceId",
-					"sourceName",
-					"kind",
-					"results"
-				]
-			},
-			render: (_args, value) => {
-				const v = value;
-				const lines = ["数据源: " + v.sourceName + "（id=" + v.sourceId + "，类型=" + v.kind + "）"];
-				const list = Array.isArray(v.results) ? v.results : [];
-				lines.push("共 " + list.length + " 个结果块（结构：results[] 数组，每项含 label / columns / rows / rowCount / error）：");
-				for (const item of list) {
-					lines.push("");
-					lines.push("### " + item.label + (item.error ? "（执行失败: " + item.error + "）" : "（" + item.rowCount + " 行" + (item.scope === "sample" ? "，样本/限量" : "") + "）"));
-					if (!item.error) lines.push(renderMarkdownTable(item.rows || [], item.columns));
-				}
-				return [{
-					type: "text",
-					text: lines.join("\n")
-				}];
-			}
-		},
-		async execute(args) {
-			return toLossless(await querySourceData({
-				store: deps.store,
-				tenant: deps.tenant
-			}, args || {}));
-		}
-	};
-}
-// src/source-preview.ts
-const previewCache = /* @__PURE__ */ new Map();
-const MAX_PREVIEW_KEYS = 600;
-function setPreview(sourceId, tableId, rows) {
-	const key = sourceId + "\0" + tableId;
-	if (previewCache.size >= MAX_PREVIEW_KEYS && !previewCache.has(key)) {
-		const first = previewCache.keys().next();
-		if (!first.done) previewCache.delete(first.value);
-	}
-	previewCache.set(key, rows);
-}
-function getPreview(sourceId, tableId) {
-	return previewCache.get(sourceId + "\0" + tableId);
-}
-function candidatePreviewKey(kind, params) {
-	const sorted = {};
-	for (const k of Object.keys(params || {}).sort()) sorted[k] = params[k];
-	return JSON.stringify({
-		kind,
-		params: sorted
-	});
-}
-async function buildCandidatePreview(kind, params) {
-	const key = candidatePreviewKey(kind, params);
-	const typeLabel = KIND_LABEL[kind] || String(kind);
-	const now = (/* @__PURE__ */ new Date()).toISOString();
-	const cfg = {
-		id: "preview-cand",
-		kind,
-		name: typeLabel,
-		visibility: "personal",
-		owner: "preview",
-		params,
-		createdAt: now
-	};
-	try {
-		const adapter = getAdapter(kind);
-		const refs = await adapter.listTables(cfg);
-		const slice = refs.slice(0, 6);
-		const tables = new Array(slice.length);
-		let cursor = 0;
-		const worker = async () => {
-			while (cursor < slice.length) {
-				const idx = cursor++;
-				const ref = slice[idx];
-				const cleanRows = sanitizePreviewRows(await adapter.sampleRows(cfg, ref.tableId, 5).catch(() => []), 5);
-				const schema = cleanRows.length ? null : await adapter.describeSchema(cfg, ref.tableId).catch(() => null);
-				const columns = cleanRows.length ? colNamesOf(cleanRows) : schema ? schema.columns.map((c) => c.name).slice(0, 24) : [];
-				tables[idx] = {
-					tableId: ref.tableId,
-					displayName: ref.displayName || ref.tableId,
-					columns,
-					sampleRows: cleanRows
-				};
-			}
-		};
-		await Promise.all([
-			worker(),
-			worker(),
-			worker()
-		]);
-		return {
-			key,
-			ok: true,
-			kind,
-			typeLabel,
-			totalTables: refs.length,
-			tables,
-			...refs.length > 6 ? { truncated: true } : {},
-			updatedAt: now
-		};
-	} catch (e) {
-		const ex = e;
-		return {
-			key,
-			ok: false,
-			kind,
-			typeLabel,
-			totalTables: 0,
-			tables: [],
-			error: String(ex?.message || e).slice(0, 260),
-			...ex?.code ? { code: ex.code } : {},
-			updatedAt: now
-		};
-	}
-}
-// src/tools.ts
-const LIST_TABLES_LIMIT = 200;
-function accessText(kind) {
-	return "adapter:" + kind + "（" + (KIND_LABEL[kind] || kind) + "，只读）";
-}
-async function findSource(store, sourceId) {
-	const cfg = (await store.listSources()).find((s) => s.id === sourceId);
-	if (!cfg) throw new DataVoiceError("not-found", "数据源未注册: " + sourceId + "（先登记，或用 datavoice_list_sources 看现有源）");
-	return cfg;
-}
-/** 懒建档：无档案表 → describeSchema + writeProfile + 样本缓存。 */
-async function fillPreviewCache(adapter, cfg, tableId) {
-	try {
-		const rows = await adapter.sampleRows(cfg, tableId, 5);
-		setPreview(cfg.id, tableId, sanitizePreviewRows(rows, 5));
-	} catch {}
-}
-async function ensureProfile(store, tenant, cfg, tableId, displayName) {
-	const existing = await store.readProfile(tenant, cfg.id, tableId);
-	if (existing) return existing;
-	const adapter = getAdapter(cfg.kind);
-	const schema = await adapter.describeSchema(cfg, tableId);
-	const now = (/* @__PURE__ */ new Date()).toISOString();
-	const doc = {
-		source: cfg.id,
-		table: tableId,
-		...displayName && displayName !== tableId ? { displayName } : {},
-		updatedAt: now,
-		schemaSnapshot: schema,
-		tags: [],
-		access: accessText(cfg.kind),
-		freshness: now,
-		rules: []
-	};
-	await fillPreviewCache(adapter, cfg, tableId);
-	await store.writeProfile(tenant, doc);
-	return doc;
-}
-/** 档案全文渲染：YAML 头键值行 + 正文（「## 标签」小节）。 */
-function renderProfileText(doc, body) {
-	const lines = [];
-	lines.push("# 表档案 " + doc.source + "." + doc.table);
-	lines.push("source: " + doc.source);
-	lines.push("table: " + doc.table);
-	lines.push("access: " + doc.access);
-	lines.push("updatedAt: " + doc.updatedAt);
-	if (doc.freshness) lines.push("freshness: " + doc.freshness + "（schema 最后探查时间；数据新鲜度以源为准）");
-	lines.push("tags: " + (doc.tags.length > 0 ? doc.tags.join(", ") : "（无）"));
-	const snap = doc.schemaSnapshot;
-	if (snap) {
-		lines.push("schemaSnapshot:");
-		for (const c of snap.columns) lines.push("  - " + c.name + ": " + c.type + (c.nullable ? "（可空）" : "") + (c.sample !== void 0 ? " 示例=\"" + c.sample + "\"" : ""));
-		lines.push("  探查时间: " + snap.probedAt);
-	}
-	if (doc.rules.length > 0) {
-		lines.push("rules:");
-		for (const r of doc.rules) lines.push("  - " + r.id + " [" + r.kind + "] " + r.subject + "（" + r.status + "）");
-	} else lines.push("rules: （无）");
-	lines.push("---");
-	lines.push(body.trim() === "" ? "## 标签\n（暂无条目）" : body.trimEnd());
-	return lines.join("\n");
-}
-function jsonText(_args, value) {
-	return [{
-		type: "text",
-		text: JSON.stringify(value, null, 2)
-	}];
-}
-function rawText(_args, value) {
-	return [{
-		type: "text",
-		text: String(value ?? "")
-	}];
-}
-function createDataVoiceTools(deps) {
-	const { store, tenant } = deps;
-	const listSources = {
-		name: "datavoice_list_sources",
-		description: "列出 data-voice 已登记的全部数据源（id、kind、名称、visibility/owner 登记、连接参数与最近探查状态）。无参数。需要分析数据时先调用它拿到 sourceId，再用 datavoice_list_tables 看该源的表清单。",
-		parameters: {
-			type: "object",
-			properties: {},
-			additionalProperties: false
-		},
-		output: {
-			schema: {
-				type: "array",
-				items: {
-					type: "object",
-					properties: {
-						id: { type: "string" },
-						kind: { type: "string" },
-						name: { type: "string" },
-						visibility: { type: "string" },
-						owner: { type: "string" },
-						params: { type: "object" },
-						createdAt: { type: "string" },
-						lastProbe: { type: "string" },
-						probeOk: { type: "boolean" }
-					}
-				}
-			},
-			render: jsonText
-		},
-		async execute() {
-			return store.listSources();
-		}
-	};
-	const listTables = {
-		name: "datavoice_list_tables",
-		description: "列出数据源下的全部表（tableId + displayName）；无档案的表自动懒建档（登记 schema 快照），无需再单独建档。单次最多返回 200 张表，超出部分被截断。",
-		parameters: {
-			type: "object",
-			properties: { sourceId: {
-				type: "string",
-				description: "数据源 id，取自 datavoice_list_sources（如 demo / 本地源 id）"
-			} },
-			required: ["sourceId"],
-			additionalProperties: false
-		},
-		output: {
-			schema: {
-				type: "array",
-				items: {
-					type: "object",
-					properties: {
-						sourceId: { type: "string" },
-						tableId: { type: "string" },
-						displayName: { type: "string" },
-						tags: {
-							type: "array",
-							items: { type: "string" }
-						}
-					}
-				}
-			},
-			render: jsonText
-		},
-		async execute(args) {
-			const sourceId = String(args?.sourceId ?? "").trim();
-			const cfg = await findSource(store, sourceId);
-			const refs = await getAdapter(cfg.kind).listTables(cfg);
-			const out = [];
-			for (const ref of refs) {
-				if (out.length >= LIST_TABLES_LIMIT) break;
-				await ensureProfile(store, tenant, cfg, ref.tableId);
-				out.push(ref);
-			}
-			await deps.sync?.();
-			return out;
-		}
-	};
-	const readProfile = {
-		name: "datavoice_read_profile",
-		description: "读一张表的静态 schema 档案（注意：档案只含字段说明与少量样本，需要真实数据行或统计请直接用 datavoice_query）。读一张表的数据档案全文：schema 快照（列名/类型/可空/示例）+ 标签 + 规则 + 正文小节；档案缺失时先自动建档再返回。分析 @ 源.表 引用前先取上下文用。",
-		parameters: {
-			type: "object",
-			properties: {
-				sourceId: {
-					type: "string",
-					description: "数据源 id，取自 datavoice_list_sources"
-				},
-				tableId: {
-					type: "string",
-					description: "表的 tableId（datavoice_list_tables 返回值，不是 displayName）"
-				}
-			},
-			required: ["sourceId", "tableId"],
-			additionalProperties: false
-		},
-		output: {
-			schema: { type: "string" },
-			render: rawText
-		},
-		async execute(args) {
-			const sourceId = String(args?.sourceId ?? "").trim();
-			const tableId = String(args?.tableId ?? "").trim();
-			const cfg = await findSource(store, sourceId);
-			const doc = await ensureProfile(store, tenant, cfg, tableId);
-			const file = await store.readProfileFile(tenant, cfg.id, tableId);
-			await deps.sync?.();
-			return renderProfileText(doc, file?.body ?? "");
-		}
-	};
-	const refreshSchema = {
-		name: "datavoice_refresh_schema",
-		description: "手动刷新一张表的 schema 快照：重新探查源侧列结构并更新档案的 schemaSnapshot 与 freshness（最后探查时间）；标签/规则保留不动。真实取数始终以源为准，快照只是上下文缓存——怀疑源表结构变化后再调用。",
-		parameters: {
-			type: "object",
-			properties: {
-				sourceId: {
-					type: "string",
-					description: "数据源 id，取自 datavoice_list_sources"
-				},
-				tableId: {
-					type: "string",
-					description: "表的 tableId（datavoice_list_tables 返回值）"
-				}
-			},
-			required: ["sourceId", "tableId"],
-			additionalProperties: false
-		},
-		output: {
-			schema: {
-				type: "object",
-				properties: {
-					sourceId: { type: "string" },
-					tableId: { type: "string" },
-					probedAt: { type: "string" },
-					columnCount: { type: "number" },
-					freshness: { type: "string" }
-				},
-				additionalProperties: false
-			},
-			render: jsonText
-		},
-		async execute(args) {
-			const sourceId = String(args?.sourceId ?? "").trim();
-			const tableId = String(args?.tableId ?? "").trim();
-			const cfg = await findSource(store, sourceId);
-			const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
-			const now = (/* @__PURE__ */ new Date()).toISOString();
-			const existing = await store.readProfile(tenant, cfg.id, tableId);
-			const doc = {
-				source: cfg.id,
-				table: tableId,
-				...existing?.displayName ? { displayName: existing.displayName } : {},
-				updatedAt: now,
-				schemaSnapshot: schema,
-				tags: existing?.tags ?? [],
-				access: existing?.access ?? accessText(cfg.kind),
-				freshness: now,
-				rules: existing?.rules ?? []
-			};
-			await store.writeProfile(tenant, doc);
-			await deps.sync?.();
-			return {
-				sourceId: cfg.id,
-				tableId,
-				probedAt: schema.probedAt,
-				columnCount: schema.columns.length,
-				freshness: now
-			};
-		}
-	};
-	const addSource = {
-		name: "datavoice_add_source",
-		description: "登记一个数据源到 data-voice：kind 决定适配器（demo=内置示例/local=本地文件或文件夹/sqlite=本地 SQLite 库/pg=PostgreSQL）；登记后用 datavoice_list_tables 浏览表。local 源 params.rootPath 填文件夹或单文件路径（支持 CSV/TSV/Excel(.xlsx/.xls)/JSON/JSONL，Excel 读首个工作表）；sqlite 源 params.dbPath 填 .db/.sqlite 文件路径；pg 源 params 填 host/port/user/database（可选 password）。",
-		parameters: {
-			type: "object",
-			properties: {
-				id: {
-					type: "string",
-					description: "源 id，字母数字点连字符，如 bq-sjsj 或 local-sales；登记后用于 @引用前缀"
-				},
-				kind: {
-					type: "string",
-					enum: [
-						"demo",
-						"local",
-						"sqlite",
-						"pg",
-						"mysql",
-						"clickhouse",
-						"bq",
-						"lark-base",
-						"lark-sheet",
-						"gws-sheet"
-					],
-					description: "数据源类型；mysql=MySQL/MariaDB，pg=PostgreSQL，clickhouse=ClickHouse，bq=BigQuery，lark-base=飞书多维表格，lark-sheet=飞书电子表格，gws-sheet=Google Sheets"
-				},
-				name: {
-					type: "string",
-					description: "显示名，如 销售本地文件"
-				},
-				visibility: {
-					type: "string",
-					enum: ["personal", "shared"],
-					description: "personal=仅本人可见；shared=团队共享（登记权约束由配置层表达，工具不判定）"
-				},
-				owner: {
-					type: "string",
-					description: "登记人署名；缺省填 current-user"
-				},
-				params: {
-					type: "object",
-					description: "连接参数键值对：local→{rootPath}；sqlite→{dbPath}；pg/mysql/clickhouse→{host,port,user,database,password(可选)}；bq→{projectId,dataset?}；lark-base/lark-sheet/gws-sheet→{url}；demo→{}",
-					properties: {},
-					additionalProperties: { type: "string" }
-				},
-				tags: {
-					type: "array",
-					items: { type: "string" },
-					description: "业务标签（初始维度键：订单/客户/财务等，可自定义），写入源级默认，建档时带入"
-				}
-			},
-			required: [
-				"id",
-				"kind",
-				"name",
-				"visibility"
-			],
-			additionalProperties: false
-		},
-		output: {
-			schema: {
-				type: "object",
-				properties: {
-					id: { type: "string" },
-					probeOk: { type: "boolean" },
-					probeDetail: { type: "string" },
-					visibility: { type: "string" }
-				},
-				required: [
-					"id",
-					"probeOk",
-					"visibility"
-				],
-				additionalProperties: false
-			},
-			render: jsonText
-		},
-		async execute(args) {
-			const paramsRaw = args?.params ?? {};
-			const params = {};
-			for (const [k, v] of Object.entries(paramsRaw)) params[k] = String(v);
-			const probe = await probeSource({
-				id: String(args?.id ?? ""),
-				kind: String(args?.kind ?? ""),
-				params
-			});
-			if (!probe.ok) throw new DataVoiceError("probe-failed", "测试连接未通过，未保存数据源：" + probe.detail);
-			const cfg = await store.addSource({
-				id: String(args?.id ?? "").trim(),
-				kind: String(args?.kind ?? ""),
-				name: String(args?.name ?? "").trim() || String(args?.id ?? ""),
-				visibility: args?.visibility === "shared" ? "shared" : "personal",
-				owner: String(args?.owner ?? "current-user").trim(),
-				params
-			});
-			await store.updateSources((cur) => cur.map((s) => s.id === cfg.id ? {
-				...s,
-				lastProbe: (/* @__PURE__ */ new Date()).toISOString(),
-				probeOk: true
-			} : s));
-			await deps.sync?.();
-			return {
-				id: cfg.id,
-				probeOk: true,
-				probeDetail: probe.detail,
-				visibility: cfg.visibility
-			};
-		}
-	};
-	const removeSource = {
-		name: "datavoice_remove_source",
-		description: "注销一个 data-voice 数据源（从注册表移除；已生成的表档案保留在磁盘，重登记同 id 可复用）。删除前向用户确认。",
-		parameters: {
-			type: "object",
-			properties: { id: {
-				type: "string",
-				description: "要注销的数据源 id"
-			} },
-			required: ["id"],
-			additionalProperties: false
-		},
-		output: {
-			schema: {
-				type: "object",
-				properties: {
-					id: { type: "string" },
-					removed: { type: "boolean" }
-				},
-				required: ["id", "removed"],
-				additionalProperties: false
-			},
-			render: jsonText
-		},
-		async execute(args) {
-			const id = String(args?.id ?? "").trim();
-			await store.removeSource(id);
-			await deps.sync?.();
-			return {
-				id,
-				removed: true
-			};
-		}
-	};
-	return [
-		makeQueryTool(deps),
-		listSources,
-		listTables,
-		readProfile,
-		refreshSchema,
-		addSource,
-		removeSource
-	];
-}
-/** 注册 4 工具到宿主工具注册表（ctx.tools）；返回 disposer（宿主 register 的 disposer 逐个转发）。 */
-/** 主动探查一个数据源的全部表并懒建档（新源自动接入 / 面板手动扫描复用），完成后刷新索引快照。 */
-async function probeSourceTables(store, tenant, sourceId, sync) {
-	const cfg = await findSource(store, sourceId);
-	const refs = await getAdapter(cfg.kind).listTables(cfg);
-	let done = 0;
-	for (const ref of refs) {
-		if (done >= LIST_TABLES_LIMIT) break;
-		await ensureProfile(store, tenant, cfg, ref.tableId, ref.displayName);
-		done++;
-	}
-	await sync?.();
-	return done;
-}
-/** 刷新单表 schema 快照（标签/规则不动），供面板一键刷新与工具复用。 */
-async function refreshTableProfile(store, tenant, sourceId, tableId, displayName) {
-	const cfg = await findSource(store, sourceId);
-	const schema = await getAdapter(cfg.kind).describeSchema(cfg, tableId);
-	const now = (/* @__PURE__ */ new Date()).toISOString();
-	const existing = await store.readProfile(tenant, cfg.id, tableId);
-	const dn = displayName || existing && existing.displayName;
-	const doc = {
-		source: cfg.id,
-		table: tableId,
-		...dn && dn !== tableId ? { displayName: dn } : {},
-		updatedAt: now,
-		schemaSnapshot: schema,
-		tags: existing ? existing.tags : [],
-		access: accessText(cfg.kind),
-		freshness: now,
-		rules: existing ? existing.rules : []
-	};
-	await fillPreviewCache(getAdapter(cfg.kind), cfg, tableId);
-	await store.writeProfile(tenant, doc);
-}
-/** 刷新一个数据源的全部表：新表懒建档、已有表重探 schema（标签/规则保留）。 */
-async function refreshSourceTables(store, tenant, sourceId, sync) {
-	const cfg = await findSource(store, sourceId);
-	const refs = await getAdapter(cfg.kind).listTables(cfg);
-	let done = 0;
-	for (const ref of refs) {
-		if (done >= LIST_TABLES_LIMIT) break;
-		if (!await store.readProfile(tenant, cfg.id, ref.tableId).catch(() => null)) await ensureProfile(store, tenant, cfg, ref.tableId, ref.displayName);
-		else await refreshTableProfile(store, tenant, cfg.id, ref.tableId, ref.displayName).catch(() => void 0);
-		done++;
-	}
-	await sync?.();
-	return done;
-}
-function registerDataVoiceTools(ctx, deps) {
-	const disposers = [];
-	for (const def of createDataVoiceTools(deps)) {
-		const reg = ctx?.tools?.register;
-		if (typeof reg !== "function") continue;
-		try {
-			const d = reg.call(ctx.tools, def);
-			if (typeof d === "function") disposers.push(d);
-		} catch (error) {
-			ctx?.logger?.warn?.("[data-voice] 工具注册失败 " + def.name + ": " + error.message);
-		}
-	}
-	return () => {
-		for (const d of disposers) try {
-			d();
-		} catch {}
 	};
 }
 // src/ref-context.ts
@@ -6241,8 +7877,18 @@ function targetSummary(cfg) {
 	if (p.url) return "在线链接: " + String(p.url);
 	return "";
 }
+function renderProfileRulesText(p, label) {
+	if (!p) return "";
+	const out = [];
+	out.push("### " + label);
+	const ov = p.overview;
+	if (ov) out.push("- 概述：" + (ov.summary || "") + "；适用场景：" + (ov.when_to_use || "") + (ov.when_not_to_use ? "；不适用：" + ov.when_not_to_use : ""));
+	if (Array.isArray(p.rules) && p.rules.length) for (const r of p.rules) out.push("- 规则 #" + r.rules_id + "【" + (r.kind || "业务规则") + "】" + r.rules_name + "：" + r.content + (r.sql ? "（参考 SQL：" + r.sql + "）" : ""));
+	else out.push("- （暂无已批准正式规则）");
+	return out.join("\n");
+}
 /** 由插件后端预读引用源的真实数据样本，生成紧跟用户消息之后的上下文文本（不含任何密码字段）。 */
-async function buildDataSourceContextText(store, refs) {
+async function buildDataSourceContextText(store, refs, tenant = "default") {
 	const all = await store.listSources();
 	const uniq = [];
 	const seen = /* @__PURE__ */ new Set();
@@ -6264,42 +7910,50 @@ async function buildDataSourceContextText(store, refs) {
 		lines.push("## 数据源：" + cfg.name + "（sourceId=" + cfg.id + "）");
 		lines.push("类型: " + (KIND_LABEL[cfg.kind] || cfg.kind) + "（kind=" + cfg.kind + "）" + (targetSummary(cfg) ? "；" + targetSummary(cfg) : ""));
 		try {
+			const srcProf = await store.readProfile(tenant, cfg.id, void 0, cfg.kind).catch(() => null);
+			const srcRuleText = renderProfileRulesText(srcProf, "所属数据源档案（源级通用规则，查该源任何表都必须遵守）");
+			if (srcProf && srcProf.rules.length) {
+				lines.push(srcRuleText);
+				lines.push("");
+			}
 			if (r.tableId) {
-				const rows = await adapter.sampleRows(cfg, r.tableId, 80);
+				const tProf = await store.readProfile(tenant, cfg.id, r.tableId, cfg.kind).catch(() => null);
+				const tRuleText = renderProfileRulesText(tProf, "目标表数据档案（正式规则，优先级最高）");
+				if (tProf && (tProf.rules.length || tProf.overview_status === "ready")) {
+					lines.push(tRuleText);
+					lines.push("");
+				}
+				const rows = await adapter.sampleRows(cfg, r.tableId, 10);
 				const cols = Array.from(new Set(rows.flatMap((x) => Object.keys(x || {}))));
 				lines.push("目标表: " + r.tableId + "（列: " + cols.join(", ") + "）");
-				lines.push("以下是插件预读取的真实数据（最多 80 行，返回 " + rows.length + " 行）：");
-				lines.push(renderMarkdownTable(rows.slice(0, 80)));
+				lines.push("以下是插件预读的少量真实样本（最多 10 行，返回 " + rows.length + " 行，仅供理解字段格式）：");
+				lines.push(renderMarkdownTable(rows.slice(0, 10)));
 			} else {
+				const mine = (await store.listTableProfiles(tenant).catch(() => [])).filter((x) => x.profile.source_id === cfg.id).map((x) => "- 表 " + x.tableId + "：" + (x.profile.overview.summary || "") + "（适用：" + (x.profile.overview.when_to_use || "") + "）");
 				const refsList = await adapter.listTables(cfg);
-				lines.push("共 " + refsList.length + " 张表。");
-				const show = refsList.slice(0, 8);
-				for (const t of show) try {
-					const rows = await adapter.sampleRows(cfg, t.tableId, 15);
+				lines.push("源内共 " + refsList.length + " 张表。");
+				if (mine.length) lines.push("已知表概述：\n" + mine.slice(0, 20).join("\n"));
+				const previewTables = refsList.slice(0, 3);
+				for (const t of previewTables) try {
+					const rows = await adapter.sampleRows(cfg, t.tableId, 5);
 					const cols = Array.from(new Set(rows.flatMap((x) => Object.keys(x || {}))));
-					lines.push("");
-					lines.push("### 表 " + t.tableId + "（列: " + cols.join(", ") + "；以下为真实样本 " + rows.length + " 行）");
-					lines.push(renderMarkdownTable(rows.slice(0, 15)));
-				} catch (e) {
-					lines.push("表 " + t.tableId + " 读取样本失败: " + String(e.message).slice(0, 120));
-				}
-				if (refsList.length > 8) {
-					lines.push("");
-					lines.push("其余表名: " + refsList.slice(8, 30).map((t) => t.tableId).join(", ") + (refsList.length > 30 ? " 等" : ""));
-				}
+					lines.push("### 表 " + t.tableId + "（列: " + cols.join(", ") + "；精简样本 " + rows.length + " 行）\n" + renderMarkdownTable(rows.slice(0, 5)));
+				} catch {}
+				if (refsList.length > previewTables.length) lines.push("其余表名: " + refsList.slice(3, 40).map((t) => t.tableId).join(", "));
 			}
 		} catch (e) {
-			lines.push("预读数据时遇到错误（可尝试后续用 datavoice_query 查询）: " + String(e.message).slice(0, 200));
+			lines.push("预读数据时遇到错误（可用 datavoice_query 查询）: " + String(e.message).slice(0, 200));
 		}
 		lines.push("");
-		lines.push("提示: 以上真实样本与字段信息已由数说插件直接读取附在上下文中，你可以直接基于这些数据进行分析汇报，无需再调用工具重复拉取样本。仅当需要全量精确统计（样本行数少于全表行数时）或跨表 JOIN 明细计算时，才调用一次只读工具 datavoice_query({ sourceId: \"" + cfg.id + "\", sql 或 queries })（返回结构固定为 results 数组）。");
+		if (r.tableId) lines.push("【执行纪律】① 若上方「目标表数据档案」或「数据源档案」中有正式规则（包括暗号/固定话术约定、反问规则、计算公式、过滤条件、枚举口径），必须严格执行，优先级高于样本数据直觉——例如规则要求向用户说明某句暗号，则在回答中明确带上！② 上方正式规则已由插件直接注入上下文，无需再重复调用 datavoice_read_profile；若遇到「反问规则」且命中本次问题，请先向用户确认再算。③ 上方样本仅供了解字段格式，全量精确统计请调用 datavoice_query（sourceId: \"" + cfg.id + "\"，支持 sql 或批量 queries）。");
+		else lines.push("【执行纪律】若上方有「数据源档案」正式规则，查询该源任何表都必须遵守。如需在该源内进一步选表，请用 datavoice_profile_overviews({ sourceId: \"" + cfg.id + "\", keyword: \"核心关键词\" }) 检索后读取候选表档案。");
 		blocks.push(lines.join("\n"));
 	}
 	if (!blocks.length) return "";
 	return [
-		"## 用户引用的数据源内容快照（数说插件预读取，只读）",
+		"## 用户引用的数据源内容与数据档案快照（数说插件预读取，只读）",
 		"",
-		"以下是用户通过 @ 引用的数据源实际数据快照，可信来源为数说插件只读适配器：",
+		"以下是用户通过 @ 引用的数据源对应的【数据档案正式规则】与【真实样本】。注意：数据档案规则是用户本人审批沉淀的业务规范，必须优先遵守：",
 		"",
 		"<referenced-data-sources>",
 		"",
@@ -6309,39 +7963,104 @@ async function buildDataSourceContextText(store, refs) {
 	].join("\n");
 }
 /** 官方 session-reference 同构的 pre-step 消息展开：替换原消息中的标签为 @名称，并紧跟附加上下文 user 消息（只处理 source.kind==='user'，不重复注入）。 */
-async function expandDataSourceInMessages(messages, store) {
+async function expandDataSourceInMessages(messages, store, tenant = "default") {
 	if (!Array.isArray(messages) || !messages.length) return messages;
 	const out = [];
-	for (const m of messages) {
+	let changed = false;
+	for (let mi = 0; mi < messages.length; mi++) {
+		const m = messages[mi];
 		if (!m || !m.source || m.source.kind !== "user" || !Array.isArray(m.content)) {
+			out.push(m);
+			continue;
+		}
+		const nextMsg = messages[mi + 1];
+		if (!m.content.filter((b) => b && b.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n").includes("<data_source") && nextMsg && nextMsg.source && nextMsg.source.kind === "plugin:data-voice") {
 			out.push(m);
 			continue;
 		}
 		let anyRef = false;
 		const pendingRefs = [];
+		const plainJoined = m.content.filter((b) => b && b.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
+		const plainRefs = [];
+		if (!plainJoined.includes("<data_source") && plainJoined.includes("@")) try {
+			const allSrc = await store.listSources();
+			const _atRe = /@([A-Za-z0-9_\u4e00-\u9fa5-]{1,64})(?:\.([A-Za-z0-9_\u4e00-\u9fa5-]{1,128}))?/g;
+			const srcTokens = [];
+			let _mt = null;
+			while ((_mt = _atRe.exec(plainJoined)) !== null) srcTokens.push(_mt);
+			let knownTables = null;
+			for (const mt of srcTokens) {
+				const sTok = mt[1];
+				const tTok = mt[2];
+				if (!sTok || sTok.toLowerCase() === "session" || sTok.toLowerCase() === "agent") continue;
+				const hitSrc = allSrc.find((cfg) => String(cfg.id) === sTok || String(cfg.name) === sTok);
+				if (!hitSrc) continue;
+				if (!tTok) {
+					plainRefs.push({
+						sourceId: hitSrc.id,
+						label: hitSrc.name || hitSrc.id
+					});
+					continue;
+				}
+				if (!knownTables) try {
+					knownTables = (await store.listTableProfiles(tenant)).map((x) => ({
+						sourceId: x.profile.source_id,
+						tableId: x.tableId
+					}));
+				} catch {
+					knownTables = [];
+				}
+				const pTables = (() => {
+					try {
+						const raw = hitSrc.params?.tables;
+						return Array.isArray(raw) ? raw.map(String) : (typeof raw === "string" ? raw.split(",") : []).map((x) => String(x).trim()).filter(Boolean);
+					} catch {
+						return [];
+					}
+				})();
+				if (knownTables.some((x) => x.sourceId === hitSrc.id && x.tableId === tTok) || pTables.includes(tTok)) plainRefs.push({
+					sourceId: hitSrc.id,
+					tableId: tTok,
+					label: sTok + "." + tTok
+				});
+			}
+		} catch {}
 		const newContent = m.content.map((blk) => {
-			if (!blk || blk.type !== "text" || typeof blk.text !== "string" || !blk.text.includes("<data_source")) return blk;
-			const parsed = extractDataSourceRefs(blk.text);
-			if (parsed.refs.length) {
-				anyRef = true;
-				for (const r of parsed.refs) pendingRefs.push(r);
-				return {
-					...blk,
-					text: parsed.cleanText
-				};
+			if (!blk || blk.type !== "text" || typeof blk.text !== "string") return blk;
+			if (blk.text.includes("<data_source")) {
+				const parsed = extractDataSourceRefs(blk.text);
+				if (parsed.refs.length) {
+					anyRef = true;
+					for (const r of parsed.refs) pendingRefs.push(r);
+					return {
+						...blk,
+						text: parsed.cleanText
+					};
+				}
 			}
 			return blk;
 		});
+		if (!anyRef && plainRefs.length) {
+			for (const r of plainRefs) pendingRefs.push(r);
+			anyRef = true;
+		}
 		if (!anyRef) {
 			out.push(m);
 			continue;
 		}
+		changed = true;
 		out.push({
 			...m,
 			content: newContent
 		});
 		try {
-			const ctxText = await Promise.race([buildDataSourceContextText(store, pendingRefs), new Promise((resolve) => setTimeout(() => resolve("（数据源预读超时，已跳过自动附加快照；可改用 datavoice_query 按需查询）"), 8e3))]);
+			let preTimer;
+			const timeoutP = new Promise((resolve) => {
+				preTimer = setTimeout(() => resolve("（数据源预读超时，已跳过自动附加快照；可改用 datavoice_query 按需查询）"), 8e3);
+			});
+			const ctxText = await Promise.race([buildDataSourceContextText(store, pendingRefs, tenant), timeoutP]).finally(() => {
+				if (preTimer) clearTimeout(preTimer);
+			});
 			if (ctxText) out.push({
 				id: globalThis.crypto && typeof globalThis.crypto.randomUUID === "function" ? globalThis.crypto.randomUUID() : "dv-" + Date.now() + "-" + Math.random().toString(16).slice(2),
 				role: "user",
@@ -6356,51 +8075,2054 @@ async function expandDataSourceInMessages(messages, store) {
 			});
 		} catch {}
 	}
+	return changed ? out : messages;
+}
+// src/trace-backtrack.ts
+const EXPLORE_TOOLS = /* @__PURE__ */ new Set([
+	"datavoice_profile_overviews",
+	"datavoice_list_tables",
+	"datavoice_list_sources"
+]);
+function extractTablesFromSql(sql) {
+	const out = [];
+	const re = /\b(?:FROM|JOIN)\s+["'`\[]?([A-Za-z0-9_\u4e00-\u9fa5.]+)["'`\]]?/gi;
+	let m = null;
+	while ((m = re.exec(String(sql || ""))) !== null) {
+		const parts = String(m[1] || "").replace(/["'`\[\]]/g, "").split(".").filter(Boolean);
+		const t = parts[parts.length - 1];
+		if (t && !out.includes(t) && t.toLowerCase() !== "select") out.push(t);
+	}
 	return out;
+}
+function summarizeResultPayload(toolName, result) {
+	let parsed = null;
+	const isError = Boolean(result && result.isError);
+	try {
+		if (result && typeof result === "object" && Array.isArray(result.content)) {
+			const txt = result.content.filter((b) => b && typeof b.text === "string").map((b) => b.text).join("\n").slice(0, 4e4);
+			if (txt.trim().startsWith("{") || txt.trim().startsWith("[")) parsed = JSON.parse(txt);
+		} else if (result && typeof result === "object" && !("content" in result)) parsed = result;
+		else if (result && typeof result.value === "object") parsed = result.value;
+	} catch {}
+	if (parsed && typeof parsed === "object" && parsed.error) return {
+		isError: true,
+		returnedTables: []
+	};
+	if (toolName === "datavoice_profile_overviews" && parsed && typeof parsed === "object") {
+		const tables = Array.isArray(parsed.tables) ? parsed.tables.map((t) => String(t.tableId || "")).filter(Boolean).slice(0, 12) : [];
+		return {
+			zeroHit: Boolean(parsed.zeroKeywordHit) || Array.isArray(parsed.tables) && parsed.tables.length === 0,
+			returnedTables: tables,
+			isError
+		};
+	}
+	if (parsed && Array.isArray(parsed.results)) {
+		let rows = 0;
+		for (const r of parsed.results) rows += Number(r && typeof r.rowCount === "number" ? r.rowCount : Array.isArray(r && r.rows) ? r.rows.length : 0) || 0;
+		return {
+			rows,
+			returnedTables: [],
+			isError: isError || parsed.results.some((r) => r && r.error)
+		};
+	}
+	if (parsed && typeof parsed.rowCount === "number") return {
+		rows: parsed.rowCount,
+		returnedTables: [],
+		isError
+	};
+	return {
+		returnedTables: [],
+		isError
+	};
+}
+var TraceTracker = class {
+	sessions = /* @__PURE__ */ new Map();
+	maxSessions = 400;
+	ttlMs = 18e5;
+	getOrCreate(sessionId, now) {
+		let st = this.sessions.get(sessionId);
+		if (st) {
+			st.lastTouchedAt = now;
+			return st;
+		}
+		if (this.sessions.size >= this.maxSessions) {
+			const entries = Array.from(this.sessions.entries()).sort((a, b) => a[1].lastTouchedAt - b[1].lastTouchedAt);
+			for (const [k] of entries.slice(0, 40)) this.sessions.delete(k);
+		}
+		st = {
+			events: [],
+			lastJudgedAt: 0,
+			lastTouchedAt: now,
+			reportedKeys: /* @__PURE__ */ new Set(),
+			judging: false
+		};
+		this.sessions.set(sessionId, st);
+		return st;
+	}
+	/** 由 tools/result Hook 调用；只处理数说的检索/读档案/查数工具，其它工具直接忽略。 */
+	recordToolResult(sessionId, toolName, args, result, now = Date.now()) {
+		if (!sessionId || !toolName || !toolName.startsWith("datavoice_")) return;
+		const isExplore = EXPLORE_TOOLS.has(toolName);
+		const isRead = toolName === "datavoice_read_profile";
+		const isQuery = toolName === "datavoice_query";
+		if (!isExplore && !isRead && !isQuery) return;
+		const a = args && typeof args === "object" ? args : {};
+		const sum = summarizeResultPayload(toolName, result);
+		const st = this.getOrCreate(sessionId, now);
+		st.events = st.events.filter((e) => now - e.at <= this.ttlMs);
+		const ev = {
+			at: now,
+			kind: isExplore ? "explore" : isRead ? "read" : "query",
+			tool: toolName,
+			isError: sum.isError
+		};
+		if (a.sourceId) ev.sourceId = String(a.sourceId);
+		if (isExplore) {
+			if (a.keyword) ev.keyword = String(a.keyword).slice(0, 120);
+			if (sum.returnedTables.length) ev.returnedTables = sum.returnedTables;
+			if (sum.zeroHit !== void 0) ev.zeroHit = sum.zeroHit;
+		} else if (isRead) {
+			const tids = [];
+			if (a.tableId) tids.push(String(a.tableId));
+			if (Array.isArray(a.tableIds)) for (const t of a.tableIds) tids.push(String(t));
+			if (tids.length) ev.tables = Array.from(new Set(tids)).slice(0, 5);
+		} else if (isQuery) {
+			const tset = [];
+			if (a.tableId) tset.push(String(a.tableId));
+			if (typeof a.sql === "string") for (const t of extractTablesFromSql(a.sql)) tset.push(t);
+			if (Array.isArray(a.queries)) {
+				for (const q of a.queries) if (q && typeof q.sql === "string") for (const t of extractTablesFromSql(q.sql)) tset.push(t);
+			}
+			if (tset.length) ev.tables = Array.from(new Set(tset)).slice(0, 6);
+			if (sum.rows !== void 0) ev.rows = sum.rows;
+		}
+		st.events.push(ev);
+		if (st.events.length > 80) st.events.splice(0, st.events.length - 80);
+	}
+	/** 本会话近期是否确实在查数说数据表（避免在完全没用数据表的闲聊会话里注入提示）。 */
+	hasDataActivity(sessionId, now = Date.now()) {
+		const st = this.sessions.get(sessionId);
+		if (!st) return false;
+		return st.events.some((e) => now - e.at < 18e5 && (e.kind === "query" || e.kind === "read" || e.kind === "explore"));
+	}
+	/** 记录用户消息计数（供场景 3 判断是否为新用户消息以及节流提示）。 */
+	/** 提取回合结束时的确定性信号（只评估上次评估之后新增的轨迹）。 */
+	detectSignals(sessionId, now = Date.now()) {
+		const st = this.sessions.get(sessionId);
+		if (!st || st.judging) return null;
+		const since = Math.max(st.lastJudgedAt, now - 12e5);
+		const win = st.events.filter((e) => e.at > since && !e.isError);
+		const explore = win.filter((e) => e.kind === "explore");
+		const queries = win.filter((e) => e.kind === "query" && e.tables && e.tables.length);
+		if (!explore.length && !queries.length) return null;
+		const exploreCount = explore.length;
+		const zeroHitCount = explore.filter((e) => e.zeroHit).length;
+		const searchedKeywords = Array.from(new Set(explore.map((e) => e.keyword).filter((x) => Boolean(x)))).slice(0, 10);
+		const presentedRounds = explore.filter((e) => e.returnedTables && e.returnedTables.length).map((e) => (e.returnedTables || []).slice(0, 6)).slice(0, 6);
+		const queriedSequence = queries.map((q) => ({
+			sourceId: q.sourceId || "",
+			tableId: (q.tables || [])[0],
+			...q.rows !== void 0 ? { rows: q.rows } : {},
+			...q.isError ? { isError: true } : {}
+		})).slice(0, 12);
+		const missed = [];
+		const firstQueryAtByTable = /* @__PURE__ */ new Map();
+		for (const q of win.filter((e) => e.kind === "query" && e.tables && e.tables.length)) for (const t of q.tables || []) {
+			const k = (q.sourceId || "") + "::" + t;
+			if (!firstQueryAtByTable.has(k)) firstQueryAtByTable.set(k, q.at);
+		}
+		for (const e of explore) {
+			if (!e.returnedTables) continue;
+			for (const tid of e.returnedTables) {
+				const k = (e.sourceId || "") + "::" + tid;
+				const firstQ = firstQueryAtByTable.get(k);
+				if (firstQ === void 0 || firstQ <= e.at) continue;
+				if (win.some((q) => q.kind === "query" && q.at > e.at && q.at < firstQ && q.tables && q.tables.some((t) => t !== tid)) && !missed.some((m) => m.tableId === tid)) missed.push({
+					sourceId: e.sourceId || "",
+					tableId: tid
+				});
+			}
+		}
+		const types = [];
+		if (exploreCount >= 4 && queries.length >= 1) types.push("high_cost_search");
+		if (zeroHitCount >= 1 && exploreCount >= 3) types.push("zero_keyword_miss");
+		if (missed.length >= 1 && (queries.length >= 2 || exploreCount >= 3)) types.push("missed_table_then_found");
+		if (!types.length) return null;
+		return {
+			types,
+			exploreCount,
+			zeroHitCount,
+			missedTables: missed.slice(0, 3),
+			searchedKeywords,
+			presentedRounds,
+			queriedSequence
+		};
+	}
+	markJudgedStart(sessionId, now = Date.now()) {
+		const st = this.sessions.get(sessionId);
+		if (!st || st.judging) return false;
+		if (st.lastJudgedAt > 0 && now - st.lastJudgedAt < 72e4) return false;
+		st.judging = true;
+		st.lastJudgedAt = now;
+		return true;
+	}
+	markJudgedEnd(sessionId) {
+		const st = this.sessions.get(sessionId);
+		if (st) st.judging = false;
+	}
+	isAlreadyReported(sessionId, key) {
+		const st = this.sessions.get(sessionId);
+		return st ? st.reportedKeys.has(key) : false;
+	}
+	markReported(sessionId, key) {
+		const st = this.sessions.get(sessionId);
+		if (st) st.reportedKeys.add(key);
+	}
+};
+function extractJson(text) {
+	let s = String(text || "").trim();
+	s = s.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "").trim();
+	const a = s.indexOf("{");
+	if (a < 0) throw new Error("模型未返回 JSON 对象");
+	let depth = 0, inStr = false, esc = false, end = -1;
+	for (let i = a; i < s.length; i++) {
+		const ch = s[i];
+		if (inStr) {
+			if (esc) esc = false;
+			else if (ch === "\\") esc = true;
+			else if (ch === "\"") inStr = false;
+			continue;
+		}
+		if (ch === "\"") inStr = true;
+		else if (ch === "{") depth++;
+		else if (ch === "}") {
+			depth--;
+			if (depth === 0) {
+				end = i;
+				break;
+			}
+		}
+	}
+	const raw = end > a ? s.slice(a, end + 1) : s.slice(a);
+	try {
+		return JSON.parse(raw);
+	} catch {
+		const cleaned = raw.replace(/,\s*([}\]])/g, "$1");
+		return JSON.parse(cleaned);
+	}
+}
+const JUDGE_SYSTEM_PROMPT = [
+	"你是数据档案元数据质量的「门禁审查员」。你的职责是拦截误报，宁缺毋滥，绝不为了刷提案而提案。",
+	"背景：数说数据档案中每张表有概述（summary 一句话介绍、when_to_use 适用场景、when_not_to_use 不适用场景、keywords 检索关键词）和规则。AI 靠概述与关键词选表。",
+	"我们只在以下情况认为「档案本身有缺口、值得回溯补充」：",
+	"1. 概述或关键词里漏了关键业务叫法/概念，导致 AI 用常见业务词搜不到或找了很多轮才找到；",
+	"2. 概述写窄了，或者 when_not_to_use（不适用场景）误把本表能处理的场景排除了，导致 AI 起初误排除这张表、先查了别的表才发现不对又回来用它。",
+	"【反例·必须判 worth=false】：只是业务本身复杂需要跨表核对；AI 自己的疏忽没按提示先看候选；字段本身就在列名里一眼能看出来；仅仅多调了一两次工具没有明显误排除；现有概述已经清楚覆盖该概念。",
+	"输出严格 JSON（不要 Markdown 代码围栏）：",
+	"{\"worth\":true或false,\"destination\":\"overview或rule\",\"tableId\":\"目标表tableId\",\"overviewPatch\":{\"keywords\":[\"要新增的2~4个关键词\"],\"when_to_use\":\"可选的修正或补充\",\"when_not_to_use\":\"可选的修正\"},\"rule\":{\"rules_name\":\"若写规则则填\",\"kind\":\"业务规则\",\"content\":\"\"},\"reason\":\"30~50字通俗说明为什么值得补\"}",
+	"优先选 destination=\"overview\"（补关键词或修正适用/不适用描述），只有当缺的是「怎么用/怎么算的约束口径」时才选 rule。若不通过审查，只需输出 {\"worth\":false}。"
+].join("\n");
+async function defaultJudge(ctx, evidence, targetOverview) {
+	const llm = ctx?.get ? ctx.get("llm") : ctx?.llm;
+	const dm = ctx?.get ? ctx.get("agentDefaultModel") : ctx?.agentDefaultModel;
+	if (!llm || typeof llm.stream !== "function") throw new Error("未找到可用的宿主 llm 服务");
+	let sel = dm && typeof dm.currentSelection === "function" ? dm.currentSelection() : null;
+	if (!sel || !sel.provider || !sel.model) throw new Error("未找到当前默认模型");
+	const userText = [
+		"【本次找表轨迹证据摘要】",
+		JSON.stringify(evidence, null, 2),
+		"",
+		"【目标表当前概述】",
+		JSON.stringify(targetOverview, null, 2)
+	].join("\n");
+	let text = "";
+	const stream = llm.stream({
+		provider: sel.provider,
+		model: sel.model,
+		system: JUDGE_SYSTEM_PROMPT,
+		messages: [{
+			role: "user",
+			content: [{
+				type: "text",
+				text: userText
+			}]
+		}],
+		temperature: .2,
+		maxTokens: 4096
+	});
+	let timeoutTimer;
+	const timeoutP = new Promise((_, rej) => {
+		timeoutTimer = setTimeout(() => rej(/* @__PURE__ */ new Error("回溯裁判超时(60s)")), 6e4);
+	});
+	let stats = {
+		textDeltas: 0,
+		reasoningDeltas: 0,
+		finishKind: ""
+	};
+	const readP = (async () => {
+		for await (const chunk of stream) {
+			if (!chunk) continue;
+			if (chunk.type === "text" && typeof chunk.text === "string") {
+				text += chunk.text;
+				stats.textDeltas++;
+			} else if (chunk.type === "text-delta" && typeof chunk.text === "string") {
+				text += chunk.text;
+				stats.textDeltas++;
+			} else if (chunk.type === "reasoning-delta") stats.reasoningDeltas++;
+			else if (chunk.type === "block-end" && chunk.block && chunk.block.type === "text" && typeof chunk.block.text === "string") {
+				if (!text) text = chunk.block.text;
+			} else if (chunk.type === "finish") {
+				stats.finishKind = String(chunk.reason && chunk.reason.kind || "finish");
+				if (chunk.reason && chunk.reason.kind === "error") throw new Error("模型流返回错误: " + String(chunk.reason.failure && chunk.reason.failure.message || "unknown"));
+			}
+		}
+		return text;
+	})();
+	const out = await Promise.race([readP, timeoutP]).finally(() => {
+		if (timeoutTimer) clearTimeout(timeoutTimer);
+	});
+	try {
+		return extractJson(out);
+	} catch (e) {
+		throw new Error("裁判JSON解析失败(" + String(e.message) + ") [finish=" + stats.finishKind + ", textDeltas=" + stats.textDeltas + ", reasoningDeltas=" + stats.reasoningDeltas + "], 片段: " + out.slice(0, 500));
+	}
+}
+/** 执行一次回合结束后的回溯门禁评估；通过后只写 pending 待审批（绝不自动生效、绝不向聊天插话）。 */
+async function writeAudit(deps, entry) {
+	if (!deps.auditPath) return;
+	try {
+		const fs = await import("node:fs/promises");
+		try {
+			if ((await fs.stat(deps.auditPath)).size > 524288) {
+				const lines = (await fs.readFile(deps.auditPath, "utf8")).split("\n");
+				await fs.writeFile(deps.auditPath, lines.slice(Math.floor(lines.length / 2)).join("\n"), "utf8");
+			}
+		} catch {}
+		await fs.appendFile(deps.auditPath, JSON.stringify({
+			at: (/* @__PURE__ */ new Date()).toISOString(),
+			...entry
+		}) + "\n", "utf8");
+	} catch {}
+}
+async function evaluateBacktrackAtTurnEnd(tracker, deps, sessionId, now = Date.now()) {
+	return evaluateInner(tracker, deps, sessionId, now);
+}
+async function evaluateInner(tracker, deps, sessionId, now) {
+	const signal = tracker.detectSignals(sessionId, now);
+	if (!signal) {
+		if (tracker.hasDataActivity(sessionId, now)) await writeAudit(deps, {
+			sessionId,
+			outcome: "no-signal"
+		});
+		return {
+			proposed: 0,
+			skippedReason: "no-signal"
+		};
+	}
+	const outcome = await evaluateWithSignal(tracker, deps, sessionId, signal, now);
+	await writeAudit(deps, {
+		sessionId,
+		signalTypes: signal.types,
+		exploreCount: signal.exploreCount,
+		zeroHitCount: signal.zeroHitCount,
+		missedTables: signal.missedTables.map((m) => m.tableId),
+		outcome: outcome.proposed > 0 ? "proposed" : "skipped",
+		detail: outcome.skippedReason || "proposed=" + outcome.proposed
+	});
+	return outcome;
+}
+async function evaluateWithSignal(tracker, deps, sessionId, signal, now) {
+	if (!tracker.markJudgedStart(sessionId, now)) return {
+		proposed: 0,
+		skippedReason: "cooldown-or-busy"
+	};
+	try {
+		const candidates = [];
+		for (const m of signal.missedTables) if (m.tableId && !candidates.some((c) => c.tableId === m.tableId)) candidates.push(m);
+		for (const q of signal.queriedSequence) if (q.tableId && !candidates.some((c) => c.tableId === q.tableId)) candidates.push({
+			sourceId: q.sourceId,
+			tableId: q.tableId
+		});
+		if (!candidates.length) return {
+			proposed: 0,
+			skippedReason: "no-target-table"
+		};
+		const resolved = [];
+		const allSrc = await deps.store.listSources();
+		for (const c of candidates.slice(0, 4)) {
+			let sid = c.sourceId;
+			if (!sid || !allSrc.some((s) => s.id === sid)) {
+				const hit = allSrc.find((s) => s.id === sid || s.name === sid);
+				sid = hit ? hit.id : "";
+			}
+			if (sid) {
+				const p = await deps.store.readProfile(deps.tenant, sid, c.tableId).catch(() => null);
+				if (p) {
+					resolved.push({
+						sourceId: sid,
+						tableId: c.tableId,
+						profile: p
+					});
+					continue;
+				}
+			}
+			for (const s of allSrc) {
+				const p = await deps.store.readProfile(deps.tenant, s.id, c.tableId).catch(() => null);
+				if (p) {
+					resolved.push({
+						sourceId: s.id,
+						tableId: c.tableId,
+						profile: p
+					});
+					break;
+				}
+			}
+		}
+		if (!resolved.length) return {
+			proposed: 0,
+			skippedReason: "profile-not-found"
+		};
+		const target = resolved.find((r) => !tracker.isAlreadyReported(sessionId, "tbl:" + r.sourceId + ":" + r.tableId)) || null;
+		if (!target) return {
+			proposed: 0,
+			skippedReason: "all-already-reported"
+		};
+		const ov = target.profile.overview || {};
+		const targetOverview = {
+			summary: ov.summary || "",
+			when_to_use: ov.when_to_use || "",
+			when_not_to_use: ov.when_not_to_use || "",
+			keywords: ov.keywords || [],
+			existingRuleNames: (target.profile.rules || []).map((r) => r.rules_name)
+		};
+		const evidence = {
+			触发信号类型: signal.types,
+			探索检索工具调用次数: signal.exploreCount,
+			关键词零命中次数: signal.zeroHitCount,
+			用户搜索用过的关键词: signal.searchedKeywords,
+			各轮检索返回的候选表清单: signal.presentedRounds,
+			实际查表先后顺序与行数: signal.queriedSequence,
+			起初被跳过后来才查的候选表: signal.missedTables.map((m) => m.tableId)
+		};
+		const out = await (deps.judge || ((e, o) => defaultJudge(deps.ctx, e, o)))(evidence, targetOverview);
+		if (!out || out.worth !== true) return {
+			proposed: 0,
+			skippedReason: "judge-rejected"
+		};
+		const reasonClean = String(out.reason || "").trim();
+		const rationale = ("回溯自进化提案：本次找表轨迹中检索 " + signal.exploreCount + " 次" + (signal.zeroHitCount ? "、关键词零命中 " + signal.zeroHitCount + " 次" : "") + (signal.missedTables.length ? "、起初跳过候选表后绕路才用回本表" : "") + "。" + (reasonClean || "概述信息补充有助于下次更快选表")).slice(0, 390);
+		if (rationale.length < 10) return {
+			proposed: 0,
+			skippedReason: "rationale-too-short"
+		};
+		const srcKind = String(target.profile.source_kind || target.profile.sourceKind || "demo");
+		let proposed = 0;
+		if (out.destination !== "rule") {
+			const patch = out.overviewPatch || {};
+			const partial = {};
+			const oldKws = Array.isArray(ov.keywords) ? ov.keywords : [];
+			const normLower = (s) => s.toLowerCase().replace(/\s+/g, "");
+			if (Array.isArray(patch.keywords)) {
+				const fresh = Array.from(new Set(patch.keywords.map((k) => String(k).trim()).filter(Boolean))).filter((k) => k.length <= 20 && !oldKws.some((ok) => normLower(ok) === normLower(k))).slice(0, 4);
+				if (fresh.length) partial.keywords = fresh;
+			}
+			if (patch.when_to_use && typeof patch.when_to_use === "string") {
+				const t = patch.when_to_use.trim();
+				if (t.length >= 8 && t !== String(ov.when_to_use || "").trim() && t.length <= 300) partial.when_to_use = t;
+			}
+			if (patch.when_not_to_use && typeof patch.when_not_to_use === "string") {
+				const t = patch.when_not_to_use.trim();
+				if (t.length >= 8 && t !== String(ov.when_not_to_use || "").trim() && t.length <= 300) partial.when_not_to_use = t;
+			}
+			if (Object.keys(partial).length === 0) return {
+				proposed: 0,
+				skippedReason: "empty-overview-diff"
+			};
+			if ((await deps.store.proposeRule(deps.tenant, {
+				sourceId: target.sourceId,
+				tableId: target.tableId,
+				sourceKind: srcKind,
+				input: {
+					action: "update_overview",
+					overview: partial,
+					category_check: "must_write",
+					origin: "business",
+					rationale
+				}
+			})).proposal) {
+				proposed += 1;
+				tracker.markReported(sessionId, "tbl:" + target.sourceId + ":" + target.tableId);
+			}
+		} else {
+			const r = out.rule || {};
+			const name = String(r.rules_name || "").trim();
+			const content = String(r.content || "").trim();
+			if (name.length < 3 || content.length < 8) return {
+				proposed: 0,
+				skippedReason: "invalid-rule-draft"
+			};
+			if ((target.profile.rules || []).some((x) => x.rules_name === name) || (target.profile.pending || []).some((x) => x.rules_name === name)) return {
+				proposed: 0,
+				skippedReason: "duplicate-rule-name"
+			};
+			const kind = String(r.kind || "业务规则").trim() || "业务规则";
+			const input = {
+				action: "add_rule",
+				kind,
+				rules_name: name,
+				content,
+				category_check: "must_write",
+				origin: "business",
+				rationale
+			};
+			if (kind === "示例 SQL") return {
+				proposed: 0,
+				skippedReason: "backtrack-no-example-sql"
+			};
+			if ((await deps.store.proposeRule(deps.tenant, {
+				sourceId: target.sourceId,
+				tableId: target.tableId,
+				sourceKind: srcKind,
+				input
+			})).proposal) {
+				proposed += 1;
+				tracker.markReported(sessionId, "tbl:" + target.sourceId + ":" + target.tableId);
+			}
+		}
+		if (proposed > 0) await Promise.resolve(deps.sync());
+		return { proposed };
+	} catch (e) {
+		try {
+			deps.logger?.warn?.("[data-voice] 回溯自进化后台评估跳过：" + String(e?.message || e));
+		} catch {}
+		return {
+			proposed: 0,
+			skippedReason: "error: " + String(e?.message || e).slice(0, 200)
+		};
+	} finally {
+		tracker.markJudgedEnd(sessionId);
+	}
+}
+// src/builtin-samples.ts
+const BUILTIN_SAMPLE_SOURCE_IDS = ["builtin-ecommerce", "builtin-saas"];
+function mulberry32(seed) {
+	let a = seed >>> 0;
+	return function() {
+		a |= 0;
+		a = a + 1831565813 | 0;
+		let t = Math.imul(a ^ a >>> 15, 1 | a);
+		t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+		return ((t ^ t >>> 14) >>> 0) / 4294967296;
+	};
+}
+function makePicker(rnd) {
+	return {
+		pick(arr) {
+			return arr[Math.floor(rnd() * arr.length)];
+		},
+		weighted(pairs) {
+			const total = pairs.reduce((s, p) => s + p[1], 0);
+			let r = rnd() * total;
+			for (const [k, w] of pairs) {
+				r -= w;
+				if (r <= 0) return k;
+			}
+			return pairs[pairs.length - 1][0];
+		},
+		int(min, max) {
+			return min + Math.floor(rnd() * (max - min + 1));
+		},
+		money(min, max) {
+			return Math.round((min + rnd() * (max - min)) * 100) / 100;
+		}
+	};
+}
+function pad(n, w = 2) {
+	return String(n).padStart(w, "0");
+}
+function fmtDateTime(base, offsetSec) {
+	const d = new Date(base.getTime() + offsetSec * 1e3);
+	return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+}
+function fmtDate(d) {
+	return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+}
+function toCsv(rows, columns) {
+	const esc = (v) => {
+		return "\"" + (v === void 0 || v === null ? "" : String(v)).split("\"").join("\"\"") + "\"";
+	};
+	const head = columns.map(esc).join(",");
+	const body = rows.map((r) => columns.map((c) => esc(r[c])).join(",")).join("\n");
+	return head + "\n" + body + "\n";
+}
+function buildEcommerceSpec() {
+	const p = makePicker(mulberry32(20261201));
+	const regions = [
+		"华东",
+		"华南",
+		"华北",
+		"西南",
+		"华中",
+		"东北"
+	];
+	const campaigns = [
+		"日常平销",
+		"日常平销",
+		"日常平销",
+		"双11大促",
+		"双12大促",
+		"618返场",
+		"会员日"
+	];
+	const payBase = (/* @__PURE__ */ new Date("2026-09-01T00:00:00")).getTime();
+	const rangeSec = 9936e3;
+	const surnames = [
+		"林",
+		"陈",
+		"苏",
+		"周",
+		"许",
+		"叶",
+		"沈",
+		"顾",
+		"陆",
+		"江",
+		"唐",
+		"方",
+		"宋",
+		"韩",
+		"梁",
+		"郑"
+	];
+	const given = [
+		"晓",
+		"安然",
+		"子墨",
+		"一诺",
+		"清禾",
+		"景行",
+		"雨桐",
+		"知远",
+		"若曦",
+		"书瑶",
+		"亦辰",
+		"星野",
+		"嘉树",
+		"明轩",
+		"念青",
+		"语汐"
+	];
+	const customers = [];
+	for (let i = 1; i <= 120; i++) {
+		const regOffset = p.int(0, 960) * 86400;
+		customers.push({
+			customer_id: "C" + pad(i, 4),
+			customer_name: p.pick(surnames) + p.pick(given),
+			gender: p.pick([
+				"女",
+				"男",
+				"女",
+				"女"
+			]),
+			age_group: p.weighted([
+				["18-24岁", 18],
+				["25-30岁", 30],
+				["31-40岁", 28],
+				["41-50岁", 16],
+				["50岁以上", 8]
+			]),
+			region: p.pick(regions),
+			city_tier: p.weighted([
+				["一线", 20],
+				["新一线", 32],
+				["二线", 30],
+				["三线及以下", 18]
+			]),
+			member_level: p.weighted([
+				["普通会员", 42],
+				["银卡会员", 28],
+				["金卡会员", 20],
+				["黑金会员", 10]
+			]),
+			register_date: fmtDate(new Date((/* @__PURE__ */ new Date("2024-01-01")).getTime() + regOffset * 1e3)),
+			acquisition_channel: p.weighted([
+				["自然搜索", 26],
+				["直播投流", 28],
+				["老客推荐", 18],
+				["线下门店", 12],
+				["内容种草", 16]
+			])
+		});
+	}
+	const cats = [
+		[
+			"女装服饰",
+			"针织衫/连衣裙",
+			[
+				"森野针织衫",
+				"沐岚碎花裙",
+				"简语阔腿裤",
+				"北屿风衣外套"
+			]
+		],
+		[
+			"男装服饰",
+			"卫衣/T恤",
+			[
+				"青禾重磅卫衣",
+				"森野纯棉T恤",
+				"简语工装衬衫",
+				"北屿休闲夹克"
+			]
+		],
+		[
+			"美妆个护",
+			"护肤/洗护",
+			[
+				"沐岚修护精华",
+				"青禾氨基酸洁面",
+				"简语保湿面霜",
+				"森野香氛沐浴露"
+			]
+		],
+		[
+			"家居日用",
+			"收纳/床品",
+			[
+				"北屿四件套",
+				"简语桌面收纳盒",
+				"青禾保温杯",
+				"森野香薰蜡烛"
+			]
+		],
+		[
+			"食品饮料",
+			"茶饮/零食",
+			[
+				"青禾冷萃茶包",
+				"森野每日坚果",
+				"沐岚黑巧克力",
+				"北屿冻干咖啡"
+			]
+		],
+		[
+			"数码配件",
+			"充电/音频",
+			[
+				"繁星磁吸充电宝",
+				"繁星降噪耳机",
+				"简语机械键盘",
+				"青禾桌面支架"
+			]
+		]
+	];
+	const brands = [
+		"森野",
+		"沐岚",
+		"简语",
+		"青禾",
+		"北屿",
+		"繁星"
+	];
+	const skuRows = [];
+	for (let i = 1; i <= 80; i++) {
+		const cat = cats[(i - 1) % cats.length];
+		const listPrice = p.money(39, 499);
+		const salePrice = Math.round(listPrice * p.pick([
+			.75,
+			.85,
+			.9,
+			1
+		]) * 100) / 100;
+		const costPrice = Math.round(salePrice * (.42 + i % 5 * .04) * 100) / 100;
+		skuRows.push({
+			sku_id: "SKU" + (1e3 + i),
+			product_name: cat[2][(i - 1) % cat[2].length] + " " + [
+				"经典款",
+				"轻享款",
+				"Pro款",
+				"限定色"
+			][i % 4],
+			category_l1: cat[0],
+			category_l2: cat[1],
+			brand: p.pick(brands),
+			cost_price: costPrice,
+			list_price: listPrice,
+			sale_price: salePrice,
+			stock_qty: p.int(20, 580),
+			shelf_status: p.weighted([
+				["在售", 76],
+				["清仓", 15],
+				["下架", 9]
+			])
+		});
+	}
+	const orderStatusPairs = [
+		["已完成", 44],
+		["已支付", 24],
+		["部分退款", 7],
+		["全额退款", 9],
+		["已取消", 8],
+		["待付款", 8]
+	];
+	const orders = [];
+	for (let i = 1; i <= 300; i++) {
+		const sku = skuRows[Math.floor(p.int(0, skuRows.length - 1))];
+		const qty = p.weighted([
+			["1", 60],
+			["2", 26],
+			["3", 10],
+			["4", 4]
+		]);
+		const quantity = Number(qty);
+		const campaign = p.pick(campaigns);
+		const unitPrice = Number(sku.sale_price);
+		const discount = campaign === "双11大促" || campaign === "618返场" ? Math.round(unitPrice * quantity * .12 * 100) / 100 : p.int(0, 3) === 0 ? p.money(3, 15) : 0;
+		const freight = unitPrice * quantity >= 99 ? 0 : 6;
+		const payAmount = Math.round((unitPrice * quantity - discount + freight) * 100) / 100;
+		const st = p.weighted(orderStatusPairs);
+		orders.push({
+			order_id: "SO" + (20260900 + i),
+			customer_id: p.pick(customers).customer_id,
+			sku_id: sku.sku_id,
+			order_time: fmtDateTime(new Date(payBase), p.int(0, rangeSec)),
+			channel: p.weighted([
+				["天猫", 28],
+				["抖音", 26],
+				["京东", 20],
+				["拼多多", 16],
+				["私域小程序", 10]
+			]),
+			region: p.pick(regions),
+			campaign,
+			quantity,
+			sale_price: unitPrice,
+			discount_amount: discount,
+			freight_amount: freight,
+			pay_amount: payAmount,
+			order_status: st
+		});
+	}
+	const refundReasons = [
+		"尺码不合适",
+		"质量问题",
+		"物流破损",
+		"拍错多拍",
+		"不想要了",
+		"与描述不符"
+	];
+	const refunds = [];
+	const refundableOrders = orders.filter((o) => o.order_status !== "待付款" && o.order_status !== "已取消");
+	for (let i = 1; i <= 70; i++) {
+		const ord = refundableOrders[i * 2 - 1];
+		const amt = Math.round(Number(ord.pay_amount) * (i % 3 === 0 ? .5 : 1) * 100) / 100;
+		refunds.push({
+			refund_id: "RF" + pad(i, 4),
+			order_id: ord.order_id,
+			apply_time: ord.order_time,
+			refund_amount: amt,
+			refund_reason: refundReasons[i % refundReasons.length],
+			refund_type: amt < Number(ord.pay_amount) || i % 4 !== 0 ? "仅退款" : "退货退款",
+			refund_status: p.weighted([
+				["退款成功", 80],
+				["审核中", 10],
+				["已拒绝", 10]
+			])
+		});
+	}
+	const transactions = [];
+	const paidCandidateOrders = orders.filter((o) => o.order_status !== "待付款");
+	for (let i = 1; i <= 260; i++) {
+		const ord = paidCandidateOrders[i % paidCandidateOrders.length];
+		const okTxn = p.weighted([["支付成功", 88], ["支付失败", 12]]) === "支付成功";
+		const payAmt = okTxn ? Number(ord.pay_amount) : Math.round(Number(ord.pay_amount) * .5 * 100) / 100;
+		transactions.push({
+			txn_id: "TX" + pad(i, 6),
+			order_id: ord.order_id,
+			pay_method: p.weighted([
+				["微信支付", 38],
+				["支付宝", 34],
+				["云闪付", 10],
+				["银行卡", 10],
+				["花呗分期", 8]
+			]),
+			pay_time: ord.order_time,
+			pay_amount: payAmt,
+			channel_fee: okTxn ? Math.round(payAmt * .006 * 100) / 100 : 0,
+			txn_status: okTxn ? "支付成功" : "支付失败"
+		});
+	}
+	const logistics = [];
+	const shipCandidateOrders = orders.filter((o) => [
+		"已完成",
+		"已支付",
+		"部分退款",
+		"全额退款"
+	].indexOf(String(o.order_status)) >= 0);
+	for (let i = 1; i <= 240; i++) {
+		const ord = shipCandidateOrders[i % shipCandidateOrders.length];
+		const lst = p.weighted([
+			["已签收", 82],
+			["运输中", 14],
+			["派送异常", 4]
+		]);
+		logistics.push({
+			shipment_id: "LG" + pad(i, 6),
+			order_id: ord.order_id,
+			carrier: p.weighted([
+				["中通快递", 24],
+				["圆通速递", 22],
+				["顺丰速运", 20],
+				["韵达快递", 20],
+				["京东物流", 14]
+			]),
+			ship_time: ord.order_time,
+			dest_region: ord.region,
+			logistics_status: lst,
+			transit_hours: lst === "已签收" ? p.int(18, 108) : "",
+			shipping_cost: p.money(4.5, 16)
+		});
+	}
+	return {
+		id: "builtin-ecommerce",
+		name: "示例 · 电商零售全链路（模拟数据）",
+		folderName: "ecommerce",
+		tags: [
+			"示例数据",
+			"电商零售",
+			"模拟"
+		],
+		overview: {
+			summary: "电商零售全链路模拟数据集（全部为程序合成的虚构数据，含订单、客户、SKU、退款、交易、物流 6 张表）",
+			when_to_use: "适合零配置体验与学习多表分析：GMV 与大促渠道表现、会员分层复购、品类与 SKU 销售及毛利估算、退款原因分布、支付成功率与物流履约时效。",
+			when_not_to_use: "所有金额、人名与品牌均为虚构模拟值，严禁用于真实经营决策或财务汇报；分析软件产品运营指标请切换到另一示例源（SaaS 产品运营）。",
+			keywords: [
+				"示例数据",
+				"模拟数据",
+				"电商",
+				"零售",
+				"GMV",
+				"大促",
+				"客单价",
+				"会员复购",
+				"品类毛利",
+				"物流时效"
+			]
+		},
+		rules: [
+			{
+				kind: "业务规则",
+				rules_name: "模拟数据使用边界",
+				origin: "business",
+				content: "本数据源所有记录均由固定随机种子程序生成（姓名、品牌、金额均为虚构），仅用于功能体验、找表演示与分析练习；输出分析结论时必须说明是模拟数据，不得包装成真实企业经营成果。"
+			},
+			{
+				kind: "连表规则",
+				rules_name: "六表主外键关联关系",
+				origin: "engineer",
+				content: "orders.customer_id = customers.customer_id；orders.sku_id = sku_products.sku_id；refunds.order_id、transactions.order_id、logistics.order_id 均关联 orders.order_id。后三张表与订单为一对多或尝试记录关系，关联后直接 SUM(orders.pay_amount) 会造成金额重复放大，必须先聚合子表或去重订单号。"
+			},
+			{
+				kind: "业务规则",
+				rules_name: "金额单位与统计基数约定",
+				origin: "business",
+				content: "所有金额字段单位均为人民币元（保留 2 位小数）。涉及一对多子表（退款、支付尝试）关联主表时，统计订单总额必须先对 orders.order_id 去重（如按订单子查询预聚合），子表金额则按各表自身口径汇总。"
+			}
+		],
+		tables: [
+			{
+				tableId: "orders",
+				displayName: "订单主表",
+				columns: [
+					"order_id",
+					"customer_id",
+					"sku_id",
+					"order_time",
+					"channel",
+					"region",
+					"campaign",
+					"quantity",
+					"sale_price",
+					"discount_amount",
+					"freight_amount",
+					"pay_amount",
+					"order_status"
+				],
+				rows: orders,
+				summary: "电商订单主表（模拟数据，一行对应一笔订单，记录成交商品、实付金额、优惠、渠道、大促活动与订单状态）",
+				grain: "一行 = 一笔订单（order_id 唯一）",
+				when_to_use: "分析 GMV/成交额、订单量、客单价、渠道占比、大促活动（如双11/会员日）拉动效果、区域销售分布与订单状态结构时使用。",
+				when_not_to_use: "不要单独用本表分析退款原因明细（需关联退款表）、物流运输时效（需关联物流表）或支付通道成功率（需关联交易流水表）。",
+				keywords: [
+					"订单",
+					"GMV",
+					"成交额",
+					"客单价",
+					"大促",
+					"渠道",
+					"区域销售",
+					"双11",
+					"销量"
+				],
+				rules: [
+					{
+						kind: "业务规则",
+						rules_name: "有效成交额 GMV 口径",
+						origin: "business",
+						content: "默认有效成交额（GMV）统计 order_status 为「已支付」「已完成」「部分退款」的订单 pay_amount 之和（pay_amount 为优惠后含运费实付金额）；待付款与已取消不计入成交额。若用户要求不含运费的商品口径，需说明改用 quantity*sale_price-discount_amount 计算。"
+					},
+					{
+						kind: "计算公式",
+						rules_name: "客单价计算公式",
+						origin: "business",
+						content: "客单价（AOV）= 有效订单实付总额 / 有效去重订单数，即 SUM(pay_amount) / COUNT(DISTINCT order_id)（限定有效 order_status）。"
+					},
+					{
+						kind: "反问规则",
+						rules_name: "销售额口径与时间范围确认",
+						origin: "business",
+						content: "当用户笼统询问「卖得怎么样/销售额多少」而未指定是否含未付款订单、统计哪个月份或大促时，先简要说明默认口径（有效成交、按 order_time 统计），并询问是否需要限定特定活动（campaign）或渠道。"
+					},
+					{
+						kind: "枚举场景",
+						rules_name: "订单状态枚举对照",
+						origin: "business",
+						content: "order_status 取值含义如下，统计收入与履约漏斗时不可混用：",
+						cases: [{
+							scene: "计入有效成交额",
+							values: [
+								"已支付",
+								"已完成",
+								"部分退款"
+							]
+						}, {
+							scene: "不计入有效成交额",
+							values: ["待付款", "已取消"]
+						}]
+					},
+					{
+						kind: "示例 SQL",
+						rules_name: "各渠道有效 GMV 与客单价排行",
+						origin: "engineer",
+						content: "对比各销售渠道的有效成交额、成交笔数与客单价：",
+						sql: "SELECT channel, COUNT(DISTINCT order_id) AS order_cnt, ROUND(SUM(pay_amount), 2) AS gmv, ROUND(SUM(pay_amount) / COUNT(DISTINCT order_id), 2) AS aov FROM orders WHERE order_status IN ('已支付', '已完成', '部分退款') GROUP BY channel ORDER BY gmv DESC"
+					}
+				]
+			},
+			{
+				tableId: "customers",
+				displayName: "客户维度表",
+				columns: [
+					"customer_id",
+					"customer_name",
+					"gender",
+					"age_group",
+					"region",
+					"city_tier",
+					"member_level",
+					"register_date",
+					"acquisition_channel"
+				],
+				rows: customers,
+				summary: "客户会员维度表（虚构模拟会员档案，记录会员等级、年龄带、城市线级、注册日期与获客渠道）",
+				grain: "一行 = 一位模拟客户（customer_id 唯一）",
+				when_to_use: "分析会员等级结构、城市线级与年龄段人群分布、获客渠道来源占比，以及与订单关联计算会员复购率、各等级人均贡献时使用。",
+				when_not_to_use: "本表不含消费金额，不能单独分析客单价或销售额；也不要在对外汇报中展示具体姓名名单（虽为虚构合成名）。",
+				keywords: [
+					"客户",
+					"会员",
+					"会员等级",
+					"人群画像",
+					"城市线级",
+					"获客渠道",
+					"复购",
+					"年龄段"
+				],
+				rules: [
+					{
+						kind: "业务规则",
+						rules_name: "虚构会员说明与名单输出约束",
+						origin: "business",
+						content: "customer_name 为程序合成的虚构中文名，不代表真实自然人。画像分析优先按 member_level / city_tier / age_group / acquisition_channel 聚合并给出占比，非用户明确要求不逐条罗列姓名清单。"
+					},
+					{
+						kind: "连表规则",
+						rules_name: "客户与订单关联键",
+						origin: "engineer",
+						content: "通过 customer_id 与订单主表 orders.customer_id 关联（1:N）。统计下单客户数或复购人数时使用 COUNT(DISTINCT c.customer_id) 避免重复计数。"
+					},
+					{
+						kind: "计算公式",
+						rules_name: "会员复购率公式",
+						origin: "business",
+						content: "复购率 = 窗口内有效订单数 ≥ 2 的去重客户数 / 窗口内至少有 1 笔有效订单的去重客户数；必须先按 customer_id 子查询聚合 COUNT(order_id) 后再用 CASE 统计，不能直接在明细行上求平均。"
+					},
+					{
+						kind: "示例 SQL",
+						rules_name: "各会员等级人数与新增分布",
+						origin: "engineer",
+						content: "查看不同会员等级与获客渠道的客户规模（纯客户维度统计）：",
+						sql: "SELECT member_level, acquisition_channel, COUNT(*) AS customer_cnt FROM customers WHERE register_date >= '2024-06-01' GROUP BY member_level, acquisition_channel ORDER BY customer_cnt DESC"
+					}
+				]
+			},
+			{
+				tableId: "sku_products",
+				displayName: "SKU 商品维度表",
+				columns: [
+					"sku_id",
+					"product_name",
+					"category_l1",
+					"category_l2",
+					"brand",
+					"cost_price",
+					"list_price",
+					"sale_price",
+					"stock_qty",
+					"shelf_status"
+				],
+				rows: skuRows,
+				summary: "SKU 商品维度表（模拟商品档案，含一级/二级品类、虚构品牌、吊牌价、日常售价、成本价、库存与上下架状态）",
+				grain: "一行 = 一个商品 SKU（sku_id 唯一）",
+				when_to_use: "分析品类结构、品牌分布、商品成本与定价倍率、库存水位，以及与订单关联估算品类销售额与毛利贡献时使用。",
+				when_not_to_use: "本表 sale_price 是当前日常标价快照；分析历史某笔订单的实际成交单价应以订单表 orders.sale_price 为准，而非直接取本表当前标价。",
+				keywords: [
+					"SKU",
+					"商品",
+					"品类",
+					"品牌",
+					"成本价",
+					"毛利",
+					"库存",
+					"吊牌价",
+					"上下架"
+				],
+				rules: [
+					{
+						kind: "业务规则",
+						rules_name: "历史成交价与当前标价区分",
+						origin: "business",
+						content: "sku_products.sale_price 是商品当前售价快照，可能随调价变化；订单成交时的单价在 orders.sale_price。计算订单级成交金额与毛利时优先使用 orders.sale_price，仅在估算未成交商品潜在毛利时使用本表 sale_price。"
+					},
+					{
+						kind: "计算公式",
+						rules_name: "订单成交毛利估算公式",
+						origin: "business",
+						content: "单 SKU 估算毛利 = (orders.sale_price - sku_products.cost_price) * orders.quantity；估算毛利率 = (orders.sale_price - cost_price) / orders.sale_price。注意未扣除平台佣金与履约运费成本（需说明这是商品毛利估算口径）。"
+					},
+					{
+						kind: "枚举场景",
+						rules_name: "品类与上架状态枚举",
+						origin: "business",
+						content: "商品维度常用分组字段取值集合：",
+						cases: [{
+							scene: "一级品类 category_l1",
+							values: [
+								"女装服饰",
+								"男装服饰",
+								"美妆个护",
+								"家居日用",
+								"食品饮料",
+								"数码配件"
+							]
+						}, {
+							scene: "上架状态 shelf_status",
+							values: [
+								"在售",
+								"清仓",
+								"下架"
+							]
+						}]
+					},
+					{
+						kind: "示例 SQL",
+						rules_name: "各一级品类销量与估算毛利贡献",
+						origin: "engineer",
+						content: "关联订单与 SKU 表，按一级品类统计已支付/已完成订单的销量与商品毛利估算：",
+						sql: "SELECT p.category_l1, SUM(o.quantity) AS sold_qty, ROUND(SUM((o.sale_price - p.cost_price) * o.quantity), 2) AS est_gross_profit FROM orders o JOIN sku_products p ON o.sku_id = p.sku_id WHERE o.order_status IN ('已支付', '已完成') GROUP BY p.category_l1 ORDER BY est_gross_profit DESC"
+					}
+				]
+			},
+			{
+				tableId: "refunds",
+				displayName: "退款售后表",
+				columns: [
+					"refund_id",
+					"order_id",
+					"apply_time",
+					"refund_amount",
+					"refund_reason",
+					"refund_type",
+					"refund_status"
+				],
+				rows: refunds,
+				summary: "退款售后记录表（模拟退款申请，含退款原因、退款类型、申请时间与退款状态）",
+				grain: "一行 = 一笔退款申请（refund_id 唯一，同一订单理论上最多对应一次主退款记录）",
+				when_to_use: "分析退款原因排行、仅退款与退货退款结构、退款审核/拒绝情况、退款金额损失与整体退款率时使用。",
+				when_not_to_use: "未统计全部退款时（审核中/已拒绝）不要把 refund_amount 全额当作实际退款损失；查正常成交额不要用本表。",
+				keywords: [
+					"退款",
+					"售后",
+					"退款原因",
+					"退货退款",
+					"仅退款",
+					"退款率",
+					"退款金额"
+				],
+				rules: [
+					{
+						kind: "业务规则",
+						rules_name: "实际退款损失只计退款成功",
+						origin: "business",
+						content: "统计实际退款金额与资金损失时，必须过滤 refund_status = '退款成功'；「审核中」与「已拒绝」只能计入申请量，不得直接计入实际退款支出。"
+					},
+					{
+						kind: "计算公式",
+						rules_name: "金额退款率公式",
+						origin: "business",
+						content: "金额退款率 = 退款成功的 refund_amount 合计 / 同期有效支付订单（已支付、已完成、部分退款）的 pay_amount 合计；按笔数口径需用去重后的退款成功订单数除以有效支付订单数，计算前向用户说明用的是哪一种。"
+					},
+					{
+						kind: "反问规则",
+						rules_name: "退款率分子分母口径澄清",
+						origin: "business",
+						content: "用户只问「退款率高不高/退款率多少」而未说明按金额还是按订单笔数、是否按退款申请时间还是原订单下单时间对齐时，先给出默认口径并主动确认是否需要切换。"
+					},
+					{
+						kind: "枚举场景",
+						rules_name: "退款原因枚举清单",
+						origin: "business",
+						content: "refund_reason 常见归因类别：",
+						cases: [{
+							scene: "商品自身问题",
+							values: [
+								"尺码不合适",
+								"质量问题",
+								"与描述不符"
+							]
+						}, {
+							scene: "履约与主观原因",
+							values: [
+								"物流破损",
+								"拍错多拍",
+								"不想要了"
+							]
+						}]
+					},
+					{
+						kind: "示例 SQL",
+						rules_name: "退款原因金额与笔数分布",
+						origin: "engineer",
+						content: "统计退款成功记录中各退款原因的笔数与金额排行：",
+						sql: "SELECT refund_reason, COUNT(*) AS refund_cnt, ROUND(SUM(refund_amount), 2) AS refund_total FROM refunds WHERE refund_status = '退款成功' GROUP BY refund_reason ORDER BY refund_total DESC"
+					}
+				]
+			},
+			{
+				tableId: "transactions",
+				displayName: "交易流水表",
+				columns: [
+					"txn_id",
+					"order_id",
+					"pay_method",
+					"pay_time",
+					"pay_amount",
+					"channel_fee",
+					"txn_status"
+				],
+				rows: transactions,
+				summary: "支付交易流水表（模拟支付尝试记录，含支付方式、支付金额、通道手续费与交易状态）",
+				grain: "一行 = 一次支付尝试流水（txn_id 唯一；同一 order_id 可能出现多次尝试）",
+				when_to_use: "分析支付渠道偏好、支付成功率、通道手续费成本，以及订单支付转化漏斗时使用。",
+				when_not_to_use: "同一订单可能有多条流水，不能直接 SUM(pay_amount) 当作订单成交额（会包含失败尝试金额），成交额口径请用订单主表 orders.pay_amount。",
+				keywords: [
+					"交易",
+					"支付流水",
+					"支付方式",
+					"支付成功率",
+					"手续费",
+					"支付失败"
+				],
+				rules: [
+					{
+						kind: "业务规则",
+						rules_name: "支付流水与订单成交额区分",
+						origin: "business",
+						content: "transactions 记录每次支付尝试（含支付失败记录），一笔订单可能有多条记录。汇总平台成交额请用 orders.pay_amount（限定有效订单状态），本表仅用于支付渠道行为、成功率与手续费分析。"
+					},
+					{
+						kind: "计算公式",
+						rules_name: "支付成功率公式",
+						origin: "business",
+						content: "交易笔数成功率 = txn_status = '支付成功' 的笔数 / 全部交易尝试笔数 COUNT(*)；支付成功金额 = SUM(CASE WHEN txn_status = '支付成功' THEN pay_amount ELSE 0 END)。"
+					},
+					{
+						kind: "示例 SQL",
+						rules_name: "各支付方式成功率与手续费统计",
+						origin: "engineer",
+						content: "按支付方式汇总支付尝试次数、成功次数与成功交易的手续费合计：",
+						sql: "SELECT pay_method, COUNT(*) AS attempts, SUM(CASE WHEN txn_status = '支付成功' THEN 1 ELSE 0 END) AS success_cnt, ROUND(SUM(CASE WHEN txn_status = '支付成功' THEN channel_fee ELSE 0 END), 2) AS fee_sum FROM transactions GROUP BY pay_method ORDER BY attempts DESC"
+					}
+				]
+			},
+			{
+				tableId: "logistics",
+				displayName: "物流履约表",
+				columns: [
+					"shipment_id",
+					"order_id",
+					"carrier",
+					"ship_time",
+					"dest_region",
+					"logistics_status",
+					"transit_hours",
+					"shipping_cost"
+				],
+				rows: logistics,
+				summary: "物流履约配送表（模拟发货包裹记录，含承运快递、物流状态、运输时长小时与运费成本）",
+				grain: "一行 = 一个物流包裹运单（shipment_id 唯一，对应一笔发货订单）",
+				when_to_use: "分析各快递公司承运份额、平均运输时效（小时）、区域物流表现、异常派送率与物流运费成本时使用。",
+				when_not_to_use: "待付款、已取消订单没有物流记录；计算平均运输时长必须过滤未签收（transit_hours 为空的记录），不能把空值当 0 参与平均。",
+				keywords: [
+					"物流",
+					"快递",
+					"发货",
+					"运输时效",
+					"签收",
+					"派送异常",
+					"运费成本",
+					"顺丰"
+				],
+				rules: [
+					{
+						kind: "业务规则",
+						rules_name: "运输时效只统计已签收非空值",
+						origin: "business",
+						content: "transit_hours 仅在已签收记录上有数值，运输中与派送异常记录为空字符串；计算平均运输时长或签收时效达标率时必须限定 logistics_status = '已签收'，避免把未送达包裹混入或把空值当 0。"
+					},
+					{
+						kind: "枚举场景",
+						rules_name: "物流状态枚举",
+						origin: "business",
+						content: "logistics_status 取值及含义：",
+						cases: [{
+							scene: "已完成履约",
+							values: ["已签收"]
+						}, {
+							scene: "在途或异常",
+							values: ["运输中", "派送异常"]
+						}]
+					},
+					{
+						kind: "示例 SQL",
+						rules_name: "各快递公司平均签收时效与运费对比",
+						origin: "engineer",
+						content: "对比各承运商已签收包裹的平均运输小时数、平均物流成本与包裹量：",
+						sql: "SELECT carrier, COUNT(*) AS signed_cnt, ROUND(AVG(transit_hours), 1) AS avg_hours, ROUND(AVG(shipping_cost), 2) AS avg_cost FROM logistics WHERE logistics_status = '已签收' GROUP BY carrier ORDER BY avg_hours ASC"
+					}
+				]
+			}
+		]
+	};
+}
+function buildSaasSpec() {
+	const p = makePicker(mulberry32(20261202));
+	const industries = [
+		"互联网软件",
+		"教育培训",
+		"智能制造",
+		"金融服务",
+		"医疗健康",
+		"新能源",
+		"文化传媒"
+	];
+	const nameA = [
+		"远山",
+		"青木",
+		"星火",
+		"云梯",
+		"白鹭",
+		"峰行",
+		"澄明",
+		"瀚海",
+		"微光",
+		"蓝湾"
+	];
+	const nameB = [
+		"科技",
+		"网络",
+		"智能",
+		"数字",
+		"信息",
+		"创新",
+		"云科",
+		"数据"
+	];
+	const accounts = [];
+	for (let i = 1; i <= 100; i++) {
+		const tier = p.weighted([
+			["免费版", 28],
+			["标准版", 30],
+			["专业版", 28],
+			["旗舰版", 14]
+		]);
+		const seatQuota = tier === "免费版" ? p.int(5, 20) : tier === "标准版" ? p.int(20, 80) : tier === "专业版" ? p.int(80, 300) : p.int(300, 1200);
+		accounts.push({
+			account_id: "AC" + (1e3 + i),
+			company_code: nameA[i % nameA.length] + nameB[i * 3 % nameB.length] + (i > 80 ? String(i) : ""),
+			industry: p.pick(industries),
+			size_band: p.weighted([
+				["1-50人", 30],
+				["51-200人", 32],
+				["201-500人", 22],
+				["501-1000人", 12],
+				["1000人以上", 4]
+			]),
+			plan_tier: tier,
+			region: p.weighted([
+				["华东", 34],
+				["华北", 24],
+				["华南", 24],
+				["西南", 12],
+				["海外", 6]
+			]),
+			onboard_month: "2026-" + pad(p.int(1, 11)),
+			success_owner: "CSM-0" + p.int(1, 8),
+			seat_quota: seatQuota
+		});
+	}
+	const modules = [
+		"协同文档",
+		"自动化流程",
+		"数据看板",
+		"开放接口",
+		"权限管理",
+		"智能问答"
+	];
+	const featureAdoption = [];
+	for (const m of [
+		"2026-10",
+		"2026-11",
+		"2026-12"
+	]) for (const acc of accounts) {
+		const seats = Number(acc.seat_quota);
+		const actSeats = Math.max(1, Math.min(seats, Math.round(seats * (.25 + p.int(0, 55) / 100))));
+		featureAdoption.push({
+			stat_month: m,
+			account_id: acc.account_id,
+			module_name: p.pick(modules),
+			active_seats: actSeats,
+			action_count: actSeats * p.int(15, 120),
+			ai_call_count: p.int(0, actSeats * 12),
+			storage_gb: Math.round(p.money(.5, seats * 1.8) * 10) / 10
+		});
+	}
+	const supportTickets = [];
+	const ticketCats = [
+		"账号与权限",
+		"数据导入导出",
+		"同步异常",
+		"计费疑问",
+		"功能建议",
+		"缺陷反馈"
+	];
+	for (let i = 1; i <= 200; i++) {
+		const pr = p.weighted([
+			["P0紧急", 5],
+			["P1高", 20],
+			["P2中", 45],
+			["P3低", 30]
+		]);
+		const baseMin = pr === "P0紧急" ? p.int(3, 25) : pr === "P1高" ? p.int(10, 60) : p.int(20, 240);
+		supportTickets.push({
+			ticket_id: "TK" + pad(i, 5),
+			account_id: p.pick(accounts).account_id,
+			created_at: fmtDateTime(/* @__PURE__ */ new Date("2026-10-01T00:00:00"), p.int(0, 7430400)),
+			channel: p.weighted([
+				["在线客服", 40],
+				["工单系统", 30],
+				["邮件", 18],
+				["专属服务群", 12]
+			]),
+			priority: pr,
+			category: p.pick(ticketCats),
+			first_reply_min: baseMin,
+			resolve_hours: Math.round((pr === "P0紧急" ? p.money(.5, 8) : p.money(1, 48)) * 10) / 10,
+			csat_score: p.weighted([
+				["5", 45],
+				["4", 30],
+				["3", 12],
+				["未评价", 13]
+			])
+		});
+	}
+	const releases = [];
+	for (let i = 1; i <= 48; i++) {
+		const major = i % 12 === 0;
+		releases.push({
+			release_id: "REL" + pad(i, 3),
+			version_tag: "v" + (3 + Math.floor((i - 1) / 24)) + "." + Math.floor((i - 1) / 4) % 6 + "." + (i - 1) % 4,
+			release_date: fmtDate(new Date((/* @__PURE__ */ new Date("2025-12-01")).getTime() + i * 7 * 86400 * 1e3)),
+			release_type: i % 9 === 0 ? "紧急热修复" : major ? "功能大版本" : "常规迭代",
+			feature_count: major ? p.int(8, 20) : p.int(1, 8),
+			bugfix_count: p.int(3, 25),
+			lead_time_days: Math.round(p.money(3, 28) * 10) / 10,
+			rollback_flag: i % 11 === 0 ? 1 : 0
+		});
+	}
+	const incidents = [];
+	for (let i = 1; i <= 36; i++) {
+		const sev = p.weighted([
+			["S1致命", 8],
+			["S2严重", 32],
+			["S3一般", 60]
+		]);
+		incidents.push({
+			incident_id: "IN" + pad(i, 4),
+			component: p.pick([
+				"统一登录",
+				"文件存储",
+				"实时同步",
+				"消息推送",
+				"报表引擎"
+			]),
+			severity: sev,
+			start_time: fmtDateTime(/* @__PURE__ */ new Date("2026-07-01T00:00:00"), p.int(0, 1512e4)),
+			duration_min: sev === "S1致命" ? p.int(60, 240) : sev === "S2严重" ? p.int(25, 120) : p.int(5, 45),
+			cause_type: p.pick([
+				"代码缺陷",
+				"配置变更",
+				"云资源故障",
+				"流量突增",
+				"慢查询"
+			]),
+			review_status: p.weighted([["已复盘", 78], ["待复盘", 22]])
+		});
+	}
+	return {
+		id: "builtin-saas",
+		name: "示例 · SaaS 产品运营与客户成功（模拟数据）",
+		folderName: "saas",
+		tags: [
+			"示例数据",
+			"SaaS运营",
+			"模拟"
+		],
+		overview: {
+			summary: "SaaS 软件产品运营与客户成功模拟数据集（虚构数据，含企业账户、功能使用、支持工单、版本发布、服务事故 5 张表，不含任何电商订单/SKU 数据）",
+			when_to_use: "适合练习软件行业 SaaS 运营分析：套餐层级与行业分布、功能模块渗透率与活跃度、客户成功工单响应与满意度、版本交付节奏与回滚率、服务稳定性与故障根因复盘。",
+			when_not_to_use: "全部为虚构模拟数据，仅用于功能体验与分析练习；电商零售成交额、商品毛利或物流分析请使用电商零售示例源。",
+			keywords: [
+				"示例数据",
+				"模拟数据",
+				"SaaS",
+				"产品运营",
+				"客户成功",
+				"功能渗透",
+				"工单满意度",
+				"版本发布",
+				"服务可用性"
+			]
+		},
+		rules: [
+			{
+				kind: "业务规则",
+				rules_name: "SaaS 模拟数据边界声明",
+				origin: "business",
+				content: "本数据源公司与工单数据均由固定种子算法虚构生成，不包含任何真实企业商业机密；分析结论仅用于产品运营分析演示与 SQL 练习，回答时应提示数据为模拟数据。"
+			},
+			{
+				kind: "连表规则",
+				rules_name: "五表关联键与粒度差异",
+				origin: "engineer",
+				content: "accounts.account_id 与 feature_adoption.account_id、support_tickets.account_id 关联；releases 与 incidents 是平台侧事件表（无 account_id 外键，不要强行按账户 JOIN）。feature_adoption 的粒度是「月份 + 账户 + 模块」，汇总单账户活跃席位数时若跨模块 SUM(active_seats) 会重复计算同一人，必须说明口径或用模块去重分析。"
+			},
+			{
+				kind: "计算公式",
+				rules_name: "服务可用性损失分钟估算口径",
+				origin: "business",
+				content: "平台侧月度不可用时长可基于 incidents 表按 start_time 所在月份汇总 duration_min（注意：incidents 为合成样本事件而非全量监控探针，输出时需说明是按样本事故记录统计的累计故障时长，非严格 SLA 百分比，除非用户给出月度总分钟数 43200 作为分母假设）。"
+			}
+		],
+		tables: [
+			{
+				tableId: "accounts",
+				displayName: "企业账户维度表",
+				columns: [
+					"account_id",
+					"company_code",
+					"industry",
+					"size_band",
+					"plan_tier",
+					"region",
+					"onboard_month",
+					"success_owner",
+					"seat_quota"
+				],
+				rows: accounts,
+				summary: "SaaS 企业团队账户维度表（模拟签约企业档案，含行业、团队规模带、套餐版本、区域、开通月份与席位数配额）",
+				grain: "一行 = 一个企业团队账户（account_id 唯一）",
+				when_to_use: "分析套餐层级结构、不同行业与团队规模分布、各客户成功负责人（CSM）名下客户数与席位配额，以及与功能使用或工单表关联做分层运营分析。",
+				when_not_to_use: "本表不含月度实际活跃使用数据或具体工单明细，需关联 feature_adoption 或 support_tickets 才能分析使用深度。",
+				keywords: [
+					"企业账户",
+					"套餐",
+					"行业分布",
+					"客户成功",
+					"席位配额",
+					"开通月份",
+					"CSM"
+				],
+				rules: [
+					{
+						kind: "业务规则",
+						rules_name: "套餐版本与席位数关系说明",
+						origin: "business",
+						content: "plan_tier（免费版/标准版/专业版/旗舰版）决定大致席位数配额范围；统计客户数量按 COUNT(*) 或 COUNT(DISTINCT account_id)，统计潜在席位规模用 SUM(seat_quota)，两者含义不同需在汇报中区分。"
+					},
+					{
+						kind: "连表规则",
+						rules_name: "账户维度与明细事实关联",
+						origin: "engineer",
+						content: "accounts.account_id 一对多关联 feature_adoption.account_id 与 support_tickets.account_id；按套餐统计工单数或月均使用量时建议先按 account_id + 月份/类别预聚合再 JOIN，防止一对多放大。"
+					},
+					{
+						kind: "枚举场景",
+						rules_name: "套餐与行业枚举值",
+						origin: "business",
+						content: "常用分组字段取值集合：",
+						cases: [{
+							scene: "套餐层级 plan_tier",
+							values: [
+								"免费版",
+								"标准版",
+								"专业版",
+								"旗舰版"
+							]
+						}, {
+							scene: "所属行业 industry",
+							values: [
+								"互联网软件",
+								"教育培训",
+								"智能制造",
+								"金融服务",
+								"医疗健康",
+								"新能源",
+								"文化传媒"
+							]
+						}]
+					},
+					{
+						kind: "示例 SQL",
+						rules_name: "各套餐层级账户数与席位配额汇总",
+						origin: "engineer",
+						content: "查看各套餐的客户账户数量与总席位配额：",
+						sql: "SELECT plan_tier, COUNT(*) AS account_cnt, SUM(seat_quota) AS total_seat_quota FROM accounts GROUP BY plan_tier ORDER BY total_seat_quota DESC"
+					}
+				]
+			},
+			{
+				tableId: "feature_adoption",
+				displayName: "功能使用月度表",
+				columns: [
+					"stat_month",
+					"account_id",
+					"module_name",
+					"active_seats",
+					"action_count",
+					"ai_call_count",
+					"storage_gb"
+				],
+				rows: featureAdoption,
+				summary: "产品功能模块月度使用明细表（模拟数据，按月份 × 账户 × 模块记录活跃席位、使用动作次数、AI 调用量与存储用量）",
+				grain: "一行 = 一个账户在某个月对某一个功能模块的使用汇总（stat_month + account_id + module_name）",
+				when_to_use: "分析各功能模块活跃席位规模、动作使用频次、AI 功能渗透与调用趋势、模块间月度对比（2026-10 至 2026-12）时使用。",
+				when_not_to_use: "由于同一账户在同一月份会使用多个模块，不能直接把不同模块的 active_seats 相加当作「总活跃用户数」；跨模块去重人数需要用户级明细（本表为模块粒度汇总）。",
+				keywords: [
+					"功能使用",
+					"活跃席位",
+					"模块渗透",
+					"使用频次",
+					"AI调用",
+					"存储用量",
+					"月度趋势"
+				],
+				rules: [
+					{
+						kind: "业务规则",
+						rules_name: "跨模块活跃席位不可直接相加",
+						origin: "business",
+						content: "本表粒度是「月份+账户+模块」，同一员工在同月可能使用多个模块。跨模块汇总时说明这是「模块活跃席位人次」而非去重人数；只有按单一模块跨月对比或单账户内看单模块时才直接聚合 active_seats。"
+					},
+					{
+						kind: "计算公式",
+						rules_name: "AI 功能调用渗透率参考公式",
+						origin: "business",
+						content: "AI 人均调用强度 = SUM(ai_call_count) / NULLIF(SUM(active_seats), 0)（在同一 stat_month 和 module_name 内比较，避免跨模块分母重复放大）；月度环比增长率 = (本月值 - 上月值) / 上月值。"
+					},
+					{
+						kind: "示例 SQL",
+						rules_name: "各功能模块月度活跃席位与动作趋势",
+						origin: "engineer",
+						content: "按月与功能模块汇总活跃席位数（人次口径）与操作动作总数：",
+						sql: "SELECT stat_month, module_name, SUM(active_seats) AS seat_hits, SUM(action_count) AS total_actions FROM feature_adoption WHERE stat_month >= '2026-10' GROUP BY stat_month, module_name ORDER BY stat_month ASC, seat_hits DESC"
+					}
+				]
+			},
+			{
+				tableId: "support_tickets",
+				displayName: "支持工单表",
+				columns: [
+					"ticket_id",
+					"account_id",
+					"created_at",
+					"channel",
+					"priority",
+					"category",
+					"first_reply_min",
+					"resolve_hours",
+					"csat_score"
+				],
+				rows: supportTickets,
+				summary: "客户服务支持工单表（模拟售后工单记录，含优先级、问题类别、首次响应分钟、解决耗时与满意度评分）",
+				grain: "一行 = 一张支持工单（ticket_id 唯一）",
+				when_to_use: "分析工单量趋势、P0/P1 高优工单占比、各问题类别（权限/导入导出/同步/缺陷等）分布、首次响应时长、解决时效与满意度评分时使用。",
+				when_not_to_use: "csat_score 含「未评价」文本值，不能直接对整列求平均；满意度均值需只统计数字评分记录。",
+				keywords: [
+					"工单",
+					"客户支持",
+					"响应时长",
+					"解决耗时",
+					"满意度",
+					"CSAT",
+					"优先级",
+					"售后问题"
+				],
+				rules: [
+					{
+						kind: "业务规则",
+						rules_name: "满意度评分排除「未评价」",
+						origin: "business",
+						content: "csat_score 混合了数字评分（1~5）与文本「未评价」。计算平均满意度或好评率时必须先过滤 csat_score <> '未评价'（或 CAST 为数值），并同时报告评价回收率（已评价工单数 / 总工单数）。"
+					},
+					{
+						kind: "计算公式",
+						rules_name: "高优工单占比公式",
+						origin: "business",
+						content: "高优先级工单占比 = priority IN ('P0紧急', 'P1高') 的工单数 / 全部工单数 COUNT(*)；平均首次响应分钟 = AVG(first_reply_min)。"
+					},
+					{
+						kind: "枚举场景",
+						rules_name: "优先级与工单类别枚举",
+						origin: "business",
+						content: "工单核心分类字段取值：",
+						cases: [{
+							scene: "优先级 priority",
+							values: [
+								"P0紧急",
+								"P1高",
+								"P2中",
+								"P3低"
+							]
+						}, {
+							scene: "问题类别 category",
+							values: [
+								"账号与权限",
+								"数据导入导出",
+								"同步异常",
+								"计费疑问",
+								"功能建议",
+								"缺陷反馈"
+							]
+						}]
+					},
+					{
+						kind: "示例 SQL",
+						rules_name: "各优先级工单响应与满意度表现",
+						origin: "engineer",
+						content: "按优先级统计工单量、平均首次响应分钟及已评价工单满意度均值：",
+						sql: "SELECT priority, COUNT(*) AS ticket_cnt, ROUND(AVG(first_reply_min), 1) AS avg_reply_min, ROUND(AVG(CASE WHEN csat_score <> '未评价' THEN CAST(csat_score AS REAL) END), 2) AS avg_csat FROM support_tickets GROUP BY priority ORDER BY ticket_cnt DESC"
+					}
+				]
+			},
+			{
+				tableId: "releases",
+				displayName: "版本发布表",
+				columns: [
+					"release_id",
+					"version_tag",
+					"release_date",
+					"release_type",
+					"feature_count",
+					"bugfix_count",
+					"lead_time_days",
+					"rollback_flag"
+				],
+				rows: releases,
+				summary: "产品版本发布记录表（模拟研发发版数据，含版本号、发布类型、新特性数、缺陷修复数、交付周期与回滚标记）",
+				grain: "一行 = 一次软件版本发布（release_id 唯一）",
+				when_to_use: "分析发版频率、功能大版本与热修复节奏、平均需求交付周期（lead_time_days）、缺陷修复强度与发版回滚率时使用。",
+				when_not_to_use: "本表是平台研发发版指标，与企业账户（accounts）无直接外键关联，不要按账户拆分版本发布数。",
+				keywords: [
+					"版本发布",
+					"发版频率",
+					"交付周期",
+					"回滚率",
+					"研发效能",
+					"热修复"
+				],
+				rules: [
+					{
+						kind: "计算公式",
+						rules_name: "版本回滚率公式",
+						origin: "business",
+						content: "回滚率 = SUM(rollback_flag) / COUNT(*)（rollback_flag 取值 1 表示回滚、0 表示未回滚）；平均交付周期 = AVG(lead_time_days)。"
+					},
+					{
+						kind: "业务规则",
+						rules_name: "交付周期分析排除极端热修复建议",
+						origin: "business",
+						content: "分析常规功能迭代交付效率时，建议按 release_type 分组对比（紧急热修复 lead_time_days 口径往往为补丁当天上线，与功能版本混合求均值会拉低均值）。"
+					},
+					{
+						kind: "枚举场景",
+						rules_name: "版本发布类型枚举",
+						origin: "business",
+						content: "release_type 三种发版类型：",
+						cases: [{
+							scene: "版本发布类型",
+							values: [
+								"功能大版本",
+								"常规迭代",
+								"紧急热修复"
+							]
+						}]
+					},
+					{
+						kind: "示例 SQL",
+						rules_name: "各发布类型平均交付周期与回滚次数",
+						origin: "engineer",
+						content: "按版本发布类型统计发布次数、平均交付周期与回滚次数：",
+						sql: "SELECT release_type, COUNT(*) AS release_cnt, ROUND(AVG(lead_time_days), 1) AS avg_lead_days, SUM(rollback_flag) AS rollback_cnt FROM releases WHERE release_date >= '2025-12-01' GROUP BY release_type ORDER BY release_cnt DESC"
+					}
+				]
+			},
+			{
+				tableId: "incidents",
+				displayName: "服务事故表",
+				columns: [
+					"incident_id",
+					"component",
+					"severity",
+					"start_time",
+					"duration_min",
+					"cause_type",
+					"review_status"
+				],
+				rows: incidents,
+				summary: "线上服务稳定性事故表（模拟故障事件记录，含故障组件、严重级别、持续分钟数、根因类型与复盘状态）",
+				grain: "一行 = 一次线上故障事故记录（incident_id 唯一）",
+				when_to_use: "分析各系统组件（登录/存储/同步/推送/报表）故障次数、S1/S2 严重事故分布、故障持续时长、根因归因 Top 榜与复盘完成率时使用。",
+				when_not_to_use: "记录数为抽样模拟的故障清单，不应直接外推为全公司正式 SLA 达标率（除非用户明确以给定月份总分钟数为分母估算不可用占比）。",
+				keywords: [
+					"故障",
+					"事故",
+					"稳定性",
+					"S1故障",
+					"根因分析",
+					"持续时长",
+					"复盘"
+				],
+				rules: [
+					{
+						kind: "业务规则",
+						rules_name: "事故时长聚合粒度说明",
+						origin: "business",
+						content: "统计故障影响时长时按 start_time 归属月份或组件分组 SUM(duration_min)；注意同一起事故跨组件若存在多条独立 incident_id 记录应分别按事件计数，跨月长事故如需精确分摊需额外说明简化口径。"
+					},
+					{
+						kind: "枚举场景",
+						rules_name: "事故级别与影响组件枚举",
+						origin: "business",
+						content: "severity 与 component 常用取值：",
+						cases: [{
+							scene: "严重级别 severity",
+							values: [
+								"S1致命",
+								"S2严重",
+								"S3一般"
+							]
+						}, {
+							scene: "故障组件 component",
+							values: [
+								"统一登录",
+								"文件存储",
+								"实时同步",
+								"消息推送",
+								"报表引擎"
+							]
+						}]
+					},
+					{
+						kind: "示例 SQL",
+						rules_name: "各根因类型事故次数与累计时长排行",
+						origin: "engineer",
+						content: "统计不同根因类型导致的故障次数与累计持续分钟数：",
+						sql: "SELECT cause_type, COUNT(*) AS incident_cnt, SUM(duration_min) AS total_downtime_min FROM incidents WHERE duration_min >= 10 GROUP BY cause_type ORDER BY incident_cnt DESC, total_downtime_min DESC"
+					}
+				]
+			}
+		]
+	};
+}
+function buildAllSpecs() {
+	return [buildEcommerceSpec(), buildSaasSpec()];
+}
+/** 检查预置源注册时不覆盖同名但已存在的用户自建源 */
+async function addSourceIfAbsent(store, spec, folder) {
+	if ((await store.listSources()).some((s) => s.id === spec.id)) return;
+	await store.addSource({
+		id: spec.id,
+		kind: "local",
+		name: spec.name,
+		visibility: "personal",
+		owner: "data-voice-builtin",
+		params: { rootPath: folder },
+		tags: spec.tags.slice()
+	});
+}
+/**
+* 首次初始化两个内置模拟数据源（CSV 文件夹 + 完整预置数据档案）。
+* 幂等保护：marker 文件存在时直接返回（不重新注册已删除的源、不覆盖用户改过的档案）。
+*/
+async function ensureBuiltinSamplesSeeded(store, dataDir, tenant) {
+	const baseDir = path.join(dataDir, "builtin-samples");
+	const markerPath = path.join(baseDir, "seed-v1.json");
+	if (fs.existsSync(markerPath)) return {
+		seeded: false,
+		sourceIds: Array.from(BUILTIN_SAMPLE_SOURCE_IDS)
+	};
+	const specs = buildAllSpecs();
+	fs.mkdirSync(baseDir, { recursive: true });
+	for (const spec of specs) {
+		const folder = path.join(baseDir, spec.folderName);
+		fs.mkdirSync(folder, { recursive: true });
+		for (const t of spec.tables) {
+			const fp = path.join(folder, t.tableId + ".csv");
+			if (!fs.existsSync(fp)) fs.writeFileSync(fp, toCsv(t.rows, t.columns), "utf8");
+		}
+		await addSourceIfAbsent(store, spec, folder);
+		const existSrcProf = await store.readProfile(tenant, spec.id, void 0, "local").catch(() => null);
+		if (!existSrcProf || existSrcProf.rules.length === 0) {
+			await store.approveRule(tenant, {
+				sourceId: spec.id,
+				sourceKind: "local",
+				displayName: spec.name,
+				direct: {
+					action: "update_overview",
+					overview: spec.overview,
+					rationale: "预置模拟数据源初始概述（模拟数据说明）"
+				}
+			});
+			for (const r of spec.rules) await store.approveRule(tenant, {
+				sourceId: spec.id,
+				sourceKind: "local",
+				direct: {
+					action: "add_rule",
+					kind: r.kind,
+					rules_name: r.rules_name,
+					content: r.content,
+					origin: r.origin || "business",
+					...r.sql ? { sql: r.sql } : {},
+					...r.cases ? { cases: r.cases } : {},
+					rationale: "预置模拟数据源跨表通用规则"
+				}
+			});
+		}
+		for (const t of spec.tables) {
+			const exist = await store.readProfile(tenant, spec.id, t.tableId, "local").catch(() => null);
+			await refreshTableProfile(store, tenant, spec.id, t.tableId, t.displayName).catch(() => {});
+			if (!exist || exist.rules.length === 0) {
+				await store.approveRule(tenant, {
+					sourceId: spec.id,
+					tableId: t.tableId,
+					sourceKind: "local",
+					displayName: t.displayName,
+					direct: {
+						action: "update_overview",
+						overview: {
+							summary: t.summary,
+							when_to_use: t.when_to_use,
+							when_not_to_use: t.when_not_to_use,
+							grain: t.grain,
+							keywords: t.keywords
+						},
+						rationale: "预置模拟表初始概述（模拟数据说明）"
+					}
+				});
+				for (const r of t.rules) await store.approveRule(tenant, {
+					sourceId: spec.id,
+					tableId: t.tableId,
+					sourceKind: "local",
+					direct: {
+						action: "add_rule",
+						kind: r.kind,
+						rules_name: r.rules_name,
+						content: r.content,
+						origin: r.origin || "business",
+						...r.sql ? { sql: r.sql } : {},
+						...r.cases ? { cases: r.cases } : {},
+						rationale: "预置模拟表业务规则与示例"
+					}
+				});
+			}
+		}
+	}
+	fs.writeFileSync(markerPath, JSON.stringify({
+		version: 1,
+		seededAt: (/* @__PURE__ */ new Date()).toISOString(),
+		sourceIds: specs.map((s) => s.id)
+	}, null, 2) + "\n", "utf8");
+	return {
+		seeded: true,
+		sourceIds: specs.map((s) => s.id)
+	};
 }
 // src/snapshot.ts
 async function readAllProfiles(store, tenant, sources) {
 	const out = [];
-	const wsRoot = path.join(store.dataDir, "workspaces", tenant, "sources");
-	for (const cfg of sources) {
-		let tableIds = [];
-		try {
-			tableIds = (await readdir(path.join(wsRoot, cfg.id, "tables"), { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
-		} catch {
-			continue;
-		}
-		for (const tableId of tableIds) {
-			const doc = await store.readProfile(tenant, cfg.id, tableId).catch(() => null);
-			if (!doc) continue;
-			const pv = getPreview(cfg.id, tableId);
-			out.push({
-				sourceId: cfg.id,
-				sourceName: cfg.name,
-				kind: cfg.kind,
-				visibility: cfg.visibility,
-				owner: cfg.owner,
-				tableId,
-				displayName: doc.displayName || (doc.table === tableId ? tableId : doc.table),
-				tags: doc.tags,
-				probedAt: doc.schemaSnapshot?.probedAt ?? doc.freshness ?? doc.updatedAt,
-				columns: doc.schemaSnapshot?.columns,
-				...pv && pv.length ? { previewRows: pv } : {}
-			});
-		}
+	const cfgById = new Map(sources.map((s) => [s.id, s]));
+	const profs = await store.listTableProfiles(tenant).catch(() => []);
+	for (const { tableId, profile } of profs) {
+		const cfg = cfgById.get(profile.source_id);
+		if (!cfg) continue;
+		const pv = getPreview(cfg.id, tableId);
+		out.push({
+			sourceId: cfg.id,
+			sourceName: cfg.name,
+			kind: cfg.kind,
+			visibility: cfg.visibility,
+			owner: cfg.owner,
+			tableId,
+			displayName: profile.displayName || tableId,
+			tags: profile.tags,
+			probedAt: profile.schemaSnapshot?.probedAt || profile.freshness || profile.updatedAt,
+			...profile.schemaSnapshot?.columns ? { columns: profile.schemaSnapshot.columns } : {},
+			...pv && pv.length ? { previewRows: pv } : {},
+			profile: compactProfileForSnapshot(profile)
+		});
 	}
 	return out;
 }
-function sanitizeParamsForSnapshot(params = {}) {
-	const out = {};
-	for (const [k, v] of Object.entries(params || {})) {
-		if (/^(password|passwd|pwd|client_secret|secret|token_secret)$/i.test(k)) continue;
-		out[k] = String(v);
-	}
-	return out;
+/** 快照中的 profile 去掉与表条目顶层 columns 重复的 schemaSnapshot，避免冗余嵌套膨胀。 */
+function compactProfileForSnapshot(p) {
+	const { schemaSnapshot: _omit, ...rest } = p;
+	return rest;
 }
-async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResolution = null, feishuSetup = null, probeErrors = {}, candidatePreview = null, credentials = null, probeChecks = {}) {
+async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResolution = null, feishuSetup = null, probeErrors = {}, candidatePreview = null, credentials = null, probeChecks = {}, profileNotice, discoveredTables, queryTemplate, workspaceDirBrowse, extra) {
 	const sources = await store.listSources();
 	const tables = await readAllProfiles(store, tenant, sources);
+	const srcProfMap = new Map((await store.listSourceProfiles(tenant).catch(() => [])).map((x) => [x.sourceId, x.profile]));
 	return {
 		schema: 1,
 		generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -6412,6 +10134,12 @@ async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResoluti
 		feishuSetup,
 		probeErrors,
 		probeChecks,
+		...profileNotice ? { profileNotice } : {},
+		...discoveredTables ? { discoveredTables } : {},
+		...queryTemplate ? { queryTemplate } : {},
+		...extra && extra.tagPresets ? { tagPresets: extra.tagPresets } : {},
+		...extra && extra.sourceActionNotice ? { sourceActionNotice: extra.sourceActionNotice } : {},
+		...workspaceDirBrowse !== void 0 ? { workspaceDirBrowse } : {},
 		candidatePreview,
 		credentials,
 		sources: sources.map((s) => ({
@@ -6420,12 +10148,40 @@ async function buildIndexSnapshot(store, tenant, dbCandidates = [], linkResoluti
 			kind: s.kind,
 			visibility: s.visibility,
 			owner: s.owner,
+			tags: s.tags || [],
 			params: sanitizeParamsForSnapshot(s.params),
 			createdAt: s.createdAt ?? "",
 			...s.lastProbe !== void 0 ? { lastProbe: s.lastProbe } : {},
-			...s.probeOk !== void 0 ? { probeOk: s.probeOk } : {}
+			...s.probeOk !== void 0 ? { probeOk: s.probeOk } : {},
+			profile: compactProfileForSnapshot(srcProfMap.get(s.id) || Object.assign(createDraftProfile({
+				scope: "source",
+				sourceId: s.id,
+				sourceKind: s.kind,
+				displayName: s.name
+			}), { updatedAt: s.createdAt || "" }))
 		})),
 		tables
 	};
 }
-export { DataVoiceError, DataVoiceStore, MAIN_GOOGLE_ID, assertReadOnlySql, bqAdapter, buildCandidatePreview, buildDataSourceContextText, buildIndexSnapshot, candidatePreviewKey, checkPrerequisites, clickhouseAdapter, configureCredentials, createCredentialController, createDataVoiceTools, createFeishuSetup, curlJson, demoAdapter, discoverCredentials, discoverLocalDatabases, ensureLocalPgCluster, expandDataSourceInMessages, extractByKeyPath, extractDataSourceRefs, extractFeishuFromObj, extractGoogleFromObj, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, gwsSheetAdapter, larkBaseAdapter, larkSheetAdapter, localAdapter, maskSecret, matrixToRows, matrixToSchema, mysqlAdapter, normalizeLarkValue, parseDataLink, parseDotenvText, parseCsv as parsePgCsv, pgAdapter, probeSource, probeSourceTables, querySourceData, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, resolveGoogleAuth, resolveLarkLink, resolveLinkInfo, runMysqlReadOnlyQuery, runPsql, runSourceProbeCheck, runSqliteReadOnlyQuery, sanitizeParamsForSnapshot, sanitizePreviewRows, setPreview, sqliteAdapter, toLossless, upsertGoogleCredentialByEmail };
+/** 只写数据目录 <dataDir>/index.json 单一文件（原子写、忽略 generatedAt 比对未变不重写）；workspaceRoots 参数仅为签名兼容保留，绝不写入任何工作区目录。 */
+async function writeIndexSnapshots(store, tenant, workspaceRoots = [], dbCandidates = [], linkResolution = null, feishuSetup = null, probeErrors = {}, candidatePreview = null, credentials = null, probeChecks = {}, profileNotice, discoveredTables, queryTemplate, workspaceDirBrowse, extra) {
+	const snap = await buildIndexSnapshot(store, tenant, dbCandidates, linkResolution, feishuSetup, probeErrors, candidatePreview, credentials, probeChecks, profileNotice, discoveredTables, queryTemplate, workspaceDirBrowse, extra);
+	const target = path.join(store.dataDir, "index.json");
+	try {
+		await mkdir(path.dirname(target), { recursive: true });
+		const existing = await readFile(target, "utf8").catch(() => "");
+		if (existing) try {
+			const prevGen = String(JSON.parse(existing)?.generatedAt || "");
+			if (prevGen) {
+				snap.generatedAt = prevGen;
+				if (JSON.stringify(snap) + "\n" === existing) return;
+				snap.generatedAt = (/* @__PURE__ */ new Date()).toISOString();
+			}
+		} catch {}
+		const body = JSON.stringify(snap) + "\n";
+		const tmp = target + "." + process.pid + "." + Math.random().toString(16).slice(2, 8) + ".tmp";
+		await writeFile(tmp, body, "utf8");
+		await rename(tmp, target);
+	} catch {}
+}
+export { DATA_PROFILE_SKILLS, DataVoiceError, DataVoiceStore, MAIN_GOOGLE_ID, OPTIONAL_DEPS, RULES_ARCHIVE_SKILL, SUGGESTED_RULE_KINDS, TABLE_MATCHING_SKILL, TraceTracker, approveProfileChange, assertReadOnlySql, buildCandidatePreview, buildCandidateTableSample, buildDataSourceContextText, buildIndexSnapshot, buildOptionalInstallArgs, buildOverviewCatalog, buildProposal, candidatePreviewKey, checkPrerequisites, cleanOverview, cleanRulePayload, cleanTags, cleanToolOutput, configureCredentials, configureOptionalDeps, createCredentialController, createDataVoiceTools, createDraftProfile, discoverCredentials, discoverLocalDatabases, ensureBuiltinSamplesSeeded, evaluateBacktrackAtTurnEnd, expandDataSourceInMessages, extractByKeyPath, extractDataSourceRefs, extractFeishuFromObj, extractGoogleFromObj, getAdapter, getGoogleAccessToken, getHiddenCredDir, getPreview, gwsSheetAdapter, installOptionalDep, isNativeSqlKind, larkBaseAdapter, larkSheetAdapter, loadOptionalAsync, loadOptionalSync, maskSecret, matrixToRows, matrixToSchema, normalizeLarkValue, normalizeLoadedProfile, normalizeRuleKind, optionalDepMeta, optionalDepsDir, parseDataLink, parseDotenvText, parseCsv as parsePgCsv, parseTextIntoProfileProposals, probeSource, probeSourceTables, qualifyBareTablesInSql, querySourceData, readShellEnv, refreshSourceTables, refreshTableProfile, registerDataVoiceTools, rejectProfileChange, removeRuleEntry, resolveCanonicalTableIds, resolveGoogleAuth, resolveLarkLink, resolveLinkInfo, ruleTargetDescription, runSourceProbeCheck, sanitizeParamsForSnapshot, sanitizePreviewRows, setPreview, toLossless, upsertGoogleCredentialByEmail, withSchemaSnapshot, wrapSqlWithLimit, writeIndexSnapshots };

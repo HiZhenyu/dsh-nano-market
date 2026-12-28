@@ -1,87 +1,141 @@
 # DataVoice 数说
 
-> 把数据背后的内容说出来 —— DeepSeek Harness (DSH) 数据源接入与只读分析工作台。
+> 把数据背后的内容说出来 —— DeepSeek Harness (DSH) 数据接入与数据档案（Data Profile）驱动分析工作台。
 
-在 DSH 中连接本地文件、数据库与在线表格：侧边栏管理数据源与凭据，输入框用 `@` 引用数据源，发送消息时插件自动把该源的真实表结构与样本数据附进模型上下文，模型按需使用只读 SQL 工具精确统计、跨源关联，就地给出分析结论。
+- **Data-Source（数据源接入）**：在侧边栏接入本地文件、数据库、在线表格与数据仓库，统一配置凭据与测试连接。
+- **数据档案（Data Profile）**：挂在数据源（数据源档案）与表（数据档案 / Table Profile）上的业务说明与使用规则。AI 据此选对数据源/表、遵守口径与业务规范取数。
+- **Data-Analyze（分析）与 Data-Report（呈现）**：取数、探查、清洗、分析与汇报在对话中由 AI 结合数说工具完成。
 
-## 安装
+## 安装与要求
 
-包名与当前固定版本：`@oh-summy/data-voice@0.2.0`（遵循市场精确版本安装规范，不使用 latest 浮动版本）。
+当前版本：`@oh-summy/data-voice@0.3.0`（请使用精确版本安装，不使用 latest 浮动版本）。
 
-- **方式一：DSH CLI 安装（npm 精确版本）**
+- **CLI 安装**：
   ```bash
-  dsh plugin --profile web add @oh-summy/data-voice@0.2.0
+  dsh plugin --profile web add @oh-summy/data-voice@0.3.0
   ```
-- **方式二：DSH 市场（Discover）安装**
-  打开 DSH「插件 → Discover（发现）」，在默认的 oh-summy's DSH Nano Market（https://oh-summy.github.io/dsh-nano-market/index.json）中搜索 data-voice 或「数说」，选择 `0.2.0` 安装。
+- **市场（Discover）安装**：在 DSH「插件 → Discover」的默认市场 oh-summy's DSH Nano Market 中搜索「数说」或 `data-voice` 安装对应版本。
 
-要求：Node.js ≥ 24，DSH ≥ 0.2.1-rc.4（或 ≥ 0.2.2-0）。
+运行要求：Node.js `>=24`，DSH `>=0.2.1-rc.4 || >=0.2.2-0`。
 
-## 支持的数据源（v0.2.0 已实现）
+## 支持的数据源（10 类 kind）
 
-| 分类 | 类型（kind） | 数据格式 / 范围 | 取数与依赖方式 | 凭据方式 |
+| 分类 | kind | 数据格式 / 范围 | 取数方式 | 凭据方式 |
 |---|---|---|---|---|
-| 内置示例 | `demo` | 包内 3 张示例 CSV（订单/客户/退款） | 纯 Node 读取，零外部依赖，开箱即用 | 无需凭据 |
-| 本地文件/文件夹 | `local` | CSV、TSV、JSON、JSONL、Excel（.xlsx/.xls）、Parquet（.parquet） | SheetJS（xlsx）与 hyparquet 纯 JS 解析；TXT/MD 等非结构化文本不建表 | 无需凭据（填路径或选目录） |
-| SQLite | `sqlite` | 本地 .db / .sqlite / .sqlite3 文件 | 内置 node:sqlite 只读模式打开 | 无需凭据 |
-| PostgreSQL | `pg` | 任意可达 PG 实例 | 优先本机 psql；无 psql 时回退自带 scripts/pg-cli.py（需 Python + psycopg2） | 账号密码表单（写入宿主配置，界面/快照脱敏） |
-| MySQL / MariaDB | `mysql` | 任意可达 MySQL/MariaDB 实例 | mysql2 驱动直连（Node 原生，无外部 CLI 依赖） | 账号密码表单（同上脱敏） |
-| ClickHouse | `clickhouse` | 任意可达 ClickHouse HTTP 端口（默认 8123） | HTTP 接口只读查询，无额外依赖 | 账号密码表单（同上脱敏） |
-| BigQuery | `bq` | GCP 项目下的 dataset.table | 支持 bq CLI 或 REST API 直连双通道 | 统一 Google OAuth 授权（浏览器回环或扫码）、服务账号 JSON、或 gcloud auth login（token 留在 gcloud ADC，插件不复制） |
-| 飞书电子表格 | `lark-sheet` | 飞书 Sheets 链接 | lark-cli 优先，内置凭据中心直连兜底 | 飞书开放平台应用 App ID / App Secret + 用户授权 |
-| 飞书多维表格 | `lark-base` | 飞书 Base（含 wiki 链接解析） | lark-cli / 飞书开放平台 OpenAPI | 同上 |
-| Google 表格 | `gws-sheet` | Google Sheets 链接 | Google Sheets API 直连或 gws CLI | 统一 Google OAuth 主凭据（一次授权 Sheets + BigQuery scope 自动合并） |
+| 内置示例 | `demo` | 包内示例表（订单/客户/退款） | 纯 Node 读取 | 无需凭据 |
+| 本地文件/文件夹 | `local` | CSV、TSV、JSON、JSONL、Excel（xlsx/xls）、Parquet | CSV 系零依赖直读；Excel（`xlsx`）与 Parquet（`hyparquet`）为按需安装组件（首次用到提示安装） | 无需凭据 |
+| SQLite | `sqlite` | 本地 .db / .sqlite 文件 | 内置 `node:sqlite` 只读打开（原生 SQL 下推） | 无需凭据 |
+| PostgreSQL | `pg` | 可达 PG 实例 | psql 或随包 `scripts/pg-cli.py`（原生 SQL 下推） | 账号密码表单（快照脱敏） |
+| MySQL / MariaDB | `mysql` | 可达 MySQL/MariaDB 实例 | mysql2 驱动直连（原生 SQL 下推） | 账号密码表单（快照脱敏） |
+| ClickHouse | `clickhouse` | 可达 ClickHouse HTTP 端口 | HTTP 查询（样本入内存 SQLite 计算） | 账号密码表单（快照脱敏） |
+| BigQuery | `bq` | GCP 项目 dataset.table | bq CLI 或 REST API（样本入内存 SQLite 计算） | 统一 Google OAuth、服务账号 JSON 或 gcloud ADC |
+| 飞书多维表格 / 电子表格 | `lark-base` / `lark-sheet` | 飞书 Base / 表格 / wiki 链接 | lark-cli 或内置凭据直连 | 飞书 App ID/Secret + 授权 |
+| Google 表格 | `gws-sheet` | Google Sheets 链接 | Sheets API 或 gws CLI | 统一 Google OAuth 主凭据 |
 
-**依赖按需装配（设计 `8）**：适配器声明 prerequisites，面板测试连接时只检查当前源需要的 CLI（如 lark-cli）；缺失时给出安装引导与官方文档链接，**绝不静默安装全局工具**。飞书/Google 源同时具备内置 OAuth / 凭据中心直连通道，CLI 是可选加速而非强制前置。
+依赖按需检查，绝不静默安装外部 CLI。原生全量 SQL 下推覆盖 `sqlite` / `pg` / `mysql` / `bq`（BigQuery REST + bq CLI 兜底）/ `clickhouse`，返回 `scope: 'full'` 全表精确结果；仅非 SQL 源（飞书/Google 表格、CSV/Excel 等）按样本/行数上限载入内存 SQLite 做跨表关联并明确标注 `scope: 'sample'` 与样本口径警告（详见 [DESIGN.md](DESIGN.md) 工具契约）。
 
-## 使用方式
+## 开箱即用的预置模拟数据源
 
-1. **添加数据源**：打开左侧边栏「数据源」面板 → 点「＋ 添加数据源」，分「本地」「数据库」「在线链接」三类向导填写 → 点「预览」可先看真实表与前几行样本（不落库）→ 确认保存（自动探查表结构）。
-2. **状态灯与测试连接**：源列表圆点显示连接健康状态（绿=正常，红=最近连接报错）；详情页「测试连接」按钮即时重测连通性并列出依赖检查结果，「↻ 刷新表」重新拉取表清单与 schema，单表也有独立「刷新 schema」入口。schema 漂移本地不做自动监听，以源为准。
-3. **归属与标签**：添加时可选「个人 / 公共」归属与业务标签（订单/客户/财务等，也可自定义新增），支持按归属、类型、标签多维筛选。
-4. **`@` 引用提问（推荐）**：在对话输入框输入 `@`，从候选 dock 选择数据源或具体表（下钻查看），再输入问题发送。插件通过宿主原生 `agent/pre-step` 钩子，在模型开始本轮推理前自动预读引用源/表的字段与真实样本，以 `<referenced-data-sources>` 上下文消息注入：
-   - 样本内的直接问答无需再调工具、也不会瞎猜字段；
-   - 需要全表精确统计、复杂 JOIN 或特定条件过滤时，模型会自动调用只读工具 `datavoice_query` 拉取精确结果。
-5. **凭据设置**：面板「凭据与授权」页集中管理 Google、飞书、BigQuery 等授权状态，支持一键浏览器 OAuth、扫码/复制链接、导入 JSON 凭据文件，以及多 Google 账号切换（按邮箱区分，同一邮箱重复授权自动合并权限 scope、不生成冗余文件）。
+插件首次启动时，会自动生成并注册两个**零外部依赖**（纯本地 CSV 文件夹，不需要数据库或网络凭据）的预置数据源，并预先写好已生效的数据档案与规则，安装后立刻可以在数据源列表里切换体验：
 
-## 数据目录与凭据安全
+| 预置源 | 存储与类型 | 包含的表（全部为固定种子虚构数据） | 主题定位 |
+|---|---|---|---|
+| **示例 · 电商零售全链路（模拟数据）**（id: `builtin-ecommerce`） | `local` CSV 文件夹：`<dataDir>/builtin-samples/ecommerce/` | `orders`（300 行）、`customers`（120）、`sku_products`（80）、`refunds`（70）、`transactions`（260）、`logistics`（240） | 电商经营（渠道/大促 GMV、会员复购、SKU 毛利、退款、支付与物流时效） |
+| **示例 · SaaS 产品运营与客户成功（模拟数据）**（id: `builtin-saas`） | `local` CSV 文件夹：`<dataDir>/builtin-samples/saas/` | `accounts`（100 行）、`feature_adoption`（300）、`support_tickets`（200）、`releases`（48）、`incidents`（36） | 软件产品运营（套餐与行业、模块活跃与 AI 使用、工单响应与满意度、发版与故障根因） |
 
-默认数据目录为 `~/.datavoice`（可在插件配置 `dataDir` 中修改）：
+- 两个预置源业务域完全不同、**表名零交集**，均预写了源级概述/跨表规则与各表已生效概述、粒度、关键词及多条规则（含可直接执行的示例 SQL）。
+- 初始化由一次性标记文件 `<dataDir>/builtin-samples/seed-v1.json` 保护：**用户之后手动删除某个预置源或修改其规则/概述，插件重启绝不会强行加回或覆盖**。
 
-- **源注册表**：单一事实源为宿主插件配置的 `sources` 字段（经 `ctx.configEditor.edit` 原子写回 profile patch；无 configEditor 环境下才回退 sources.json）。
-- **表档案缓存**：`~/.datavoice/workspaces/<tenant>/sources/<sourceId>/tables/<tableId>/profile.md`（YAML 头存 schema 快照、探查时间、标签与 rules 预留字段 + Markdown 正文）。档案只是给模型看的上下文缓存，**真实取数永远以源库为准**；刷新 schema 不会抹掉档案正文里已写入的笔记。
-- **凭据存储**：位于 `~/.datavoice/credentials/`（目录权限 `0700`），各凭据 JSON 文件权限 `0600`。数据库密码保存在宿主配置中，写入 `index.json` 快照前由 `sanitizeParamsForSnapshot` 统一脱敏（剔除 password/secret/token 等敏感键）；凭据快照也只发布掩码（如 `clilon…CDEF`），绝不外泄明文。
-- **只读安全红线**：SQL 工具强制只读校验（拒绝 INSERT/UPDATE/DELETE/DDL/PRAGMA/ATTACH、多语句分号逃逸、注释隐藏语句及 `SELECT ... INTO` 写表/文件导出函数），SQLite 以只读模式打开，PG/MySQL 会话强制只读或单语句只读拦截。
+## 快速开始
 
-## 暴露给 agent 的工具（共 7 个）
+1. **选数据源**：可以直接点上方两个预置模拟数据源开始体验；要接自己的数据时点侧边栏「数据源」→「+ 添加数据源」进入四方式并列添加页（本地文件 / 数据库 / 在线表格 / BigQuery），选择或填写后自动预览，点「保存数据源」；之后可点左上角「← 返回数据源」回列表。
+2. **同步表信息**：进入数据源，左侧列出「数据源档案」置顶项与各表行（绿点 `已同步` / 灰色 `未同步`）。点击已同步表只查看不重复同步；点击未同步表时自动同步这一张表。源内未添加的表用表列表顶部的「+ 拉取更多表」（本地文件夹源叫「+ 拉取更多文件」）拉取。
+3. **编写数据档案与规则**：在右侧「数据档案」（或「数据源档案」）里维护概述与规则：
+   - 顶部「让 AI 帮你写档案」粘贴资料/要求点「AI 解析」，结果进入「待确认提案」；
+   - 概述卡片可「手动微调 / 手动填写」直接保存生效，或点「✦ 让 AI 优化 / ✦ AI 生成概述」粘贴一段说明后由 AI 总结（只改概述，结果同样先进入「待确认提案」，批准后覆盖生效）；
+   - 「+ 新增规则」与规则行「编辑 / 删除」直接维护正式规则（删除有二次确认气泡）。
+4. **开始查数**：
+   - 在输入框 `@` 选择数据源/表（或直接手打 `@源ID.表名`），发送后插件自动把正式档案规则与精简样本注入上下文；
+   - 或点「数据源档案」标题右侧、或表详情里的「**查询数据**」，在弹窗里选工作区与对话（新建或已有对话）、输入问题后点唯一主按钮「开始提问（新建对话） / 在此对话中继续提问」。
 
-| 工具 | 作用 |
+## 核心概念速览
+
+### 1. 数据源档案 vs 数据档案：各放什么
+
+| 层级 | 职责 | 内容 |
+|---|---|---|
+| **数据源档案**（源级，`scope: 'source'`） | 整个库/数据源的定位与跨表通用规范 | 一句话说明、适用/不适用场景、检索关键词、源级通用规则；**不含数据粒度**（后端硬约束）；多表源额外提供自动同步的「库内各表用途导航」 |
+| **数据档案**（表级，`scope: 'table'`） | 单张表的业务含义与口径 | 一句话说明、数据粒度 `grain`（一行代表什么）、适用/不适用场景、检索关键词、表级规则（含可选 `sql` / `cases`）与字段快照 |
+
+- **单表数据源（源内仅 1 张已添加表）**：源档案自动**共用唯一那张表的数据档案**，无需维护两份；源级历史规则保留在「源级补充说明」中并同时生效。
+- **多表数据源**：源档案下方自动汇总各表的一句话用途（实时读取各表概述，不重复存第二份），点表名可直达该表档案。
+
+### 2. 规则：统一列表 + 自由类型 `kind`
+
+- 规则统一存储为数组，不再分固定桶。每条规则包含编号 `rules_id`、名称 `rules_name`、类型标签 `kind`、正文 `content` 等。
+- `kind` 可自定义任意名称（默认「业务规则」），推荐类型为：**业务规则、计算公式、枚举场景、反问规则、连表规则、示例 SQL**。
+- 来源字段 `origin`（`engineer` / `business`）保留在数据与工具参数里，界面不单独显示来源标签。
+
+### 3. 生效模型：已批准规则 vs 待确认提案
+
+- 只有已批准的概述与正式规则才会被 AI 执行；「待确认提案」里的内容批准前不生效。
+- AI 提案（含工具提案、面板「AI 解析 / AI 总结成概述」、找表回溯提案）一律先进入 `pending`「待确认提案」，用户在侧边栏点「批准写入」「一键全部批准」或「驳回」；对话中用户明确同意后 AI 也可调用审批工具直接入库。
+- 批准时才按 `max(rules_id)+1` 现场分配编号，驳回不占号；同名规则批准时更新原内容并保留编号。
+
+### 4. 两个原生 Skill 与渐进式找表
+
+插件注册两个原生 Skill（由宿主技能系统加载）：
+
+- **`datavoice-table-matching`**（找表与规则执行）：用户已指定表/源时直接遵守预读注入的规则（不重复读档案）；未指定表时提炼核心关键词，检索 Top 候选概述 → 一次批量读取 2~3 张候选表完整规则对比 → 必要时一次批量样本验证 → 命中「反问规则」先向用户提问确认再取数。
+- **`datavoice-rules-archive`**（规范沉淀与回溯自进化）：三分类写入过滤（`must_write` / `not_allowed` / `not_now`）、规则与概述归口，以及**克制触发**的回溯自进化——只在「高成本探索才找到表」「因概述写窄/误排除而错失表后绕路找回」或「用户在对话中补充/纠正了档案外的新信息」时才触发；绝不每次用表都回溯。
+
+回溯自进化默认**不挂后台模型钩子、绝不额外消耗模型额度、绝不改动无关对话上下文**（对话内由 `datavoice-rules-archive` Skill 识别到上述场景后向你建议，你同意后才写进档案/待确认提案）。插件也提供了一个可选的后台增强开关 `backtrackAutoJudge`（默认 `false`）：只有显式设为 `true` 时，才会在回合结束后于后台做代码轨迹门禁与轻量模型裁判，通过后也只把补全建议放进「待确认提案」，绝不自动写入正式档案。
+
+## 侧边栏面板功能一览
+
+- **分组与搜索**：左侧可按「标签」（默认）、「类型」、「归属」分组筛选，支持搜索源/标签/表名；源列表与表列表各自带搜索框。
+- **三栏与拖拽调宽**：分类筛选 / 源列表 / 表列表三栏之间的分隔条支持拖拽调宽（双击恢复默认宽度）；窗口较窄时隐藏分类栏。
+- **表管理**：已同步表点击零重复同步；表行悬停「移除」需二次确认（点空白处取消，移除后不再自动加回）；「+ 拉取更多表」浮层支持按表名直接拉取或扫描源内表勾选，浮层不顶推现有表且点击外部自动关闭。源列表「移除」同样二次确认且移除源只注销配置、保留磁盘档案目录。
+- **统一设置弹窗**：右上角「设置」一个入口内含「凭据设置」与「提问模板」两个 Tab。提问模板可自定义字段名（默认背景/目标/要求/输出）、顺序、预制模板按钮与各字段模板内容（支持 `{table}` / `{source}` 占位符），持久化保存；查询弹窗右上角「自定义字段/模板」也直达此处。
+- **查询弹窗（`QuerySessionModal`）**：默认大纯文本输入框，点上方预制模板按钮（默认数据概况与质量 / 指标维度拆解 / 异常口径核查）自动填入模板文本后可自由修改；也可切到「字段模板」逐行编辑（支持增删行、输出格式快捷标签，留空或删除的行不写进提示词），实时预览最终提示词。上方展示动态最近工作区，支持「选择文件夹新建工作区」浏览本地目录添加，左右两栏分别选择工作区与历史对话（严格单选，自动拉取真实会话标题并过滤空会话）。
+
+## AI 工具概览（10 个）
+
+所有工具均为只读数据查询或受控档案/注册表写入，参数 `additionalProperties: false`。**完整参数、默认值、上限与返回结构见 [DESIGN.md](DESIGN.md) 第 4 节（唯一技术事实源）。**
+
+| 工具 | 用途一句话 |
 |---|---|
-| `datavoice_query` | 按需只读取数：SQL 源原生 SQL 下推（全量精确、不被采样行数截断）；非 SQL 源（本地 CSV/Excel、飞书、Sheets 等）加载到隔离的临时内存 SQLite 计算跨表 JOIN。统一返回 `{ results: [{ label, columns, rows, rowCount, scope, error? }] }`，支持 `queries` 批量提交多条 SELECT。 |
-| `datavoice_list_sources` | 列出已登记数据源（id、名称、类型、归属、标签、连接状态） |
-| `datavoice_list_tables` | 列出指定源的表清单（无档案表自动懒建档，最多返回 200 张） |
-| `datavoice_read_profile` | 读取一张表的完整档案（schema 快照、探查时间、标签、备注正文） |
-| `datavoice_refresh_schema` | 手动重新探查指定源或单表的 schema 并更新档案 |
-| `datavoice_add_source` | 先执行测试连接探针，**连接通过才保存**（失败返回 `probe-failed` 且不写入注册表） |
-| `datavoice_remove_source` | 移除数据源登记（幂等） |
+| `datavoice_query` | 只读查数：样本拉取、原生 SQL 下推（sqlite/pg/mysql/bq/clickhouse）或非 SQL 源内存 SQLite 批量 SQL |
+| `datavoice_list_sources` | 列出全部已登记数据源（含连接参数脱敏信息与标签） |
+| `datavoice_list_tables` | 列出指定数据源下的表（懒建档，最多前 200 张） |
+| `datavoice_profile_overviews` | 按关键词打分召回 Top 候选表的轻量概述（支持 `limit`、`sourceId` 与 `zeroKeywordHit` 标记） |
+| `datavoice_read_profile` | 读取单表、批量多张（`tableIds`）或源级数据档案（附带源级规则；单表源自动附带唯一表档案） |
+| `datavoice_rule_propose` | 按三分类判断提交概述或规则提案到「待确认提案」（`must_write` 才入库待审） |
+| `datavoice_rule_review` | 查询/批准/批量批准/驳回待审提案，或在用户同意后直接写入概述、规则与删除规则 |
+| `datavoice_refresh_schema` | 重新探查指定表字段快照与样本，不覆盖已批准的规则与概述 |
+| `datavoice_add_source` | 测试连接通过后登记数据源（支持 `tags` 标签写入） |
+| `datavoice_remove_source` | 从注册表注销数据源（保留磁盘上已生成的档案目录） |
 
-## 范围边界与未来规划
+## 按需安装的可选组件与第三方库说明
 
-**一期（数据源接入层，issue #74）**聚焦「把数据源可靠接进来 + @ 引用上下文正确 + 只读取数」，**不包含**权限审批管控、多租户隔离切换（`activeTenant` 恒为 default）、定时数据同步/数据仓库落地、持久化数据看板。
+- **核心原则（必要时才安装）**：插件默认 dependencies 只有宿主已内置的 `@deepseek-ai/cosmokit` 与 `@deepseek-ai/schemastery`（合计约 0.2 MB）。`xlsx`（Excel 解析，约 7 MB）、`mysql2`（MySQL 连接器，约 2 MB）、`hyparquet`（Parquet 解析，约 0.3 MB）**一律不随生产包装入**（仅声明在 `devDependencies` 中供 CI 与开发者跑离线测试，`npm install @oh-summy/data-voice` 不会安装 `devDependencies`），绝不静默后台下载安装。
+- **首次用到时提示安装**：只有当你真的导入 `.xlsx` / `.xls` 文件、连接 MySQL、或导入 `.parquet` 文件而本机尚未安装对应组件时，面板预览/探表提示区才会出现「首次使用该功能需要安装…」提示卡与「一键安装」按钮（也可以按提示在终端手动执行安装）。点按钮确认后，组件安装到数说独立目录 `<dataDir>/optional-deps`（默认 `~/.datavoice/optional-deps`），安装参数带 `--ignore-scripts` 禁执行第三方安装脚本，不改动插件包目录或宿主依赖树，装完无需重启自动重试读取。
 
-后续阶段规划已拆分为独立跟踪 issue：
+- **默认绝不后台启动本地 PG**：插件配置 `autoStartLocalPg` 默认为 `false`，安装或重启插件只做只读的本地数据库文件扫描，**不会自动执行 `initdb` 或启动常驻 PostgreSQL 进程**。
+- **显式触发的托管演示实例**：仅当用户在面板手动点击「扫描本地数据库」（或显式将 `autoStartLocalPg` 设为 `true`）且本机存在 `initdb`/`pg_ctl` 二进制时，插件才可能在 `<dataDir>/pgdata`（默认 `~/.datavoice/pgdata`）初始化演示实例（仅监听 `127.0.0.1`，端口优先 `5432`、被占用则用 `55432`）并灌入 `sales_dw`/`crm_prod` 演示库。如需停止可执行 `pg_ctl -D ~/.datavoice/pgdata stop`。
+- **`xlsx` 组件的 CVE 披露**：仅当用户按需安装 Excel 支持时才会拉取 `xlsx@0.18.5`。npm registry 上的 SheetJS 冻结在 `0.18.5`（官方安全修复版 `0.19.3+` / `0.20.2+` 仅通过 `cdn.sheetjs.com` 分发而不在 npm 发布），因此 `npm audit` 会提示 CVE-2023-30533（原型污染）与 CVE-2024-22363（ReDoS）。本插件仅用其**解析用户在本机主动选择的 Excel 文件**（非网络远程暴露面）；请勿用「导入本地 Excel」打开来源不明的高风险文件。不使用 Excel 的用户完全不会安装它。
 
-- **二期 · 自进化知识库与表档案规则审批（[#76](https://github.com/oh-summy/dsh-nano-market/issues/76)）**：`datavoice_propose_rule` / `datavoice_review_rules` 提案与审批状态机（pending → approved/rejected），五类业务规则（字段枚举含义、Join 规范、术语口径、使用条件、踩坑提示）审批后才合入正式档案，避免模型把未确认猜测写进公共知识。
-- **三期 · 装配式工作流与技能编排（[#77](https://github.com/oh-summy/dsh-nano-market/issues/77)）**：以 `assembly.json` 声明「选源→取数→清洗→分析→汇报」各环节启用的技能组合（三档预置 + 自定义），提供 `datavoice_workflow_hint` 运行时引导工具与面板装配视图。
-- **四期 · 分析输出层（[#78](https://github.com/oh-summy/dsh-nano-market/issues/78)）**：分析报告标准化模板、飞书消息卡片/云文档导出、内嵌数据的交互式 HTML 看板导出，以及外部 BI（如 Looker Studio）对接调研。
+## 数据与凭据安全
 
-一期总排期与验收对照见 [issue #74](https://github.com/oh-summy/dsh-nano-market/issues/74)。
+- **只读 SQL 强制校验**：所有 SQL 经只读词法校验，拒绝写操作、DDL 与多语句注入；非 `sqlite`/`pg`/`mysql` 源在隔离内存 SQLite 中执行样本计算。
+- **存储位置**：档案以纯 JSON 原子写入 `~/.datavoice/`（可通过配置 `dataDir` 修改）：源级 `workspaces/<tenant>/sources/<sourceId>/source-profile.json`，表级 `.../tables/<tableId>/profile.json`。AI 不直接读写磁盘文件，只能通过工具或受控面板指令传参，由后端在全局串行写锁内校验落盘。
+- **展示快照**：`index.json` 仅作为客户端侧边栏的展示快照（只写数据目录 `dataDir/index.json` 单一文件，绝不写入用户工作区目录），不维护任何独立的概述/规则聚合索引数据库。
+- **快照脱敏**：`index.json` 与前端快照中的连接参数会做密码脱敏；凭据统一走宿主凭据体系或本机凭据存储。
 
-## 文档与许可致谢
+## 路线图
 
-- [DESIGN.md](./DESIGN.md) — 架构与实现细节（模块分层、DataAdapter 契约、凭据解析链、SQL 下推与只读安全、生命周期）
-- 本插件以 MIT 许可开源。运行时第三方依赖（均为宽松开源许可）：
-  - `xlsx`（SheetJS Community Edition，Apache-2.0）：本地 Excel .xlsx/.xls 解析
-  - `mysql2`（MIT）：MySQL/MariaDB 直连驱动
-  - `hyparquet`（MIT，零第三方传递依赖）：本地 Parquet 纯 JS 读取（内置 snappy 解压）
-  - `@deepseek-ai/schemastery`、`@deepseek-ai/cosmokit`（MIT）：DSH 配置 schema 校验与 volatile 配置解包
+数据档案核心模型、统一规则与自定义类型、双通道审批、渐进式找表、@ 预读规则注入、AI 概述优化与回溯自进化均已交付（v0.3.0）。后续演进方向：数据档案版本对比与回滚、团队级共享审批协作流、跨源语义层指标目录。
+
+## 许可
+
+MIT。详细设计、存储契约、工具参数、Hook 机制与兼容说明见 [DESIGN.md](DESIGN.md)。

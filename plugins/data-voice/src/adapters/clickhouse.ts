@@ -2,7 +2,7 @@
 // 只读安全：URL readonly=1 服务端拒绝一切写操作；反引号标识符转义；密码走 X-ClickHouse-Key 头且不入快照。
 import type { ColumnSchema, SourceConfig, TableRef } from '../types.js';
 import { DataVoiceError } from '../types.js';
-import { mapColumnType } from '../sql-util.js';
+import { mapColumnType, assertReadOnlySql, wrapSqlWithLimit } from '../sql-util.js';
 import type { DataAdapter } from './contract.js';
 
 const MAX_ROWS = 2000;
@@ -59,6 +59,22 @@ function resolveChTable(cfg: SourceConfig, tableId: string): { db: string; tbl: 
   qIdent(db);
   qIdent(tbl);
   return { db, tbl };
+}
+
+/** ClickHouse 原生只读 SQL 下推：URL readonly=1 由服务端强制拒绝一切写操作，全量精确执行 */
+export async function runClickhouseReadOnlyQuery(cfg: SourceConfig, sql: string, limit: number): Promise<Array<Record<string, unknown>>> {
+  const clean = assertReadOnlySql(sql, "clickhouse");
+  const maxRows = Math.max(1, Math.min(2000, Math.trunc(limit) || 50));
+  const wrapped = wrapSqlWithLimit(clean, maxRows, "clickhouse");
+  const rows = await chQuery(cfg, wrapped, maxRows);
+  return rows.slice(0, maxRows).map((r) => {
+    const o: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(r || {})) {
+      if (typeof v === "string" && /^-?(0|[1-9]\d{0,14})$/.test(v)) o[k] = Number(v);
+      else o[k] = v === undefined ? null : v;
+    }
+    return o;
+  });
 }
 
 export const clickhouseAdapter: DataAdapter = {

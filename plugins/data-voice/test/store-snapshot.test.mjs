@@ -1,10 +1,10 @@
 // 存储层、快照脱敏与候选预览测试（合并原 store、snapshot-secret、preview-cache、source-preview 测试）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { DataVoiceStore, DataVoiceError, buildIndexSnapshot, sanitizeParamsForSnapshot, sanitizePreviewRows, setPreview, getPreview, buildCandidatePreview, candidatePreviewKey } from "../lib/internal.mjs";
-import { useTempDir, srcConfig, PROFILE_BASE } from "./helpers.mjs";
+import { useTempDir, srcConfig } from "./helpers.mjs";
 
 test("store 注册表：CRUD、持久化 sources.json、dup-id 与路径逃逸拒绝、remove 幂等", async (t) => {
   const d = useTempDir(t);
@@ -31,27 +31,29 @@ test("store 原子 updateSources：并发多次修改不互相覆盖（串行链
   assert.equal((await s.listSources()).length, 10, "并发 addSource 不得互相覆盖丢失条目");
 });
 
-test("store 档案：完整往返、displayName 保留、重探写盘保留原有正文、中文 tableId 与路径白名单", async (t) => {
+const TEST_SCHEMA = { columns: [{ name: "id", type: "int", nullable: false, sample: "1" }], probedAt: "2026-12-25T12:00:00.000Z" };
+
+test("store 数据档案（纯 JSON）：落盘 profile.json、displayName/note 保留、schema 刷新不丢规则、中文 tableId 与白名单", async (t) => {
   const d = useTempDir(t);
   const s = new DataVoiceStore(d);
-  const doc = { ...PROFILE_BASE, displayName: "订单主表" };
-  await s.writeProfile("default", doc);
-  assert.deepEqual(await s.readProfile("default", "demo", "orders"), doc);
+  const first = await s.upsertSchemaSnapshot("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", schema: TEST_SCHEMA, displayName: "订单主表" });
+  assert.equal(first.table_name, "orders");
+  assert.equal(first.displayName, "订单主表");
+  assert.ok(existsSync(path.join(d, "workspaces", "default", "sources", "demo", "tables", "orders", "profile.json")));
+  assert.equal(existsSync(path.join(d, "workspaces", "default", "sources", "demo", "tables", "orders", "profile.md")), false, "新档案不得再写 profile.md");
 
-  // 往档案正文写入业务规则笔记后，更新 schemaSnapshot 再 writeProfile：正文不得被清空！
-  const fs = await import("node:fs/promises");
-  const p = path.join(d, "workspaces", "default", "sources", "demo", "tables", "orders", "profile.md");
-  const rawText = await fs.readFile(p, "utf8");
-  await fs.writeFile(p, rawText + "\n- 金额为含税价\n", "utf8");
-  await s.writeProfile("default", { ...doc, updatedAt: "2026-12-27T01:00:00.000Z" });
-  const after = await s.readProfileFile("default", "demo", "orders");
-  assert.ok(after.body.includes("金额为含税价"), "刷新档案时不得覆盖掉已积累的正文业务规则");
+  // 批准写入一条规则后刷新 schema：规则必须完整保留
+  const ap = await s.approveRule("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", direct: { action: "add_rule", bucket: "business_rules", rules_name: "含税口径", content: "金额字段为含税价", rationale: "用户确认的基础口径规范" } });
+  assert.equal(ap.assignedRulesId, 1);
+  const refreshed = await s.upsertSchemaSnapshot("default", { sourceId: "demo", tableId: "orders", sourceKind: "demo", schema: { ...TEST_SCHEMA, probedAt: "2026-12-27T12:00:00.000Z" } });
+  assert.equal(refreshed.rules.length, 1);
+  assert.equal(refreshed.rules[0].content, "金额字段为含税价");
 
-  await s.writeProfile("default", { ...PROFILE_BASE, table: "销售明细", source: "desktop" });
-  assert.equal((await s.readProfile("default", "desktop", "销售明细")).table, "销售明细");
+  const cn = await s.upsertSchemaSnapshot("default", { sourceId: "desktop", tableId: "销售明细", sourceKind: "local", schema: TEST_SCHEMA });
+  assert.equal((await s.readProfile("default", "desktop", "销售明细")).table_name, "销售明细");
+  assert.ok(cn.schemaSnapshot);
   await assert.rejects(s.readProfile("default", "桌面", "orders"), (e) => e.code === "bad-id", "sourceId 为目录段必须拒绝中文与非 ASCII");
   await assert.rejects(s.readProfile("default", "desktop", "../escape"), (e) => e.code === "bad-id");
-  await assert.rejects(s.writeProfile("default", { ...doc, source: "a/b" }), (e) => e.code === "bad-id");
   assert.equal(await s.readProfile("default", "nonexistent", "no_table"), null);
 });
 
@@ -67,6 +69,8 @@ test("快照与预览脱敏：密码/secret 不出现在 JSON 快照与预览缓
     listSources: async () => [
       { ...srcConfig("mysql", { host: "10.0.0.8", password: pw }), id: "m1" },
     ],
+    listTableProfiles: async () => [],
+    listSourceProfiles: async () => [],
   };
   const snap = await buildIndexSnapshot(fakeStore, "default", [
     { id: "c1", kind: "mysql", name: "候选", sub: "", params: { host: "10.0.0.8", password: pw } },

@@ -4,7 +4,7 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
 import type { ColumnSchema, SourceConfig, SourceKind, TableRef } from "../types.js";
-import { mapColumnType } from "../sql-util.js";
+import { mapColumnType, assertReadOnlySql, wrapSqlWithLimit } from "../sql-util.js";
 import { DataVoiceError } from "../types.js";
 import type { DataAdapter } from "./contract.js";
 import { curlJson } from "../http-curl.js";
@@ -263,6 +263,86 @@ async function cliSample(cfg: SourceConfig, ds: string, tbl: string, limit: numb
   const r = await execFileP(cli, ["query", "--project_id=" + p, "--nouse_legacy_sql", "--format=json", "--max_rows=" + n, "--maximum_bytes_billed=10737418240", sql], { timeout: 60000, maxBuffer: 32 * 1024 * 1024 });
   const arr = JSON.parse(r.stdout || "[]");
   return Array.isArray(arr) ? arr : [];
+}
+
+function coerceBqNumeric(v: unknown, fieldType: string): unknown {
+  if (v === null || v === undefined) return null;
+  if (fieldType === "BOOLEAN" && typeof v === "string") return v === "true";
+  if ((fieldType === "INT64" || fieldType === "INTEGER" || fieldType === "FLOAT64" || fieldType === "FLOAT" || fieldType === "NUMERIC" || fieldType === "BIGNUMERIC") && typeof v === "string") {
+    if (fieldType.startsWith("INT") || fieldType.startsWith("NUMERIC")) {
+      const n = Number(v);
+      if (Number.isFinite(n) && Math.abs(n) < 9e15) return n;
+    } else {
+      const n = Number(v);
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return v;
+}
+
+/**
+ * BigQuery 原生只读 SQL 下推（全量精确执行，绝不只抽 500 行进内存库）：
+ * 优先走 BigQuery REST POST /queries（useLegacySql=false + maximumBytesBilled 费用护栏 + 只读校验），
+ * 失败时回退 bq CLI 的 execFile 参数数组调用（不经 shell，反引号标识符绝不会被 bash 命令替换吃掉）。
+ */
+export async function runBqReadOnlyQuery(cfg: SourceConfig, sql: string, limit: number): Promise<Array<Record<string, unknown>>> {
+  const clean = assertReadOnlySql(sql, "bq");
+  const maxRows = Math.max(1, Math.min(2000, Math.trunc(limit) || 50));
+  const wrapped = wrapSqlWithLimit(clean, maxRows, "bq");
+  const p = await resolveProjectId(cfg);
+  const optId = cfg.params && (cfg.params.googleOptionId || cfg.params.bqOptionId) ? String(cfg.params.googleOptionId || cfg.params.bqOptionId) : undefined;
+
+  // 1) REST jobs.query 同步查询（jobComplete=false 时轮询）
+  try {
+    let d: any = await bqRestRequest("POST", "/projects/" + encodeURIComponent(p) + "/queries", {
+      query: wrapped, useLegacySql: false, maxResults: maxRows, timeoutMs: 20000, maximumBytesBilled: "10737418240",
+    }, optId);
+    if (d && d.jobComplete === false && d.jobReference && d.jobReference.jobId) {
+      const jid = String(d.jobReference.jobId);
+      // 已提交的 BigQuery job 只轮询同一 job 的结果，绝不重新提交第二条 SQL 导致重复扫描计费
+      for (let i = 0; i < 18 && d && d.jobComplete === false; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        d = await bqRestRequest("GET", "/projects/" + encodeURIComponent(p) + "/queries/" + encodeURIComponent(jid) + "?maxResults=" + maxRows, undefined, optId);
+      }
+      if (d && d.jobComplete === false) throw new DataVoiceError("bq-timeout", "BigQuery 查询超过 40 秒仍未完成（已提交任务不会重复重跑），请缩小过滤范围或改用预聚合表后重试");
+    }
+    if (d && d.jobComplete !== false) {
+      const fields: Array<{ name: string; type: string }> = (d.schema && Array.isArray(d.schema.fields) ? d.schema.fields : []).map((f: any) => ({ name: String(f.name), type: String(f.type || "STRING") }));
+      const rawRows = Array.isArray(d.rows) ? d.rows : [];
+      return rawRows.slice(0, maxRows).map((r: any) => {
+        const o: Record<string, unknown> = {};
+        fields.forEach((f, idx) => { o[f.name] = coerceBqNumeric(r && Array.isArray(r.f) && r.f[idx] ? unwrapCell(r.f[idx].v) : null, f.type); });
+        return o;
+      });
+    }
+  } catch (restErr) {
+    // 只有「网络传输失败（http-transport）」或「本机没有 Google OAuth token（可用 gcloud bq CLI 兜底）」才回退 CLI；
+    // 超时（bq-timeout，任务已提交）、SQL 语法/表名错（bq-api 4xx）、认证权限错（bq-auth）一律直接抛真实原因，绝不重跑同一 SQL
+    const e = restErr as { code?: string; message?: string } | null;
+    const msg = String((e && e.message) || "");
+    if (!(e && (e.code === "http-transport" || msg.includes("暂无可用访问令牌")))) throw restErr;
+  }
+
+  // 2) bq CLI 兜底（execFile argv 数组直传 SQL，不经 bash 解析反引号）
+  const cli = findBqCli();
+  if (!cli) throw new DataVoiceError("bq-query", "BigQuery SQL 查询失败：REST 接口不可用且本机未找到 bq CLI");
+  try {
+    const r = await execFileP(cli, ["query", "--project_id=" + p, "--nouse_legacy_sql", "--format=json", "--max_rows=" + maxRows, "--maximum_bytes_billed=10737418240", wrapped], { timeout: 90000, maxBuffer: 64 * 1024 * 1024 });
+    const arr = JSON.parse(String(r.stdout || "[]").trim() || "[]");
+    if (!Array.isArray(arr)) return [];
+    return arr.slice(0, maxRows).map((row: Record<string, unknown>) => {
+      const o: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(row || {})) {
+        if (typeof v === "string" && /^-?(0|[1-9]\d{0,14})$/.test(v)) o[k] = Number(v);
+        else if (typeof v === "string" && /^-?(0|[1-9]\d{0,14})\.\d+$/.test(v)) o[k] = Number(v);
+        else o[k] = v === undefined ? null : v;
+      }
+      return o;
+    });
+  } catch (e: any) {
+    const msg = String((e && (e.stderr || e.message)) || e).replace(/\s+/g, " ").trim().slice(0, 260);
+    throw new DataVoiceError("bq-query", "BigQuery SQL 执行失败：" + msg);
+  }
 }
 
 export const bqAdapter: DataAdapter = {
