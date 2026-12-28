@@ -51,7 +51,7 @@ export function findGcloudBin(): string | null {
 }
 
 /** 读取本机 gcloud 已登录账号的凭据（legacy_credentials/adc.json → credentials.db），不执行外部命令 */
-export async function readLocalGcloudCredential(): Promise<
+export async function readLocalGcloudCredential(preferredEmail?: string): Promise<
   { kind: "service_account"; clientEmail: string; privateKey: string; source: string } |
   { kind: "oauth"; clientId: string; clientSecret: string; refreshToken: string; source: string } | null
 > {
@@ -72,6 +72,7 @@ export async function readLocalGcloudCredential(): Promise<
   try {
     const lcRoot = path.join(gDir, "legacy_credentials");
     const subs = (await readdir(lcRoot)).sort();
+    if (preferredEmail && subs.includes(preferredEmail)) subs.splice(subs.indexOf(preferredEmail), 1), subs.unshift(preferredEmail);
     for (const s of subs) {
       const f = path.join(lcRoot, s, "adc.json");
       if (!existsSync(f)) continue;
@@ -88,9 +89,14 @@ export async function readLocalGcloudCredential(): Promise<
       const { DatabaseSync } = await import("node:sqlite");
       const db = new DatabaseSync(dbFile, { readOnly: true });
       try {
-        const rows = db.prepare("SELECT value FROM credentials").all();
+        const rows = preferredEmail
+          ? db.prepare("SELECT value FROM credentials WHERE account_id = ?").all(preferredEmail).concat(db.prepare("SELECT value FROM credentials").all() as any[])
+          : db.prepare("SELECT value FROM credentials").all();
+        const seenRow = new Set<string>();
         for (const row of rows) {
           const rawV = (row as { value?: unknown }).value;
+          if (typeof rawV === "string" && seenRow.has(rawV)) continue;
+          if (typeof rawV === "string") seenRow.add(rawV);
           const txt = typeof rawV === "string" ? rawV : (rawV instanceof Uint8Array ? Buffer.from(rawV).toString("utf8") : "");
           if (!txt || txt.trim()[0] !== "{") continue;
           try {
@@ -686,8 +692,18 @@ export async function resolveGoogleAuth(dataDir: string | undefined, optionId?: 
     }
     if (id === "gcloud-adc:default") {
       const p = path.join(homedir(), ".config", "gcloud", "application_default_credentials.json");
-      if (existsSync(p)) return buildFromExtracted(extractGoogleFromObj(readCredentialFileSync(p)), id);
-      const localG = await readLocalGcloudCredential();
+      if (existsSync(p)) {
+        try {
+          const fromAdc = buildFromExtracted(extractGoogleFromObj(readCredentialFileSync(p)), id);
+          if (fromAdc.mode !== "default") return fromAdc;
+        } catch { /* ADC 文件损坏或空内容时继续回退到本地服务账号与 gcloud CLI */ }
+      }
+      let prefEmail = "";
+      try {
+        const gb = findGcloudBin();
+        if (gb) { const { stdout } = await execFileP(gb, ["config", "get-value", "account"], { timeout: 3000 }); const v = String(stdout || "").trim(); if (v && v !== "(unset)") prefEmail = v; }
+      } catch { }
+      const localG = await readLocalGcloudCredential(prefEmail || undefined);
       if (localG) {
         if (localG.kind === "service_account") return { mode: "service_account", clientEmail: localG.clientEmail, privateKey: localG.privateKey };
         return { mode: "oauth", clientId: localG.clientId, clientSecret: localG.clientSecret, refreshToken: localG.refreshToken, optionId: id };
@@ -723,6 +739,31 @@ const feishuTokenCache = new Map<string, { token: string; expiresAt: number }>()
 
 export function clearTokenCaches(): void { tokenCache.clear(); feishuTokenCache.clear(); }
 
+/** 复用本机 gcloud CLI 当前登录态获取令牌：优先 application-default print-access-token（若有 ADC），再 auth print-access-token */
+async function tryGcloudCliAccessToken(): Promise<{ accessToken: string; scope: string; modeLabel: string } | null> {
+  const cacheKey = "g:cli";
+  const cachedCli = tokenCache.get(cacheKey);
+  if (cachedCli && cachedCli.expiresAt > Date.now() + 30000) return { accessToken: cachedCli.accessToken, scope: cachedCli.scope, modeLabel: "gcloud CLI 登录态" };
+  const bin = findGcloudBin();
+  if (!bin) return null;
+  const adcExists = existsSync(path.join(homedir(), ".config", "gcloud", "application_default_credentials.json"));
+  const argSets: string[][] = [];
+  if (adcExists) argSets.push(["auth", "application-default", "print-access-token"]);
+  argSets.push(["auth", "print-access-token"]);
+  for (const args of argSets) {
+    try {
+      const { stdout } = await execFileP(bin, args, { timeout: 10000 });
+      const tok = String(stdout || "").trim();
+      if (tok.length > 20 && !/\s/.test(tok)) {
+        const scope = "https://www.googleapis.com/auth/cloud-platform";
+        tokenCache.set(cacheKey, { accessToken: tok, expiresAt: Date.now() + 4 * 60 * 1000, scope });
+        return { accessToken: tok, scope, modeLabel: "gcloud CLI 登录态" };
+      }
+    } catch { /* 尝试下一组参数 */ }
+  }
+  return null;
+}
+
 export async function getGoogleAccessToken(dataDir: string | undefined, optionId?: string, opts?: { purpose?: string }): Promise<{ accessToken?: string; apiKey?: string; scope?: string; modeLabel: string }> {
   const auth = await resolveGoogleAuth(dataDir, optionId);
   if (auth.mode === "api-key") return { apiKey: auth.apiKey, modeLabel: "API Key" };
@@ -734,6 +775,10 @@ export async function getGoogleAccessToken(dataDir: string | undefined, optionId
     const cr = await curlJson("POST", "https://oauth2.googleapis.com/token", { headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: bodyForm, timeoutSec: 20 });
     const j: any = cr.data || {};
     if (cr.status < 200 || cr.status >= 300 || !j.access_token) {
+      if (optionId === "gcloud-adc:default" || auth.optionId === "gcloud-adc:default") {
+        const cliTk = await tryGcloudCliAccessToken();
+        if (cliTk) return cliTk;
+      }
       const errMsg = typeof j.error === "object" && j.error ? (j.error.message || JSON.stringify(j.error)) : (j.error_description || j.error || "");
       throw new DataVoiceError("gws-auth", "Google refresh_token 换取 access_token 失败（HTTP " + cr.status + "）：" + String(errMsg).slice(0, 140) + "。请重新授权 Google 凭据。");
     }
@@ -758,20 +803,8 @@ export async function getGoogleAccessToken(dataDir: string | undefined, optionId
   }
   // 兜底：本机无插件 OAuth 且无 ADC 文件时，直接复用 gcloud CLI 当前登录态令牌（适配凭据存钥匙串 / CLI 已登录场景）
   if (optionId === "gcloud-adc:default" || !optionId) {
-    const cachedCli = tokenCache.get("g:cli");
-    if (cachedCli && cachedCli.expiresAt > Date.now() + 30000) return { accessToken: cachedCli.accessToken, scope: cachedCli.scope, modeLabel: "gcloud CLI 登录态" };
-    const bin = findGcloudBin();
-    if (bin) {
-      try {
-        const { stdout } = await execFileP(bin, ["auth", "print-access-token"], { timeout: 10000 });
-        const tok = String(stdout || "").trim();
-        if (tok.length > 20 && !/\s/.test(tok)) {
-          const scope = "https://www.googleapis.com/auth/cloud-platform";
-          tokenCache.set("g:cli", { accessToken: tok, expiresAt: Date.now() + 4 * 60 * 1000, scope });
-          return { accessToken: tok, scope, modeLabel: "gcloud CLI 登录态" };
-        }
-      } catch { /* CLI 未登录或失败则返回未配置 */ }
-    }
+    const cliTk = await tryGcloudCliAccessToken();
+    if (cliTk) return cliTk;
   }
   return { modeLabel: "未配置" };
 }

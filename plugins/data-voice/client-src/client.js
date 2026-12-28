@@ -56,12 +56,14 @@ async function loadIndex(ctx) {
     if (typeof fetch === "function" && typeof document !== "undefined") {
       try {
         const u = new URL("plugins/data-voice/index.json", document.baseURI || window.location.href);
-        u.searchParams.set("_t", String(Date.now()));
         const ac = new AbortController();
         const tm = setTimeout(() => { try { ac.abort(); } catch { } }, 8000);
         try {
-          const r = await fetch(u.href, { credentials: "include", cache: "no-store", signal: ac.signal });
-          if (r && r.ok) {
+          const r = await fetch(u.href, { credentials: "include", cache: "no-cache", signal: ac.signal });
+          if (r && r.status === 304) {
+            const cached = cachedForCurrent();
+            if (cached) return cached;
+          } else if (r && r.ok) {
             const j = await r.json();
             if (j && Array.isArray(j.sources)) {
               __dvLastSnapshot = j;
@@ -3457,14 +3459,15 @@ function DataVoicePanel(ctx, writer, renderFactorySlot) {
   React.useEffect(() => {
     if (!showForm || draft.mode !== "bq") return;
     if ((draft.bqProject || "").trim() || !curAccBqReady) return;
-    const p0 = bqProjects[0];
-    const autoP = String((bqInfo && bqInfo.defaultProject) || (typeof p0 === "string" ? p0 : (p0 && p0.projectId) || "") || "").trim();
+    const ids = bqProjects.map((x) => String((typeof x === "string" ? x : (x && x.projectId)) || "")).filter(Boolean);
+    const dp = String((bqInfo && bqInfo.defaultProject) || "").trim();
+    const autoP = (dp && (ids.includes(dp) || ids.length === 0)) ? dp : String(ids[0] || "");
     if (!autoP || !/^[A-Za-z0-9:-]+$/.test(autoP)) return;
     setDraft((prev) => (prev.mode === "bq" && !(prev.bqProject || "").trim() ? Object.assign({}, prev, { bqProject: autoP, ...fillName("BQ-" + autoP, prev) }) : prev));
   }, [showForm, draft.mode, draft.bqProject, curAccBqReady, bqInfo && bqInfo.defaultProject, bqProjects.length]);
 
   const bqOauthFlow = cs && cs.oauthFlow ? cs.oauthFlow : null;
-  const bqShowFlowBanner = !!(bqOauthFlow && bqOauthFlow.status !== "idle" && (!bqOauthFlow.purpose || bqOauthFlow.purpose === "bigquery"));
+  const bqShowFlowBanner = !!(bqOauthFlow && bqOauthFlow.status !== "idle" && bqOauthFlow.purpose === "bigquery");
   const bqSubmitCallbackUrl = () => {
     const u = bqOauthCbUrl.trim();
     if (!u || credBusy) return;

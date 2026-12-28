@@ -86,23 +86,20 @@ async function getBqTokenCandidates(googleOptionId?: string): Promise<BqCand[]> 
     const c = await fetchCandByOption(specified, specified === "gcloud-adc:default" ? "gcloud 登录态" : "Google OAuth 凭据");
     return c ? [c] : [];
   }
-  // auto：先看 settings.bqGoogleOptionId
+  // auto 模式：settings.bqGoogleOptionId 排最前，同时附上 gcloud 本地登录态与默认 OAuth 作为 401/403 时的备用候选（去重）
+  const pushUniq = (c: BqCand | null) => { if (c && c.accessToken && !out.some((x) => x.accessToken === c.accessToken)) out.push(c); };
   try {
     const st = await loadAuthSettings(dataDir);
-    if (st.bqGoogleOptionId) {
-      const c = await fetchCandByOption(st.bqGoogleOptionId);
-      if (c) out.push(c);
-    }
+    if (st.bqGoogleOptionId) pushUniq(await fetchCandByOption(st.bqGoogleOptionId));
   } catch { }
-  if (out.length) return out;
   const [tk, ad] = await Promise.all([
-    getGoogleAccessToken(dataDir).catch(() => null),
-    getGoogleAccessToken(dataDir, "gcloud-adc:default").catch(() => null),
+    getGoogleAccessToken(dataDir, undefined, { purpose: "bigquery" }).catch(() => null),
+    getGoogleAccessToken(dataDir, "gcloud-adc:default", { purpose: "bigquery" }).catch(() => null),
   ]);
   const sc2 = tokenScopeText(ad && ad.scope) || "https://www.googleapis.com/auth/cloud-platform";
-  if (ad && ad.accessToken && scopeHasBq(sc2)) out.push({ accessToken: ad.accessToken, sourceLabel: "gcloud 登录态（免重复认证）", scope: sc2 });
+  if (ad && ad.accessToken && scopeHasBq(sc2)) pushUniq({ accessToken: ad.accessToken, sourceLabel: "gcloud 登录态（免重复认证）", scope: sc2 });
   const sc1 = tokenScopeText(tk && tk.scope);
-  if (tk && tk.accessToken && (!sc1 || scopeHasBq(sc1)) && !out.some((x) => x.accessToken === tk.accessToken)) out.push({ accessToken: tk.accessToken, sourceLabel: "Google 授权凭据", scope: sc1 });
+  if (tk && tk.accessToken && (!sc1 || scopeHasBq(sc1))) pushUniq({ accessToken: tk.accessToken, sourceLabel: "Google 授权凭据", scope: sc1 });
   return out;
 }
 

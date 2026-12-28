@@ -27,7 +27,7 @@ function runDetachedRet(ctx: unknown, fn: () => unknown): unknown {
 function runDetached(ctx: unknown, fn: () => void): void {
   void runDetachedRet(ctx, fn);
 }
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { DataVoiceStore, cleanTags } from "./store.js";
 import { probeSource, runSourceProbeCheck } from "./probes.js";
@@ -958,14 +958,23 @@ const DATA_VOICE_PROMPT_GUIDE = [
             path: "/plugins/data-voice/index.json",
             handler: async (_req: any, res: any) => {
               try {
-                let body = await readFile(path.join(store.dataDir, 'index.json'), 'utf8').catch(() => "");
-                if (!body) { await sync(); body = await readFile(path.join(store.dataDir, 'index.json'), 'utf8').catch(() => ""); }
-                if (!body) {
-                  res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+                const fp = path.join(store.dataDir, 'index.json');
+                let st = await stat(fp).catch(() => null);
+                if (!st) { await sync(); st = await stat(fp).catch(() => null); }
+                if (!st) {
+                  res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
                   res.end('{}');
                   return;
                 }
-                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(body) });
+                const etag = '"' + st.size.toString(16) + '-' + Math.floor(Number(st.mtimeMs)).toString(16) + '"';
+                const inm = String((_req && _req.headers && _req.headers['if-none-match']) || '');
+                if (inm && inm.split(',').map((x: string) => x.trim()).includes(etag)) {
+                  res.writeHead(304, { 'ETag': etag, 'Cache-Control': 'no-cache' });
+                  res.end();
+                  return;
+                }
+                const body = await readFile(fp, 'utf8');
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache', 'ETag': etag, 'Content-Length': Buffer.byteLength(body) });
                 res.end(body);
               } catch {
                 try { res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end('{}'); } catch { }

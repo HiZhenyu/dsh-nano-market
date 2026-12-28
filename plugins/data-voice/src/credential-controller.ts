@@ -1,5 +1,5 @@
 // 凭据动作控制器：处理设置页的 选择/测试/保存/导入文件/一键 Google OAuth，并把脱敏状态写入快照
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -393,8 +393,17 @@ export function createCredentialController(deps: Deps) {
         if (cr.status < 200 || cr.status >= 300 || !tj.access_token) {
           throw new Error(String(tj.error_description || tj.error || ("HTTP " + cr.status)).slice(0, 160));
         }
-        const id = makeId("goo");
         const email = ex.client_email;
+        let id = "";
+        try {
+          const gDir = path.join(getHiddenCredDir(dir), "google");
+          for (const fn of await readdir(gDir).catch(() => [] as string[])) {
+            if (!fn.endsWith(".json")) continue;
+            const prev = JSON.parse(await readFile(path.join(gDir, fn), "utf8").catch(() => "{}"));
+            if ((prev.kind === "service_account" || (prev.client_email && prev.private_key)) && prev.client_email === email) { id = String(prev.id || fn.replace(".json", "")); break; }
+          }
+        } catch { }
+        if (!id) id = makeId("goo");
         await writeSecretJson(path.join(getHiddenCredDir(dir), "google", id + ".json"), {
           id, kind: "service_account", label: "服务账号 " + email,
           client_email: email, private_key: ex.private_key, scopes: [GOOGLE_SCOPE_BQ], createdAt: new Date().toISOString(),
@@ -444,7 +453,7 @@ export function createCredentialController(deps: Deps) {
         clientSecret = clientSecret || sh.vars.GOOGLE_OAUTH_CLIENT_SECRET || "";
       }
       if (!clientId || !clientSecret) {
-        oauthFlow = { status: "error", message: "未找到可用的 Google OAuth Client ID / Secret。请在下方手动填写 client_id 和 client_secret，或导入 client_secret.json 文件。" };
+        oauthFlow = { status: "error", purpose: cmd.purpose === "bigquery" ? "bigquery" : "sheets", message: "未找到可用的 Google OAuth Client ID / Secret（若只想读取 BigQuery 且本机有 gcloud/服务账号，可优先使用上方「使用服务账号 JSON 直连」免浏览器方式；若坚持用 OAuth，请在下方手动填写 client_id 和 client_secret，或导入 client_secret.json 文件）" };
         await buildAndPublish();
         return;
       }
@@ -634,7 +643,8 @@ export function createCredentialController(deps: Deps) {
     try {
       await handleOne(raw);
     } catch (e) {
-      oauthFlow = { status: "error", message: "操作未完成：" + String((e as Error)?.message || e).slice(0, 160) };
+      const p = activeOAuthSession ? activeOAuthSession.purpose : (oauthFlow.purpose || (/bigquery/i.test(raw) ? "bigquery" : "sheets"));
+      oauthFlow = { status: "error", purpose: p, message: "操作未完成：" + String((e as Error)?.message || e).slice(0, 160) };
       await buildAndPublish().catch(() => {});
     } finally {
       running = false;

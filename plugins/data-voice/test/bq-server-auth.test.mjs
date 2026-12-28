@@ -148,3 +148,41 @@ test('save-google-service-account 格式错误在本地即报清晰错误（零�
   assert.equal(lastSnap.oauthFlow.status, 'error');
   assert.ok(lastSnap.oauthFlow.message.includes('不是服务账号密钥'));
 });
+
+test('ADC 文件损坏/空对象时不抛异常，自动继续回退到 CLI 兜底', async (t) => {
+  const home = withTempHome(t);
+  const gdir = path.join(home, '.config', 'gcloud');
+  fs.mkdirSync(gdir, { recursive: true });
+  fs.writeFileSync(path.join(gdir, 'application_default_credentials.json'), '{}');
+  const fakeBin = path.join(home, 'fake-gcloud');
+  fs.writeFileSync(fakeBin, '#!/bin/sh\necho "ya29.adc-fallback-token-1234567890abcdefghij";\n', { mode: 0o755 });
+  fs.chmodSync(fakeBin, 0o755);
+  const prevBin = process.env.DATAVOICE_GCLOUD_BIN;
+  process.env.DATAVOICE_GCLOUD_BIN = fakeBin;
+  clearTokenCaches();
+  t.after(() => {
+    if (prevBin === undefined) delete process.env.DATAVOICE_GCLOUD_BIN; else process.env.DATAVOICE_GCLOUD_BIN = prevBin;
+    clearTokenCaches();
+  });
+  const tk = await getGoogleAccessToken(path.join(home, 'dv-data'), 'gcloud-adc:default', { purpose: 'bigquery' });
+  assert.equal(tk.accessToken, 'ya29.adc-fallback-token-1234567890abcdefghij');
+});
+
+test('缺少 OAuth Client 时 start-google-oauth 错误必须带正确的 purpose（防跨卡片串扰）', async (t) => {
+  const tmp = withTempHome(t);
+  const pEnv = { id: process.env.GOOGLE_OAUTH_CLIENT_ID, sec: process.env.GOOGLE_OAUTH_CLIENT_SECRET };
+  delete process.env.GOOGLE_OAUTH_CLIENT_ID; delete process.env.GOOGLE_OAUTH_CLIENT_SECRET;
+  t.after(() => {
+    if (pEnv.id !== undefined) process.env.GOOGLE_OAUTH_CLIENT_ID = pEnv.id;
+    if (pEnv.sec !== undefined) process.env.GOOGLE_OAUTH_CLIENT_SECRET = pEnv.sec;
+  });
+  let lastSnap = null;
+  const ctrl = createCredentialController({ dataDir: tmp, publish: async (s) => { lastSnap = s; }, onCredentialChanged: async () => {} });
+  t.after(() => ctrl.dispose());
+  await ctrl.handle(JSON.stringify({ action: 'start-google-oauth', purpose: 'bigquery' }));
+  assert.equal(lastSnap.oauthFlow.status, 'error');
+  assert.equal(lastSnap.oauthFlow.purpose, 'bigquery');
+  await ctrl.handle(JSON.stringify({ action: 'start-google-oauth', purpose: 'sheets' }));
+  assert.equal(lastSnap.oauthFlow.status, 'error');
+  assert.equal(lastSnap.oauthFlow.purpose, 'sheets');
+});

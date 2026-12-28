@@ -2249,7 +2249,7 @@ function findGcloudBin() {
 	return null;
 }
 /** 读取本机 gcloud 已登录账号的凭据（legacy_credentials/adc.json → credentials.db），不执行外部命令 */
-async function readLocalGcloudCredential() {
+async function readLocalGcloudCredential(preferredEmail) {
 	const gDir = path.join(homedir(), ".config", "gcloud");
 	const toExtracted = (obj, src) => {
 		try {
@@ -2273,6 +2273,7 @@ async function readLocalGcloudCredential() {
 	try {
 		const lcRoot = path.join(gDir, "legacy_credentials");
 		const subs = (await readdir(lcRoot)).sort();
+		if (preferredEmail && subs.includes(preferredEmail)) subs.splice(subs.indexOf(preferredEmail), 1), subs.unshift(preferredEmail);
 		for (const s of subs) {
 			const f = path.join(lcRoot, s, "adc.json");
 			if (!existsSync(f)) continue;
@@ -2288,9 +2289,12 @@ async function readLocalGcloudCredential() {
 			const { DatabaseSync } = await import("node:sqlite");
 			const db = new DatabaseSync(dbFile, { readOnly: true });
 			try {
-				const rows = db.prepare("SELECT value FROM credentials").all();
+				const rows = preferredEmail ? db.prepare("SELECT value FROM credentials WHERE account_id = ?").all(preferredEmail).concat(db.prepare("SELECT value FROM credentials").all()) : db.prepare("SELECT value FROM credentials").all();
+				const seenRow = /* @__PURE__ */ new Set();
 				for (const row of rows) {
 					const rawV = row.value;
+					if (typeof rawV === "string" && seenRow.has(rawV)) continue;
+					if (typeof rawV === "string") seenRow.add(rawV);
 					const txt = typeof rawV === "string" ? rawV : rawV instanceof Uint8Array ? Buffer.from(rawV).toString("utf8") : "";
 					if (!txt || txt.trim()[0] !== "{") continue;
 					try {
@@ -3069,8 +3073,24 @@ async function resolveGoogleAuth(dataDir, optionId) {
 		}
 		if (id === "gcloud-adc:default") {
 			const p = path.join(homedir(), ".config", "gcloud", "application_default_credentials.json");
-			if (existsSync(p)) return buildFromExtracted(extractGoogleFromObj(readCredentialFileSync(p)), id);
-			const localG = await readLocalGcloudCredential();
+			if (existsSync(p)) try {
+				const fromAdc = buildFromExtracted(extractGoogleFromObj(readCredentialFileSync(p)), id);
+				if (fromAdc.mode !== "default") return fromAdc;
+			} catch {}
+			let prefEmail = "";
+			try {
+				const gb = findGcloudBin();
+				if (gb) {
+					const { stdout } = await execFileP$6(gb, [
+						"config",
+						"get-value",
+						"account"
+					], { timeout: 3e3 });
+					const v = String(stdout || "").trim();
+					if (v && v !== "(unset)") prefEmail = v;
+				}
+			} catch {}
+			const localG = await readLocalGcloudCredential(prefEmail || void 0);
 			if (localG) {
 				if (localG.kind === "service_account") return {
 					mode: "service_account",
@@ -3112,6 +3132,44 @@ function clearTokenCaches() {
 	tokenCache.clear();
 	feishuTokenCache.clear();
 }
+/** 复用本机 gcloud CLI 当前登录态获取令牌：优先 application-default print-access-token（若有 ADC），再 auth print-access-token */
+async function tryGcloudCliAccessToken() {
+	const cacheKey = "g:cli";
+	const cachedCli = tokenCache.get(cacheKey);
+	if (cachedCli && cachedCli.expiresAt > Date.now() + 3e4) return {
+		accessToken: cachedCli.accessToken,
+		scope: cachedCli.scope,
+		modeLabel: "gcloud CLI 登录态"
+	};
+	const bin = findGcloudBin();
+	if (!bin) return null;
+	const adcExists = existsSync(path.join(homedir(), ".config", "gcloud", "application_default_credentials.json"));
+	const argSets = [];
+	if (adcExists) argSets.push([
+		"auth",
+		"application-default",
+		"print-access-token"
+	]);
+	argSets.push(["auth", "print-access-token"]);
+	for (const args of argSets) try {
+		const { stdout } = await execFileP$6(bin, args, { timeout: 1e4 });
+		const tok = String(stdout || "").trim();
+		if (tok.length > 20 && !/\s/.test(tok)) {
+			const scope = "https://www.googleapis.com/auth/cloud-platform";
+			tokenCache.set(cacheKey, {
+				accessToken: tok,
+				expiresAt: Date.now() + 24e4,
+				scope
+			});
+			return {
+				accessToken: tok,
+				scope,
+				modeLabel: "gcloud CLI 登录态"
+			};
+		}
+	} catch {}
+	return null;
+}
 async function getGoogleAccessToken(dataDir, optionId, opts) {
 	const auth = await resolveGoogleAuth(dataDir, optionId);
 	if (auth.mode === "api-key") return {
@@ -3141,6 +3199,10 @@ async function getGoogleAccessToken(dataDir, optionId, opts) {
 		});
 		const j = cr.data || {};
 		if (cr.status < 200 || cr.status >= 300 || !j.access_token) {
+			if (optionId === "gcloud-adc:default" || auth.optionId === "gcloud-adc:default") {
+				const cliTk = await tryGcloudCliAccessToken();
+				if (cliTk) return cliTk;
+			}
 			const errMsg = typeof j.error === "object" && j.error ? j.error.message || JSON.stringify(j.error) : j.error_description || j.error || "";
 			throw new DataVoiceError("gws-auth", "Google refresh_token 换取 access_token 失败（HTTP " + cr.status + "）：" + String(errMsg).slice(0, 140) + "。请重新授权 Google 凭据。");
 		}
@@ -3195,30 +3257,8 @@ async function getGoogleAccessToken(dataDir, optionId, opts) {
 		};
 	}
 	if (optionId === "gcloud-adc:default" || !optionId) {
-		const cachedCli = tokenCache.get("g:cli");
-		if (cachedCli && cachedCli.expiresAt > Date.now() + 3e4) return {
-			accessToken: cachedCli.accessToken,
-			scope: cachedCli.scope,
-			modeLabel: "gcloud CLI 登录态"
-		};
-		const bin = findGcloudBin();
-		if (bin) try {
-			const { stdout } = await execFileP$6(bin, ["auth", "print-access-token"], { timeout: 1e4 });
-			const tok = String(stdout || "").trim();
-			if (tok.length > 20 && !/\s/.test(tok)) {
-				const scope = "https://www.googleapis.com/auth/cloud-platform";
-				tokenCache.set("g:cli", {
-					accessToken: tok,
-					expiresAt: Date.now() + 24e4,
-					scope
-				});
-				return {
-					accessToken: tok,
-					scope,
-					modeLabel: "gcloud CLI 登录态"
-				};
-			}
-		} catch {}
+		const cliTk = await tryGcloudCliAccessToken();
+		if (cliTk) return cliTk;
 	}
 	return { modeLabel: "未配置" };
 }
@@ -4186,23 +4226,22 @@ async function getBqTokenCandidates(googleOptionId) {
 		const c = await fetchCandByOption(specified, specified === "gcloud-adc:default" ? "gcloud 登录态" : "Google OAuth 凭据");
 		return c ? [c] : [];
 	}
+	const pushUniq = (c) => {
+		if (c && c.accessToken && !out.some((x) => x.accessToken === c.accessToken)) out.push(c);
+	};
 	try {
 		const st = await loadAuthSettings(dataDir);
-		if (st.bqGoogleOptionId) {
-			const c = await fetchCandByOption(st.bqGoogleOptionId);
-			if (c) out.push(c);
-		}
+		if (st.bqGoogleOptionId) pushUniq(await fetchCandByOption(st.bqGoogleOptionId));
 	} catch {}
-	if (out.length) return out;
-	const [tk, ad] = await Promise.all([getGoogleAccessToken(dataDir).catch(() => null), getGoogleAccessToken(dataDir, "gcloud-adc:default").catch(() => null)]);
+	const [tk, ad] = await Promise.all([getGoogleAccessToken(dataDir, void 0, { purpose: "bigquery" }).catch(() => null), getGoogleAccessToken(dataDir, "gcloud-adc:default", { purpose: "bigquery" }).catch(() => null)]);
 	const sc2 = tokenScopeText(ad && ad.scope) || "https://www.googleapis.com/auth/cloud-platform";
-	if (ad && ad.accessToken && scopeHasBq(sc2)) out.push({
+	if (ad && ad.accessToken && scopeHasBq(sc2)) pushUniq({
 		accessToken: ad.accessToken,
 		sourceLabel: "gcloud 登录态（免重复认证）",
 		scope: sc2
 	});
 	const sc1 = tokenScopeText(tk && tk.scope);
-	if (tk && tk.accessToken && (!sc1 || scopeHasBq(sc1)) && !out.some((x) => x.accessToken === tk.accessToken)) out.push({
+	if (tk && tk.accessToken && (!sc1 || scopeHasBq(sc1))) pushUniq({
 		accessToken: tk.accessToken,
 		sourceLabel: "Google 授权凭据",
 		scope: sc1
@@ -8036,8 +8075,20 @@ function createCredentialController(deps) {
 				});
 				const tj = cr.data || {};
 				if (cr.status < 200 || cr.status >= 300 || !tj.access_token) throw new Error(String(tj.error_description || tj.error || "HTTP " + cr.status).slice(0, 160));
-				const id = makeId("goo");
 				const email = ex.client_email;
+				let id = "";
+				try {
+					const gDir = path.join(getHiddenCredDir(dir), "google");
+					for (const fn of await readdir(gDir).catch(() => [])) {
+						if (!fn.endsWith(".json")) continue;
+						const prev = JSON.parse(await readFile(path.join(gDir, fn), "utf8").catch(() => "{}"));
+						if ((prev.kind === "service_account" || prev.client_email && prev.private_key) && prev.client_email === email) {
+							id = String(prev.id || fn.replace(".json", ""));
+							break;
+						}
+					}
+				} catch {}
+				if (!id) id = makeId("goo");
 				await writeSecretJson(path.join(getHiddenCredDir(dir), "google", id + ".json"), {
 					id,
 					kind: "service_account",
@@ -8105,7 +8156,8 @@ function createCredentialController(deps) {
 			if (!clientId || !clientSecret) {
 				oauthFlow = {
 					status: "error",
-					message: "未找到可用的 Google OAuth Client ID / Secret。请在下方手动填写 client_id 和 client_secret，或导入 client_secret.json 文件。"
+					purpose: cmd.purpose === "bigquery" ? "bigquery" : "sheets",
+					message: "未找到可用的 Google OAuth Client ID / Secret（若只想读取 BigQuery 且本机有 gcloud/服务账号，可优先使用上方「使用服务账号 JSON 直连」免浏览器方式；若坚持用 OAuth，请在下方手动填写 client_id 和 client_secret，或导入 client_secret.json 文件）"
 				};
 				await buildAndPublish();
 				return;
@@ -8382,6 +8434,7 @@ function createCredentialController(deps) {
 		} catch (e) {
 			oauthFlow = {
 				status: "error",
+				purpose: activeOAuthSession ? activeOAuthSession.purpose : oauthFlow.purpose || (/bigquery/i.test(raw) ? "bigquery" : "sheets"),
 				message: "操作未完成：" + String(e?.message || e).slice(0, 160)
 			};
 			await buildAndPublish().catch(() => {});
@@ -12217,22 +12270,35 @@ function apply(ctx, config = {}) {
 					path: "/plugins/data-voice/index.json",
 					handler: async (_req, res) => {
 						try {
-							let body = await readFile(path.join(store.dataDir, "index.json"), "utf8").catch(() => "");
-							if (!body) {
+							const fp = path.join(store.dataDir, "index.json");
+							let st = await stat(fp).catch(() => null);
+							if (!st) {
 								await sync();
-								body = await readFile(path.join(store.dataDir, "index.json"), "utf8").catch(() => "");
+								st = await stat(fp).catch(() => null);
 							}
-							if (!body) {
+							if (!st) {
 								res.writeHead(404, {
 									"Content-Type": "application/json; charset=utf-8",
-									"Cache-Control": "no-store"
+									"Cache-Control": "no-cache"
 								});
 								res.end("{}");
 								return;
 							}
+							const etag = "\"" + st.size.toString(16) + "-" + Math.floor(Number(st.mtimeMs)).toString(16) + "\"";
+							const inm = String(_req && _req.headers && _req.headers["if-none-match"] || "");
+							if (inm && inm.split(",").map((x) => x.trim()).includes(etag)) {
+								res.writeHead(304, {
+									"ETag": etag,
+									"Cache-Control": "no-cache"
+								});
+								res.end();
+								return;
+							}
+							const body = await readFile(fp, "utf8");
 							res.writeHead(200, {
 								"Content-Type": "application/json; charset=utf-8",
-								"Cache-Control": "no-store",
+								"Cache-Control": "no-cache",
+								"ETag": etag,
 								"Content-Length": Buffer.byteLength(body)
 							});
 							res.end(body);
