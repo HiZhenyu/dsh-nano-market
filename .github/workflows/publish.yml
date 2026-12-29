@@ -71,7 +71,7 @@ jobs:
             # 漂移拦截只在 PR 通道生效（防改 src 忘提交 lib/）。
             # main 的 push / schedule / workflow_dispatch 重建只从实时 registry 生成最新 dist/ 并部署 Pages，
             # 不在 CI 里自动切分支、推提交或开 PR（仓库 Actions 未开创建 PR 权限、main 禁止直推；
-            # nano-market 内嵌离线快照随其自身发版构建自然更新，不影响线上索引）。
+            # nano-market 内嵌离线快照只由显式 npm run gen-snapshot 更新、默认 build 不拉取 npm 实时数据，因此本守卫对快照与 lib/ 0 差异严格判脏且不受外部发版干扰）。
             if [ "${{ github.event_name }}" = "pull_request" ]; then
               if [ -n "$(git status --porcelain -- "$pkg/lib" "$pkg/src/market-snapshot.json")" ]; then
                 echo "ERROR: $pkg 构建产物与提交内容不一致（源码改了未重新构建提交 lib/）："
