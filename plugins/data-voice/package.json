@@ -1,0 +1,79 @@
+{
+  "name": "@oh-summy/data-voice",
+  "version": "0.3.2",
+  "icon": "./icon.svg",
+  "private": false,
+  "description": "数说 · 数据分析工作台：接入本地文件（CSV/Excel/Parquet）、SQLite/PG/MySQL/ClickHouse、飞书/Google 表格与 BigQuery，@数据源自动附数据快照与只读 SQL 分析。",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.mjs",
+  "exports": {
+    ".": "./lib/index.mjs",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "engines": {
+    "node": ">=24",
+    "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "data-voice",
+    "数说",
+    "data-source",
+    "bigquery",
+    "sqlite",
+    "postgresql",
+    "mysql",
+    "clickhouse",
+    "feishu",
+    "google-sheets"
+  ],
+  "scripts": {
+    "build": "node scripts/clean-lib.mjs && tsc --noEmit && tsdown src/index.ts -d lib --format esm --no-splitting --no-clean && tsdown src/internal.ts -d lib --format esm --no-splitting --no-clean && node scripts/build-client.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "dependencies": {
+    "@deepseek-ai/cosmokit": "1.8.6",
+    "@deepseek-ai/schemastery": "3.18.5"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.5",
+    "tsdown": "^0.23.2",
+    "typescript": "^7.0.2",
+    "hyparquet": "1.35.3",
+    "mysql2": "3.27.0",
+    "xlsx": "0.18.5"
+  },
+  "files": [
+    "README.md",
+    "DESIGN.md",
+    "docs",
+    "cordis.patch.yml",
+    "icon.svg",
+    "lib/index.mjs",
+    "lib/client.js",
+    "locale/*.json",
+    "assets/demo/*.csv",
+    "scripts/pg-cli.py"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/oh-summy/dsh-nano-market.git",
+    "directory": "plugins/data-voice"
+  }
+}

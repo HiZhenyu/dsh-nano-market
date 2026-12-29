@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DataVoice",
+    "description": "DataVoice — data-analysis workspace with Data Profiles (business rules & usage guides), progressive table matching, sample verification and approved experience feedback.",
+    "detail": "docs/DETAIL.md"
+  }
+}

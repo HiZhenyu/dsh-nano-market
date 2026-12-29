@@ -22,14 +22,28 @@ test("client registers the Nano Market tab with the host-provided props", () => 
   assert.match(source, /ctx\.slots\.inject\("plugins\.tab"/);
   assert.match(source, /id: "nano-market"/);
   assert.match(source, /label: \(\) => t\("title"\)/);
-  // host props: install + openPackage
-  assert.match(source, /props\.install\(/);
+  // host props: update + openPackage（安装入口已按负责人模型移除：装 Nano Market = 全部插件就位）
+  assert.match(source, /props\.update\(/);
   assert.match(source, /props\.openPackage\(/);
+  assert.match(source, /props\.openPage\(detailPageKey\(/, "支持 openPage 的宿主必须在 Nano Market 页签内打开详情而不是直接跳「我的」");
+  assert.match(source, /props\.update\(hostGitTarget\)|props\.update\(/);
+  assert.match(source, /pluginManager\.updateBundle\(/, "npm registry 更新走宿主官方 updateBundle RPC");
+  assert.doesNotMatch(source, /props\.install\(/, "不得再有安装入口");
   // lifecycle actions go through the host pluginManager
   assert.match(source, /pluginManager\.setBundleEnabled/);
   assert.match(source, /pluginManager\.setBundleEnabled/);
   // the market index is this market's own published index
   assert.match(source, /oh-summy\.github\.io\/dsh-nano-market\/index\.json/);
+});
+
+test("listBundles goes through the cross-host signature compat helper (负责人 2026-12-18：兼容 DSH 升级最新版)", () => {
+  const source = readFileSync(join(pkgDir, "client-src/client.js"), "utf8");
+  // 新宿主（0.3.0-rc.3+ gateway 参数个数硬校验）必须传 1 个实参；旧宿主（0.2.x，0 参声明）靠回退。
+  assert.match(source, /async function listBundlesCompat\(remote\)/);
+  assert.match(source, /listBundles\(\{\}\)/);
+  assert.match(source, /argument\(s\)/);
+  // 调用点一律走兼容函数，不得再有裸调用
+  assert.doesNotMatch(source, /await ctx\.remote\.pluginManager\.listBundles\(\)/);
 });
 
 test("the tab paints from a bundled market snapshot, so the first paint needs no network", () => {
@@ -40,10 +54,10 @@ test("the tab paints from a bundled market snapshot, so the first paint needs no
     assert.ok(entry.name, "every entry needs its package name");
     assert.ok(entry.title, "every entry needs a title");
     assert.ok(entry.versions.length > 0, "every entry needs at least one version");
-    // 安装规格必须是钉死的 commit（git 源）或精确版本（npm 源），不能是浮动 tag
+    // 安装规格必须是钉死的 commit（git 源）或 registry 精确版本（npm 源 @scope/name@X.Y.Z），不能是浮动 tag
     const spec = entry.versions[0].install.spec;
     assert.ok(
-      /^git\+https:\/\/[^#]+#[0-9a-f]{40}(\&path:\/.+)?$/.test(spec) || /^@[^@]+\d/.test(spec),
+      /^git\+https:\/\/[^#]+#[0-9a-f]{40}(\&path:\/.+)?$/.test(spec) || /^@[^/]+\/[^@]+@\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(spec),
       `unexpected install spec: ${spec}`,
     );
   }
@@ -60,17 +74,27 @@ test("the snapshot's install specs match the official market derivation", async 
   const { marketInstallTarget } = await import("@deepseek-ai/dsh-plugin-market-index");
   const snapshot = JSON.parse(readFileSync(join(pkgDir, "src/market-snapshot.json"), "utf8"));
   const index = JSON.parse(readFileSync(join(pkgDir, "../../dist/index.json"), "utf8"));
+  // 1) 快照里已存下的条目与版本，规格必须与官方推导完全一致（快照被改坏时这条必红）。
+  //    注意：离线快照按发版周期刷新，npm 刚发的新版本允许尚未进离线快照（在线首刷会补齐），
+  //    因此绝不要求实时 index 里的每个新版本都存在于旧快照（否则每次发版后 publish.yml 必卡红）。
+  for (const entry of snapshot.entries) {
+    const livePlugin = index.plugins.find((plugin) => plugin.name === entry.name);
+    for (const mine of entry.versions) {
+      assert.equal(mine.update, undefined, "快照不该携带 update 字段（实时路径才有时序正确的资格）");
+      const liveVersion = livePlugin && (livePlugin.versions || []).find((item) => item.version === mine.version);
+      if (!liveVersion) continue; // npm 后续废弃/移除的历史版本不影响离线快照首屏兼容
+      const expected = marketInstallTarget(entry.name, liveVersion);
+      assert.equal(mine.install.spec, expected.spec, "快照存下的 install.spec 与官方推导不一致");
+      assert.equal(mine.install.registry, expected.registry);
+      assert.equal(installTarget(entry.name, liveVersion).spec, expected.spec);
+    }
+  }
+  // 2) 用实时 index（含刚发布的新版本）校验 installTarget 换算器本身与官方 marketInstallTarget 100% 一致。
   for (const plugin of index.plugins) {
-    const ours = snapshot.entries.find((entry) => entry.name === plugin.name);
-    assert.ok(ours, `${plugin.name} must be in the snapshot`);
     for (const version of plugin.versions) {
       const expected = marketInstallTarget(plugin.name, version);
-      const mine = ours.versions.find((item) => item.version === version.version);
-      assert.ok(mine, `${plugin.name}@${version.version} must be in the snapshot`);
-      assert.equal(mine.install.spec, expected.spec);
-      assert.equal(mine.install.registry, expected.registry);
-      // 我们的换算与官方一致（两个方向都比，避免只有快照对、换算错）
       assert.equal(installTarget(plugin.name, version).spec, expected.spec);
+      assert.equal(installTarget(plugin.name, version).registry, expected.registry);
     }
   }
 });
@@ -92,12 +116,13 @@ test("the tab uses the host's own components and tokens, not a look of its own",
 
 test("the read-failure state keeps controls in place, says it once, and offers a retry", () => {
   const source = readFileSync(join(pkgDir, "client-src/client.js"), "utf8");
-  // 行内只放短标签，长解释只在横幅里出现一次
-  assert.match(source, /stateUnknownShort/);
+  // 长解释只在横幅里出现一次（读取失败时不再闪「未安装」，开关保持原位）
   assert.match(source, /t\("unknownState"\)/);
-  // 清单读不到时开关留在原位但禁用，悬停给原因
-  assert.match(source, /status === "unknown"\s*\n\s*\? jsx\(P\.Switch/);
-  assert.match(source, /title: t\("unknownState"\)/);
+  // 开关单一渲染，无「状态未知」占位分支（负责人 2026-11-23：进页即插件+开关，不留占位）
+  assert.doesNotMatch(source, /status === "unknown"\s*\n\s*\? jsx\(P\.Switch/);
+  // 锁定条件单一实现（market-logic 的 switchLockedOut）：读取失败/未装入/宿主内置/只读/忙碌都不得操作
+  assert.match(source, /switchLockedOut\(\{ working, locked, status, readFailed, fresh: bundlesFresh \}\)/);
+  assert.match(source, /disabled: working \|\| !marketFresh/);
   // 横幅带重试入口，且重试有进行中文案
   assert.match(source, /nmk-retry/);
   assert.match(source, /t\("retrying"\)/);

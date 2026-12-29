@@ -7,22 +7,31 @@
         "zh": "dsh-remote 远程访问"
       },
       "description": {
-        "en": "Remote access to your local DSH via a Cloudflare quick tunnel with a password gate and Feishu notifications (group or DM).",
-        "zh": "通过 Cloudflare 临时隧道 + 密码门远程访问本机 DSH；链接变化自动推送到飞书（群聊/私聊），内置权限体检与环境自检。"
+        "en": "Secure remote access to local DSH via a Cloudflare quick tunnel or a fixed-domain named tunnel, behind a password gate; URL and state changes are pushed to Feishu (group/DM), with permission checks, env self-checks, and one-click component install.",
+        "zh": "通过 Cloudflare 临时隧道或固定域名隧道 + 密码门远程访问本机 DSH；地址与状态变化自动推送到飞书（群聊/私聊），内置权限体检、环境自检与缺失组件一键安装。"
       },
       "icon": "https://oh-summy.github.io/dsh-nano-market/icons/dsh-remote.svg",
       "versions": [
         {
-          "version": "0.4.0",
+          "version": "0.7.0",
           "engines": {
             "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
           },
           "install": {
-            "spec": "git+https://github.com/oh-summy/dsh-nano-market.git#43f45eff17577fa4208d96c0a424c2042c85d781"
+            "spec": "@oh-summy/dsh-remote@0.7.0"
+          }
+        },
+        {
+          "version": "0.7.1",
+          "engines": {
+            "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
+          },
+          "install": {
+            "spec": "@oh-summy/dsh-remote@0.7.1"
           }
         }
       ],
-      "defaultVersion": "0.4.0"
+      "defaultVersion": "0.7.1"
     },
     {
       "name": "@oh-summy/connect-lark",
@@ -42,11 +51,71 @@
             "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
           },
           "install": {
-            "spec": "git+https://github.com/oh-summy/dsh-nano-market.git#773f1536d386d8d00e6347744868c50669747605"
+            "spec": "@oh-summy/connect-lark@0.3.0"
+          }
+        },
+        {
+          "version": "0.3.1",
+          "engines": {
+            "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
+          },
+          "install": {
+            "spec": "@oh-summy/connect-lark@0.3.1"
           }
         }
       ],
-      "defaultVersion": "0.3.0"
+      "defaultVersion": "0.3.1"
+    },
+    {
+      "name": "@oh-summy/data-voice",
+      "title": {
+        "en": "DataVoice 数说",
+        "zh": "DataVoice 数说"
+      },
+      "description": {
+        "zh": "数说 · 数据分析工作台：多源接入 + 数据档案（Data Profile）沉淀业务口径与规则，AI 渐进式找表、样本反查与按需反问，使用经验经审批持续进化。",
+        "en": "DataVoice — data-analysis workspace with Data Profiles (business rules & usage guides), progressive table matching, sample verification and approved experience feedback."
+      },
+      "icon": "https://oh-summy.github.io/dsh-nano-market/icons/data-voice.svg",
+      "versions": [
+        {
+          "version": "0.1.0",
+          "engines": {
+            "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
+          },
+          "install": {
+            "spec": "@oh-summy/data-voice@0.1.0"
+          }
+        },
+        {
+          "version": "0.2.0",
+          "engines": {
+            "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
+          },
+          "install": {
+            "spec": "@oh-summy/data-voice@0.2.0"
+          }
+        },
+        {
+          "version": "0.3.0",
+          "engines": {
+            "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
+          },
+          "install": {
+            "spec": "@oh-summy/data-voice@0.3.0"
+          }
+        },
+        {
+          "version": "0.3.1",
+          "engines": {
+            "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
+          },
+          "install": {
+            "spec": "@oh-summy/data-voice@0.3.1"
+          }
+        }
+      ],
+      "defaultVersion": "0.3.1"
     }
   ]
 }

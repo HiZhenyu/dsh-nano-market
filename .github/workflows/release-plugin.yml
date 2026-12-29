@@ -1,0 +1,107 @@
+name: release-plugin
+# 插件发布门禁（负责人 2026-12-20：不能发版的就拒绝掉，有问题的就拦截，没问题的才真的发布）：
+# tag 推送（dsh-remote@v* 等）或手动触发 → 名称/版本一致性校验 → 插件 build+test → npm publish。
+# 任何一步红 = 整个 job 失败 = 不发布。发布物 = npm registry（@oh-summy scope）。
+on:
+  push:
+    tags: ["dsh-remote@v*", "nano-market@v*", "connect-lark@v*", "data-voice@v*"]
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: "plugin directory name under plugins/ (initial bootstrap publishes)"
+        required: true
+        type: string
+permissions:
+  contents: read
+  # npm --provenance 需要 GitHub OIDC：无 id-token: write 时 publish 报
+  # EUSAGE "Provenance generation in GitHub Actions requires write access to id-token"。
+  id-token: write
+  # 发布成功后即时触发 publish.yml（索引重建+部署）：需要 actions:write 调 workflow dispatch。
+  actions: write
+concurrency:
+  # 按插件名隔离：多插件同时发版互不取消（同 ref 组曾把排队中的第二个 run 顶掉，2026-12-20 实测）
+  group: release-plugin-${{ inputs.plugin || github.ref_name }}
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # 固定 Node 24（插件工具链契约）并生成 ~/.npmrc：
+      # registry-url 让 setup-node 写入 //registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}，
+      # 否则 npm publish 报 ENEEDAUTH（env 里有 token 但 npm 不读环境变量本身）。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+      - name: Resolve plugin name
+        id: plugin
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "name=${{ inputs.plugin }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${GITHUB_REF_NAME%%@*}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify manifest ↔ release consistency (refuse anything inconsistent)
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            node build/check-release-manifest.mjs "${{ steps.plugin.outputs.name }}"
+          else
+            node build/check-release-manifest.mjs "${{ steps.plugin.outputs.name }}" "${GITHUB_REF_NAME##*@v}"
+          fi
+      - name: Build the market index (root) — nano-market 快照的输入
+        env:
+          # catalog ref→commit 解析走 GitHub API：认证调用 5000/h，匿名 60/h 常被耗尽假红
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          npm ci
+          npm run build
+      - name: Build + test the plugin (green or no publish)
+        env:
+          PLUGIN: ${{ steps.plugin.outputs.name }}
+        run: |
+          pkg="plugins/$PLUGIN"
+          if [ -f "$pkg/package-lock.json" ]; then npm --prefix "$pkg" ci; fi
+          npm --prefix "$pkg" run build
+          npm --prefix "$pkg" run test --if-present
+          test -d "$pkg/lib" || { echo "ERROR: no lib/ output"; exit 1; }
+      - name: Publish to npm (refused if any step above failed)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PLUGIN: ${{ steps.plugin.outputs.name }}
+        run: |
+          # 必须先 cd 再无参发布：npm 会把带斜杠的位置参数解析成 github user/repo 简写
+          # （实测：npm publish plugins/dsh-remote → git ls-remote github.com/plugins/dsh-remote.git）
+          cd "plugins/$PLUGIN"
+          npm publish --access public --provenance
+      - name: Verify npm serves the released version
+        id: verify
+        env:
+          PLUGIN: ${{ steps.plugin.outputs.name }}
+        run: |
+          expected=$(node -p "require('./plugins/' + process.argv[1] + '/package.json').version" "$PLUGIN")
+          # npm publish 已成功后，后台处理/CDN 传播实测可达 1-5 分钟甚至更久（2026-12-26 #16 与 2026-12-28 #18 均因此假红）。
+          # 预算放宽到最多 ~10 分钟（40 次 × 15s）；确认 registry 真上架后再放行后续索引刷新。
+          for i in $(seq 1 40); do
+            sleep 15
+            published=$(npm view "@oh-summy/$PLUGIN" version 2>/dev/null || echo '')
+            if [ "$published" = "$expected" ]; then
+              echo "npm serves @oh-summy/$PLUGIN@$published"
+              echo "served=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          # 包已由 npm publish 成功接收，只是 registry 读取仍未刷新：输出告警并标记 served=false，
+          # 不判流水线失败（避免「包已发成功却收到失败通知」），同时不提前触发索引（否则索引拉不到新版本）。
+          echo "::warning::npm registry did not serve @oh-summy/$PLUGIN@$expected within retry window (last seen: $published); package was published — index refresh skipped (6h cron will pick it up)"
+          echo "served=false" >> "$GITHUB_OUTPUT"
+          exit 0
+      - name: Refresh the market index immediately (publish success → rebuild + deploy)
+        if: success() && steps.verify.outputs.served == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # 确认 npm 已真实上架该版本后 → 即时触发 publish.yml（重建+部署市场索引），不等 6h cron。
+          # 失败只影响上架速度（cron 兜底），因此 continue-on-error，不污染发布结果。
+          gh workflow run publish.yml --ref main --repo "${{ github.repository }}" && echo "index refresh triggered"
+        continue-on-error: true

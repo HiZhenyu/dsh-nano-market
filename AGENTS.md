@@ -14,6 +14,7 @@
 3. **索引正确性**（Format-1 生成器义务，build/generate.mjs 强制执行）：
    - 每个版本的 name/version 必须等于安装源 manifest 的值（git 源读该 commit 的 package.json，读不到 → 构建失败，不静默跳过）；
    - engines.dsh 原样拷贝 manifest 声明；缺失 → 报错（git 源）或省略该版本（npm 源）；
+   - npm 尚未首发（registry 404）的条目仅跳过该条目并输出 warning（不拖垮全市场索引）；5xx/超时/网络错误仍构建失败（防止注册表抖动静默漏掉已上架插件）；
    - 每个列出版本必须声明 dsh.bundle；
    - git 源：规范 https URL（无尾斜杠/凭据/查询）+ 40-hex 小写 commit 固定 + 可选 ASCII path；
    - publishTimestamp：npm=注册表发布时间，git=commit 的 committer time（Unix 秒）。
@@ -39,7 +40,7 @@
 ## 2. 分支与推送纪律（main 已启用分支保护）
 
 - main 禁止直推 / force push / 删除（admin 同样受限）；一切改动 = feature 分支 → PR → 合并（0 评审，自助）。
-- **未经允许不推送、不开 PR、不删远端分支**（红线 6）；**任何时候禁止 agent 自行合并 PR——合并只由负责人操作**（2026-10-25 负责人明令）。合并后的 feature 分支才谈得上删除（先要许可）。
+- **未经允许不推送、不开 PR、不删远端分支**（红线 6）；**任何时候禁止 agent 自行合并 PR——合并只由负责人操作**（2026-10-25 负责人明令；**2026-11-29 再次强调：agent 只负责推分支 + 开 PR + 把 CI 跑绿，合并一律由负责人点**）。合并后的 feature 分支才谈得上删除（先要许可）。
 - **推送后必验（agent 义务，2026-10-23 起）**：每次 push / 开 PR 后，立即自查并向负责人报告：
   ① rebase 是否真完成（半途 rebase 遗留是事故来源——2026-10-23 PR #4 README 冲突即此因）；
   ② PR 可合并性（mergeable / 冲突）与 check 状态；③ 远端分支 tip 是否已更新。没验完不算推完，不等人来查。
@@ -56,6 +57,7 @@ npm test               # 市场生成器断言测试（node --test test/**/*.tes
 npm run pin            # 新增条目后：解析 ref → 回填 pinnedCommit（首次登记），再提交
 DRY_RUN=1 npm run build  # 离线冒烟：git 条目不真实解析（占位 commit），仅验证管线
 插件测试 = 插件自己的 `npm test`（在 plugins/<名>/ 下跑），不进根 npm test——根测试只覆盖市场管线。
+内嵌离线快照 `plugins/nano-market/src/market-snapshot.json` 不在 CI 的默认 `build` 里实时重生成（否则 npm 一发新版，所有未改它的 PR 都会因 `lib/` 判脏假红）：`build` 只由仓库内已提交文件确定性构建；需要刷新离线首屏快照时，先根 `npm run build` 再显式跑 `npm --prefix plugins/nano-market run gen-snapshot && npm --prefix plugins/nano-market run build` 并提交产物（通常随 nano-market 自身发版刷新）。
 CI 的插件守卫遍历所有 plugins/*/ 自动纳入（有 lockfile 才 `npm ci` → 有 build 脚本才构建 → 有 test 脚本才跑插件测试 → `git status --porcelain -- <plugin>/lib` 判脏/未跟踪）。
 **不要用 `git diff --exit-code`**——它漏掉未跟踪文件，忘提交 lib/ 会假绿。
 **lib/ 必须存在**——市场装的就是 lib/，构建后没产出 lib/ 视为失败。
@@ -84,9 +86,14 @@ CI 的插件守卫遍历所有 plugins/*/ 自动纳入（有 lockfile 才 `npm c
    **可发现性事实（2026-10-27 订正，勿写错）**：DSH Discover 的搜索**确实依赖名字**——`dsh-plugin-market` 的 MiniSearch 字段为 name/title/keywords/description/author/taxonomy，权重 `name: 3, title: 3, keywords: 2`。所以去掉 `dsh-` 前缀**不妨碍被列出和检索**，但「搜索排序完全不受影响」「名字不参与搜索」都不成立。另外 `package.json` keywords 与市场 keywords 是**两条链路**：npm 搜索用包 manifest，本市场索引用的是 catalog 的 `meta.keywords`（`build/lib.mjs` 的 withMeta，不会自动从 git 源 package.json 复制）——**两者都要保留**。GitHub 仓库 About/Topics 属仓库展示设置，不是 Discover 可发现性的替代或必要条件。
 - 插件版本 = 其 package.json 的 semver，各自独立演进；市场 tag（v*，本仓库）记市场里程碑。
 
+
+- **dsh-remote 软链生命周期偏离（2026-11-23 定版）**：issue #29 原设计的「插件停用/卸载撤回软链」**废止**——软链只在装载时物化，普通 stop/disposer **不回收**（无法安全区分自建/插件创建；悬空软链天然失效无副作用），删除走宿主级 `dsh plugin remove`。事实源 = dsh-remote README「软链生命周期」节。
+  **例外（0.7.1 起，2026-12-20）**：指向**退役独立网关**（`~/.remote-control/app/bin/`）的遗留软链是旧安装残留而非用户文件，装载时**定向升级**为本插件 CLI（sami 服务器实测：旧指针抢占 PATH 导致新旧两套隧道链打架）。事实源 = dsh-remote README「软链生命周期」节。「退役网关之外的存活外来软链」照旧绝不触碰。
+- **dsh-remote 机器身份公开范围（2026-11-23 定版）**：飞书卡片标题与登录页（未鉴权）展示 `别名 · 主机名 · IP前两段.***.***`；完整内网 IP 仅管理面 state 接口（鉴权后）可见。别名存 settings.json（宿主数据，插件更新不触碰）。别名输入为 **sanitize 语义**（非 reject）：非字符串 → 空串，控制字符剥离，超 64 码点截断——不返回 400。
+
 ## 6. 环境与账号
 
-- 本地 gh 双账号：默认 OneSami；操作 oh-summy 仓库先 gh auth switch --user oh-summy，完事切回（只读操作可随手做，写操作=红线 6）。
+- **操作本仓库前必须 `gh auth switch --user oh-summy`**（summy.wu81@gmail.com —— 本仓库的 git 记录只允许出现这个身份）；只读操作可随手做，写操作=红线 6。
 - agent 入口：`claude.md` 是一个 3 行**实体指针文件**（不是软链——Windows core.symlinks=false 检出时软链会退化成
   内容为裸路径的文本，被 agent 误读；实体指针文件全平台一致）。指针只写「规范在 AGENTS.md，本文件不得承载规范内容」；
   **唯一事实来源永远是 AGENTS.md**，只改它。
@@ -123,4 +130,11 @@ P2 见 /Users/rocky/project/dsh-nano-market-roadmap.md。
 1. 0.x 特区：semver 官方规则 0.x = 开发期，**breaking 可只升 y**；到达 1.0.0 后一切 breaking 必须升 x。
 2. **1.0.0 准入门槛（4 条全过）**：≥3 个真实可装条目且各走过一次更新 / P2 CLI 落地 / catalog schema 连续 4 周零 breaking / 负责人宣布契约冻结。
 3. 插件包版本（plugins/<name>/package.json）各自独立演进，与本表无强制联动；市场 tag（v*）只记市场自身里程碑。
-   **in-repo 插件的发布与收录**：`node build/publish-plugin.mjs <name>` 把 plugins/<name>/ 镜像到分支 `pkg/<name>`（插件位于分支根）并打 `<name>@vX.Y.Z` tag；catalog 条目 repo = 本仓库、**无 path**、ref = 该 tag、pinnedCommit = tag 解析值。原因：pnpm 用户 spec 无法表达「仓库+子目录」，分支根 = 普通 git spec 即可安装（Discover 实测）。源码事实源永远是 main 的 plugins/<name>/，pkg 分支只是镜像产物。
+   **in-repo 插件的发布与收录（npm 一等公民，2026-12-20 起）**：插件版本发布 = 推 `<name>@vX.Y.Z` tag →
+   `release-plugin.yml` 全检查（manifest↔tag 一致性 + 插件 build/test，见 `build/check-release-manifest.mjs`）→
+   **CI 自动 npm publish 到 @oh-summy scope**（任何一步红 = 拒绝发布，不存在「红着发出去」）；catalog 条目
+   `kind: "npm"`（registry 实时读 packument，全部合格版本自动收录，新版本随索引重建自动上架——**版本推进不再
+   需要 catalog PR**；索引 = 每 6h 定时重建 + 发布成功后即时重建，双重通道）。安装 = `dsh plugin --profile web add @oh-summy/<name>@<version>`（npm 安装没有 pnpm
+   allowBuilds 批准步骤）。首次发布可用 workflow_dispatch 引导（指定插件名，从 HEAD 发布当前版本）。**遗留兼容**：
+   `build/publish-plugin.mjs`（`pkg/<name>` 镜像 + git tag）与 git 源 catalog 行仍然可用（已发布的 0.7.0/0.2.1
+   即此形态）；新增插件默认走 npm。源码事实源永远是 main 的 plugins/<name>/，pkg 分支只是遗留镜像产物。

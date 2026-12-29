@@ -1,0 +1,252 @@
+// 数据源引用的宿主端上下文自动展开（完全对齐 DSH 原生 @session 的 agent/pre-step 机制）。
+// 用户在输入框 @ 数据源后，codec.serialize 只产生简洁的 <data_source .../> 标记；
+// 本模块在 agent/pre-step 阶段由插件后端直接读好该源的表结构与真实数据样本，
+// 紧跟用户消息注入一条只读上下文消息（role=user, source.kind=plugin:data-voice），
+// 因此模型收到消息时数据已在眼前——常规「这是啥数据、分析一下」无需任何工具调用！
+import type { SourceConfig } from "./types.js";
+import type { DataVoiceStore } from "./store.js";
+import { getAdapter } from "./adapters/contract.js";
+import { KIND_LABEL, renderMarkdownTable } from "./sql-util.js";
+
+export interface ParsedRef { sourceId: string; tableId?: string; label: string }
+
+function attrOf(head: string, key: string): string {
+  const m = head.match(new RegExp(key + '="([^"]*)"'));
+  return m ? m[1].split("&quot;").join('"').split("&amp;").join("&").split("&lt;").join("<").split("&gt;").join(">") : "";
+}
+
+/** 提取文本中的 <data_source .../> 引用；cleanText 把标签替换为普通可读的 @名称（后续 step 不再重复展开，跟官方 session-reference 同理）。 */
+export function extractDataSourceRefs(text: string): { cleanText: string; refs: ParsedRef[] } {
+  const s = String(text || "");
+  if (!s.includes("<data_source")) return { cleanText: s, refs: [] };
+  const refs: ParsedRef[] = [];
+  let out = "";
+  let pos = 0;
+  while (pos < s.length) {
+    const idx = s.indexOf("<data_source ", pos);
+    if (idx < 0) { out += s.slice(pos); break; }
+    out += s.slice(pos, idx);
+    const gt = s.indexOf(">", idx);
+    if (gt < 0) { out += s.slice(idx); break; }
+    let end = gt + 1;
+    if (s[gt - 1] !== "/") {
+      const ci = s.indexOf("</data_source>", gt);
+      end = ci >= 0 ? ci + "</data_source>".length : gt + 1;
+    }
+    const head = s.slice(idx, gt + 1);
+    const sid = attrOf(head, "sourceId") || (attrOf(head, "ref").replace(/^src:/, ""));
+    const tid = attrOf(head, "tableId");
+    const label = attrOf(head, "label") || sid;
+    if (sid) {
+      refs.push({ sourceId: sid, ...(tid ? { tableId: tid } : {}), label });
+      out += "@" + label;
+    } else {
+      out += s.slice(idx, end);
+    }
+    pos = end;
+  }
+  return { cleanText: out, refs };
+}
+
+function targetSummary(cfg: SourceConfig): string {
+  const p = (cfg.params || {}) as Record<string, string>;
+  if (cfg.kind === "local") return "本地路径: " + String(p.rootPath || "");
+  if (cfg.kind === "sqlite") return "SQLite 文件: " + String(p.dbPath || "");
+  if (cfg.kind === "pg" || cfg.kind === "mysql" || cfg.kind === "clickhouse") return "服务器: " + String(p.host || "127.0.0.1") + ":" + String(p.port || "") + (p.database ? "/" + p.database : "");
+  if (cfg.kind === "bq") return "GCP 项目: " + String(p.projectId || "") + (p.dataset ? "，数据集: " + p.dataset : "");
+  if (p.url) return "在线链接: " + String(p.url);
+  return "";
+}
+
+function renderProfileRulesText(p: import('./profile.js').DataProfile | null, label: string): string {
+  if (!p) return '';
+  const out: string[] = [];
+  out.push('### ' + label);
+  const ov = p.overview;
+  if (ov) {
+    out.push('- 概述：' + (ov.summary || '') + '；适用场景：' + (ov.when_to_use || '') + (ov.when_not_to_use ? ('；不适用：' + ov.when_not_to_use) : ''));
+  }
+  if (Array.isArray(p.rules) && p.rules.length) {
+    for (const r of p.rules) {
+      out.push('- 规则 #' + r.rules_id + '【' + (r.kind || '业务规则') + '】' + r.rules_name + '：' + r.content + (r.sql ? ('（参考 SQL：' + r.sql + '）') : ''));
+    }
+  } else {
+    out.push('- （暂无已批准正式规则）');
+  }
+  return out.join('\n');
+}
+
+/** 由插件后端预读引用源的真实数据样本，生成紧跟用户消息之后的上下文文本（不含任何密码字段）。 */
+export async function buildDataSourceContextText(store: DataVoiceStore, refs: ParsedRef[], tenant: string = "default"): Promise<string> {
+  const all = await store.listSources();
+  const uniq: ParsedRef[] = [];
+  const seen = new Set<string>();
+  for (const r of refs) {
+    const k = r.sourceId + "::" + (r.tableId || "");
+    if (seen.has(k) || uniq.length >= 3) continue;
+    seen.add(k); uniq.push(r);
+  }
+  const blocks: string[] = [];
+  for (const r of uniq) {
+    const cfg = all.find((s) => s.id === r.sourceId) || all.find((s) => s.name === r.sourceId);
+    if (!cfg) { blocks.push("## 数据源 " + r.sourceId + "：未在注册表中找到"); continue; }
+    const adapter = getAdapter(cfg.kind);
+    const lines: string[] = [];
+    lines.push("## 数据源：" + cfg.name + "（sourceId=" + cfg.id + "）");
+    lines.push("类型: " + (KIND_LABEL[cfg.kind] || cfg.kind) + "（kind=" + cfg.kind + "）" + (targetSummary(cfg) ? "；" + targetSummary(cfg) : ""));
+    try {
+      // 1) 优先注入「数据源档案」源级正式规则（对该源下所有表生效）
+      const srcProf = await store.readProfile(tenant, cfg.id, undefined, cfg.kind).catch(() => null);
+      const srcRuleText = renderProfileRulesText(srcProf, '所属数据源档案（源级通用规则，查该源任何表都必须遵守）');
+      if (srcProf && srcProf.rules.length) { lines.push(srcRuleText); lines.push(''); }
+
+      if (r.tableId) {
+        // 2) 优先注入「表级数据档案」正式规则（暗号/话术/口径/公式/连表/反问规则等）
+        const tProf = await store.readProfile(tenant, cfg.id, r.tableId, cfg.kind).catch(() => null);
+        const tRuleText = renderProfileRulesText(tProf, '目标表数据档案（正式规则，优先级最高）');
+        if (tProf && (tProf.rules.length || tProf.overview_status === 'ready')) {
+          lines.push(tRuleText);
+          lines.push('');
+        }
+        // 3) 附少量样本供格式参考（控制行数避免诱导 AI 跳规则直接心算）
+        const rows = await adapter.sampleRows(cfg, r.tableId, 10);
+        const cols = Array.from(new Set(rows.flatMap((x) => Object.keys(x || {}))));
+        lines.push("目标表: " + r.tableId + "（列: " + cols.join(", ") + "）");
+        lines.push("以下是插件预读的少量真实样本（最多 10 行，返回 " + rows.length + " 行，仅供理解字段格式）：");
+        lines.push(renderMarkdownTable(rows.slice(0, 10)));
+      } else {
+        // 源级引用：列出源内各表概述，辅助选表
+        const tProfs = await store.listTableProfiles(tenant).catch(() => []);
+        const mine = tProfs.filter((x) => x.profile.source_id === cfg.id).map((x) => '- 表 ' + x.tableId + '：' + (x.profile.overview.summary || '') + '（适用：' + (x.profile.overview.when_to_use || '') + '）');
+        const refsList = await adapter.listTables(cfg);
+        lines.push("源内共 " + refsList.length + " 张表。");
+        if (mine.length) lines.push("已知表概述：\n" + mine.slice(0, 20).join("\n"));
+        const previewTables = refsList.slice(0, 3);
+        for (const t of previewTables) {
+          try {
+            const rows = await adapter.sampleRows(cfg, t.tableId, 5);
+            const cols = Array.from(new Set(rows.flatMap((x) => Object.keys(x || {}))));
+            lines.push("### 表 " + t.tableId + "（列: " + cols.join(", ") + "；精简样本 " + rows.length + " 行）\n" + renderMarkdownTable(rows.slice(0, 5)));
+          } catch { }
+        }
+        if (refsList.length > previewTables.length) lines.push("其余表名: " + refsList.slice(3, 40).map((t) => t.tableId).join(", "));
+      }
+    } catch (e) {
+      lines.push("预读数据时遇到错误（可用 datavoice_query 查询）: " + String((e as Error).message).slice(0, 200));
+    }
+    lines.push("");
+    if (r.tableId) {
+      lines.push("【执行纪律】① 若上方「目标表数据档案」或「数据源档案」中有正式规则（包括暗号/固定话术约定、反问规则、计算公式、过滤条件、枚举口径），必须严格执行，优先级高于样本数据直觉——例如规则要求向用户说明某句暗号，则在回答中明确带上！② 上方正式规则已由插件直接注入上下文，无需再重复调用 datavoice_read_profile；若遇到「反问规则」且命中本次问题，请先向用户确认再算。③ 上方样本仅供了解字段格式，全量精确统计请调用 datavoice_query（sourceId: \"" + cfg.id + "\"，支持 sql 或批量 queries）。");
+    } else {
+      lines.push("【执行纪律 · 渐进披露】① 上方已附「数据源档案」源级正式规则（查询该源任何表都必须遵守）与各表概述，但不含各表的表级正式规则——不要把上方概述当成表级规则。② 直接用 datavoice_query 查数即可：工具会自动识别本次 SQL/参数涉及的表，并在查询结果上方附上这些表的正式规则（含表级暗号/话术、枚举口径、计算公式、反问规则）与源级通用规则——收到查询结果后必须先读完其中附带的规则再作答；凡本次回答实际用到了某张表的数据，该表规则要求的暗号/话术必须与源级暗号一并逐一告知用户（不能只报源暗号）。③ 仅在需要完整列定义、连表细节或完整示例 SQL 选表时，才额外调用 datavoice_read_profile（支持 tableIds 批量读 2~3 张候选表）；不要为「拿规则」对全源逐表预读。");
+    }
+    blocks.push(lines.join("\n"));
+  }
+  if (!blocks.length) return "";
+  return [
+    "## 用户引用的数据源内容与数据档案快照（数说插件预读取，只读）",
+    "",
+    "以下是用户通过 @ 引用的数据源对应的【数据档案正式规则】与【真实样本】。注意：数据档案规则是用户本人审批沉淀的业务规范，必须优先遵守：",
+    "",
+    "<referenced-data-sources>",
+    "",
+    ...blocks,
+    "",
+    "</referenced-data-sources>",
+  ].join("\n");
+}
+
+/** 官方 session-reference 同构的 pre-step 消息展开：替换原消息中的标签为 @名称，并紧跟附加上下文 user 消息（只处理 source.kind==='user'，不重复注入）。 */
+export async function expandDataSourceInMessages(messages: any[], store: DataVoiceStore, tenant = "default"): Promise<any[]> {
+  if (!Array.isArray(messages) || !messages.length) return messages;
+  const out: any[] = [];
+  let changed = false;
+  for (let mi = 0; mi < messages.length; mi++) {
+    const m = messages[mi];
+    if (!m || !m.source || m.source.kind !== "user" || !Array.isArray(m.content)) {
+      out.push(m);
+      continue;
+    }
+    // 幂等保护：若这条用户消息后面已经紧跟插件注入的快照消息，说明之前 step 已展开过；
+    // 绝不因首步把 <data_source> 替换成了 @label 就在后续每个 step 重复展开、重打远端 API 与追加冗余上下文
+    const nextMsg = messages[mi + 1];
+    const textSoFar = m.content.filter((b: any) => b && b.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n");
+    if (!textSoFar.includes("<data_source") && nextMsg && nextMsg.source && nextMsg.source.kind === "plugin:data-voice") {
+      // 原始 <data_source> 标签已在上次展开时被替换为 @label，且紧跟了插件注入的快照 → 已展开过，跳过
+      out.push(m);
+      continue;
+    }
+    let anyRef = false;
+    const pendingRefs: ParsedRef[] = [];
+    // 纯手打兜底：对文本里形如 @源ID.表名 / @源名.表名 的写法（用户没点联想胶囊直接打字），若精确匹配已注册源和已知表，也自动展开档案规则与样本
+    const plainJoined = m.content.filter((b: any) => b && b.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n");
+    const plainRefs: ParsedRef[] = [];
+    if (!plainJoined.includes("<data_source") && plainJoined.includes("@")) {
+      try {
+        const allSrc = await store.listSources();
+        const _atRe = /@([A-Za-z0-9_\u4e00-\u9fa5-]{1,64})(?:\.([A-Za-z0-9_\u4e00-\u9fa5-]{1,128}))?/g;
+        const srcTokens: RegExpExecArray[] = [];
+        let _mt: RegExpExecArray | null = null;
+        while ((_mt = _atRe.exec(plainJoined)) !== null) srcTokens.push(_mt);
+        let knownTables: Array<{ sourceId: string; tableId: string }> | null = null;
+        for (const mt of srcTokens) {
+          const sTok = mt[1]; const tTok = mt[2];
+          if (!sTok || sTok.toLowerCase() === "session" || sTok.toLowerCase() === "agent") continue;
+          const hitSrc = allSrc.find((cfg) => String(cfg.id) === sTok || String(cfg.name) === sTok);
+          if (!hitSrc) continue;
+          if (!tTok) {
+            plainRefs.push({ sourceId: hitSrc.id, label: hitSrc.name || hitSrc.id });
+            continue;
+          }
+          if (!knownTables) {
+            try {
+              const tps = await store.listTableProfiles(tenant);
+              knownTables = tps.map((x) => ({ sourceId: x.profile.source_id, tableId: x.tableId }));
+            } catch { knownTables = []; }
+          }
+          const pTables: string[] = (() => { try { const raw = (hitSrc.params as Record<string, unknown> | undefined)?.tables; return Array.isArray(raw) ? raw.map(String) : (typeof raw === 'string' ? raw.split(',') : []).map(x => String(x).trim()).filter(Boolean); } catch { return []; } })();
+          const isKnownTable = knownTables.some((x) => x.sourceId === hitSrc.id && x.tableId === tTok) || pTables.includes(tTok);
+          if (isKnownTable) plainRefs.push({ sourceId: hitSrc.id, tableId: tTok, label: sTok + "." + tTok });
+        }
+      } catch { }
+    }
+    const newContent = m.content.map((blk: any) => {
+      if (!blk || blk.type !== "text" || typeof blk.text !== "string") return blk;
+      if (blk.text.includes("<data_source")) {
+        const parsed = extractDataSourceRefs(blk.text);
+        if (parsed.refs.length) {
+          anyRef = true;
+          for (const r of parsed.refs) pendingRefs.push(r);
+          return { ...blk, text: parsed.cleanText };
+        }
+      }
+      return blk;
+    });
+    if (!anyRef && plainRefs.length) {
+      for (const r of plainRefs) pendingRefs.push(r);
+      anyRef = true;
+    }
+    if (!anyRef) { out.push(m); continue; }
+    changed = true;
+    out.push({ ...m, content: newContent });
+    try {
+      let preTimer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutP = new Promise<string>((resolve) => {
+        preTimer = setTimeout(() => resolve('（数据源预读超时，已跳过自动附加快照；可改用 datavoice_query 按需查询）'), 8000);
+      });
+      const ctxText = await Promise.race([
+        buildDataSourceContextText(store, pendingRefs, tenant),
+        timeoutP,
+      ]).finally(() => { if (preTimer) clearTimeout(preTimer); });
+      if (ctxText) {
+        out.push({
+          id: (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function" ? globalThis.crypto.randomUUID() : "dv-" + Date.now() + "-" + Math.random().toString(16).slice(2)),
+          role: "user",
+          source: { kind: "plugin:data-voice", form: "recall" },
+          content: [{ type: "text", text: ctxText }],
+        });
+      }
+    } catch { }
+  }
+  return changed ? out : messages;
+}

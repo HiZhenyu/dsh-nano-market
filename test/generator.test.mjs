@@ -219,3 +219,68 @@ test("withMeta: category-only meta -> metadata with empty keywords/labels", () =
 test("withMeta: unknown meta field fails loudly (no silent drop)", () => {
   assert.throws(() => withMeta({ name: "x", versions: [] }, { name: "x", meta: { titel: "typo" } }), /unknown meta field/);
 });
+
+// --- npm 未首发 404 跳过 vs 5xx 故障严格报错（离线本地 mock registry 实测 CLI + 官方校验器）---
+import { createServer } from "node:http";
+
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+function runGenCli(env) {
+  return new Promise((resolve) => {
+    execFile(process.execPath, [join(repoRoot, "build", "generate.mjs")], { env: { ...process.env, ...env } }, (err, stdout, stderr) => {
+      resolve({ code: err ? (err.code || 1) : 0, stdout: String(stdout || ""), stderr: String(stderr || "") });
+    });
+  });
+}
+
+async function withMockRegistry(handler, fn) {
+  const srv = createServer(handler);
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const url = "http://127.0.0.1:" + srv.address().port;
+  try { return await fn(url); } finally { await new Promise((resolve) => srv.close(resolve)); }
+}
+
+const goodPackument = {
+  "dist-tags": { latest: "0.2.0" },
+  time: { "0.2.0": "2026-12-27T00:00:00.000Z" },
+  versions: { "0.2.0": { name: "@oh-summy/data-voice", version: "0.2.0", engines: { dsh: ">=0.2.1-rc.4" }, dsh: { bundle: { patch: "./cordis.patch.yml" } } } }
+};
+
+test("npm registry 404（包未首发）：只跳过该条目并告警，其余插件照常输出且通过官方 format-1 校验", async () => {
+  await withMockRegistry((req, res) => {
+    if (req.url.includes(encodeURIComponent("@oh-summy/not-yet-published").replace(/%2F/g, "/")) || req.url.includes("not-yet-published")) {
+      res.writeHead(404, { "Content-Type": "application/json" }); res.end("{\"error\":\"Not found\"}"); return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify(goodPackument));
+  }, async (baseUrl) => {
+    const dir = mkdtempSync(join(tmpdir(), "gen-404-"));
+    const cat = join(dir, "entries.jsonl");
+    const out = join(dir, "dist");
+    const rows = [
+      JSON.stringify({ kind: "npm", name: "@oh-summy/not-yet-published", meta: { title: { en: "T", zh: "T" }, category: "tools", labels: ["mine"] } }),
+      JSON.stringify({ kind: "npm", name: "@oh-summy/data-voice", meta: { title: { en: "DataVoice", zh: "数说" }, category: "tools", labels: ["mine"] } }),
+    ].join("\n") + "\n";
+    writeFileSync(cat, rows);
+    const r = await runGenCli({ CATALOG_PATH: cat, OUT_PATH: out, NPM_REGISTRY_BASE: baseUrl });
+    assert.equal(r.code, 0, "404 不应阻断整市场构建，stderr=" + r.stderr);
+    assert.ok(r.stderr.includes("npm registry 404") && r.stderr.includes("entry omitted"), "应输出明确的 404 跳过告警: " + r.stderr);
+    const doc = JSON.parse(readFileSync(join(out, "index.json"), "utf8"));
+    assert.equal(doc.plugins.length, 1);
+    assert.equal(doc.plugins[0].name, "@oh-summy/data-voice");
+    // 官方 format-1 校验器校验产物（versions 非空）
+    const v = await new Promise((resolve) => execFile(process.execPath, [join(repoRoot, "build", "validate.mjs"), join(out, "index.json")], (err, stdout, stderr) => resolve({ code: err ? 1 : 0, stdout, stderr })));
+    assert.equal(v.code, 0, "官方 format-1 校验必须过: " + v.stderr);
+  });
+});
+
+test("npm registry 5xx（注册表故障）不静默跳过：照常报错失败，防止把已上架插件漏出索引", async () => {
+  await withMockRegistry((_req, res) => {
+    res.writeHead(503, { "Content-Type": "application/json" }); res.end("{\"error\":\"Service Unavailable\"}");
+  }, async (baseUrl) => {
+    const dir = mkdtempSync(join(tmpdir(), "gen-503-"));
+    const cat = join(dir, "entries.jsonl");
+    writeFileSync(cat, JSON.stringify({ kind: "npm", name: "@oh-summy/data-voice", meta: { title: { en: "DataVoice", zh: "数说" }, category: "tools", labels: ["mine"] } }) + "\n");
+    const r = await runGenCli({ CATALOG_PATH: cat, OUT_PATH: join(dir, "dist"), NPM_REGISTRY_BASE: baseUrl });
+    assert.notEqual(r.code, 0, "503 必须失败退出，不能静默漏掉已上架包");
+    assert.ok(r.stderr.includes("npm registry 503"), "错误须含 503 与条目名: " + r.stderr);
+  });
+});

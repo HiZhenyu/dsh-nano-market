@@ -1,0 +1,55 @@
+![Connect multiple data sources into DSH with structured Data Profiles and clear analysis](preview.svg)
+
+## What It Is
+DataVoice is a data analysis workspace built into DeepSeek Harness (DSH). It connects your local files, databases, Feishu/Google Sheets, and BigQuery up front; Data Profiles capture what each table means, how metrics are calculated, and which questions must be asked first. When querying, you can `@` a specific table in chat for direct analysis, or simply describe the business question and let AI pick the right tables, read the rules, and compute with them.
+It solves the three most common failure modes when AI queries databases directly: picking the wrong table due to unclear business scope, inventing metric formulas on its own (such as counting unpaid orders as revenue), and silently guessing ambiguous filters instead of asking.
+
+## Core Capabilities
+
+### 1. Multi-Source Connections: 10 Source Types, Tested Before Saving
+Supports **10 source types**: built-in sample data, local files (CSV / TSV / JSON / JSONL / Excel / Parquet), SQLite, PostgreSQL, MySQL/MariaDB, ClickHouse, BigQuery, Feishu Sheets, Feishu Bitable, and Google Sheets. The add-source page offers side-by-side paths for link detection, local or database connections, spreadsheets/docs, and local files; DataVoice tests connectivity and previews real tables and sample rows before saving, and guides external dependencies on demand without silent installs. Google, Feishu, and database credentials are managed centrally under **Settings → Credentials** in the top right. Sources can be grouped by ownership, kind, or tag, and searched by source, tag, or table name.
+
+### 2. Ready Out of the Box: Two Built-in Sample Sources
+On first launch after installation, DataVoice automatically places two **ready-to-use sample sources with zero external dependencies** into your source list (no PostgreSQL or SQLite server, network, or credentials required; CSV files are generated locally under `builtin-samples/` in the data directory). The two sources cover completely different domains with no overlapping tables, and both **come pre-loaded with active Data Profiles and rules**, so you can try table discovery, clarifying questions, querying, and approval workflows immediately.
+
+| Sample Source | Business Domain | Tables and Row Counts | Analyses to Try |
+|---|---|---|---|
+| **E-commerce Retail Lifecycle (Simulated)** | Retail operations (CSV folder source) | Orders (300 rows), Customers (120), SKU Products (80), Refunds (70), Payment Transactions (260), Logistics (240) | GMV and AOV by channel, campaign lift, member-tier repeat purchase, category gross margin estimates, refund reason rankings, payment success rate and courier transit times |
+| **SaaS Product Ops and Customer Success (Simulated)** | Software operations (CSV folder source) | Accounts (100), Feature Adoption Monthly (300), Support Tickets (200), Releases (48), Service Incidents (36) | Plan and industry mix, module engagement and AI usage intensity, ticket response time and CSAT, release lead time and rollback rate, incident root-cause breakdown |
+
+All sample values, names, brands, and company codes are synthetically generated with a fixed random seed and clearly marked as simulated data in their profiles. You can freely edit or delete these rules or remove either sample source, and DataVoice will never re-add them behind your back on restart. To view just these two sources, click the **`示例数据`** tag under the Tag grouping.
+
+### 3. Data Profiles: Overview Sets Boundaries, Rules Define Logic
+Every table (and every multi-table source) has a Data Profile card, viewable and editable in the sidebar under the Data Profile tab after selecting a table:
+- **Overview**: A one-sentence summary, when to use it, when not to use it, grain (what one row represents), and search keywords — telling AI when to pick or avoid this table. Use **Optimize with AI** to summarize a pasted paragraph, or edit fields manually.
+- **Two layers, clear roles**: The source profile covers dataset-wide positioning and cross-table rules (no per-table grain) and provides a table-purpose directory on multi-table sources for one-click jumps; the table profile covers a single table's grain, overview, and rules. A source with only one table shares that table's profile automatically (no duplicate work) while still surfacing legacy source-level notes.
+- **Rule kinds your way**: Defaults to Business Rule, with suggested kinds such as Calculation Formula, Enum Scenario, Ask-First Rule, Join Rule, and Example SQL — plus any custom kind name (e.g., Finance Standard). Supports adding rules inline, editing in place (preserving the original rule number), and confirmed deletion; Example SQL requires a read-only SQL statement, and other kinds can attach optional SQL templates.
+
+
+### 4. Progressive Table Discovery and Ask-First Rules (Skill: datavoice-table-matching)
+If you simply say "Check this month's sales by channel" without naming a table, AI follows the native Skill's progressive, low-round-trip flow:
+1. Extract 2–5 core business keywords and call the lightweight overview tool to recall top candidate summaries ranked by keyword relevance (returning a clear zero-hit signal rather than dumping everything);
+2. Pick the 2–3 closest candidates and read their full profile rules in one batched call to compare them, applying source-level rules alongside;
+3. When needed, run a single batched read-only SQL call to verify candidates against real sample rows;
+4. When ambiguity arises (matching an Ask-First Rule), **ask you first** (e.g., "Should sales include unpaid orders? For which month?") before computing with formulas, enum mappings, join rules, and reference SQL.
+All querying goes through read-only tools rather than poking around underlying storage paths. SQLite, PostgreSQL, MySQL, BigQuery, and ClickHouse all support native read-only SQL pushdown for exact full-table results; non-SQL sources load a bounded sample into a one-off in-memory database with explicit sample-scope labels.
+
+### 5. Knowledge Capture and Approval: AI Proposes, You Approve (Skill: datavoice-rules-archive)
+Whether you paste notes into Let AI Write Profile and click AI Parse, click Optimize with AI on an overview card, or teach AI a business rule in chat, AI-generated changes land in **Pending Proposals** first and **only take effect after approval** (manually added rules and manual edits apply immediately):
+- **Three-way gatekeeping**: Only stable, reusable rules judged as essential are admitted into pending proposals. One-off ad-hoc filters, specific query result values (data is not a rule), sensitive data, or guesses are rejected without being saved; unverified experiences are held back.
+- **Two ways to approve**: Review items in the Pending Proposals card on the sidebar Data Profile page and Approve, Reject, or Approve All; or, when AI asks in chat "Should I save this to the profile?" and you agree, AI writes it immediately via the review tool on your behalf.
+- **Clean numbering and lossless updates**: Formal rule numbers are assigned only at approval time (first approved, first numbered; no duplicates under concurrency; rejections consume no number). Approving a same-name rule updates it in place keeping its number, overview keywords merge additively (union only), and refreshing the schema only updates column snapshots — never overwriting existing rules or overviews.
+
+### 6. Rules Attached Automatically on @ Mentions, One-Click Query Sessions
+- **@ mentions carry rules automatically**: Pick a source or table with `@` in the composer (or type `@source.table` directly), and before sending, DataVoice places that source/table's active formal rules (including fixed conventions, metric formulas, enum mappings, and SQL) along with compact sample rows into model context, so AI never has to guess or skip rules. Ordinary conversations without references receive zero extra injected messages.
+- **Query Data Modal**: Click Query Data next to the source profile title or in the table detail header to open the query modal directly. It defaults to a plain-text prompt box (switchable to field-by-field templates where you can add or remove rows freely). Click preset chips to fill conditions with one click, choose a workspace (recent workspaces or pick a folder to create a new one) and either a new conversation or an existing one, and launch.
+
+### 7. Restrained Self-Improvement: Never Overwrites, No Background Token Spend by Default
+DataVoice encourages AI to feed metadata gaps back after use, with **strict restraint**: suggestions only arise when AI took many rounds to find the right table, skipped the right table early because its summary was too narrow and had to come back, or when you supplied or corrected context missing from the profile — never nagging on every table use.
+**By default, DataVoice makes no extra LLM judge calls in the background, never competes for your chat model quota, and never interrupts your chat with status reports.** Reflection runs inside the normal conversation via the native Skill, organizing proposals such as keywords to add or scope boundaries to tighten into Pending Proposals, or writing them directly after your explicit consent. Whether to accept, and whether a note belongs in the overview or in rules, is always your decision. An optional `backtrackAutoJudge` config flag (default `false`) is also available for advanced users who explicitly want background trajectory gating and a lightweight judge.
+
+## Roadmap
+The current version focuses on polishing multi-source connections, Data Profiles, and progressive in-chat analysis; next we will deepen data exploration and cross-checking inside analysis, and move toward a reporting stage (standardized reports, chart generation, Feishu doc and HTML report export — see issue #78).
+
+## Security and Local Storage
+All query SQL passes strict read-only validation (rejecting writes, multi-statement bypasses, and dangerous keywords) and never modifies your source data (native SQL pushdown on SQLite, PostgreSQL, MySQL, BigQuery, and ClickHouse). Profiles and settings stay on your machine in the local data directory `~/.datavoice` and DSH plugin settings, **never pushed with any code repository**. Removing a source only unregisters it from the list and leaves profile files on disk intact. See [README.md](../README.md) and [DESIGN.md](../DESIGN.md) for full parameter contracts and architecture.

@@ -1,9 +1,9 @@
 {
   "name": "@oh-summy/nano-market",
-  "version": "0.1.0",
+  "version": "0.2.2",
   "icon": "./icon.svg",
-  "private": true,
-  "description": "Nano Market — the DSH plugin market page: browse, install, enable, disable, and uninstall every plugin registered in this market.",
+  "private": false,
+  "description": "Nano Market — the DSH plugin market page: browse every plugin registered in this market, toggle them on or off, and update them when a new version ships.",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.mjs",
@@ -25,7 +25,7 @@
     "plugin"
   ],
   "scripts": {
-    "build": "tsc --noEmit && tsdown src/index.ts -d lib --format esm && node scripts/gen-snapshot.mjs && node scripts/build-client.mjs",
+    "build": "tsc --noEmit && tsdown src/index.ts -d lib --format esm && node scripts/build-client.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.mjs",
     "gen-snapshot": "node scripts/gen-snapshot.mjs"
@@ -53,5 +53,13 @@
     "icon.svg",
     "lib",
     "locale/*.json"
-  ]
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/oh-summy/dsh-nano-market.git",
+    "directory": "plugins/nano-market"
+  }
 }

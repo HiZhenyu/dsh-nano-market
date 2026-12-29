@@ -1,9 +1,10 @@
 import { spawn, spawnSync } from "node:child_process";
 import net from "node:net";
 import http from "node:http";
+import https from "node:https";
 import crypto from "node:crypto";
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir, hostname, networkInterfaces } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -12,11 +13,19 @@ import { credentialRef } from "@deepseek-ai/dsh-credentials";
 const RUN_DIR = join(homedir(), ".remote-control", "run-plugin");
 const UPSTREAM_HOST = "127.0.0.1:3080";
 const UPSTREAM = "http://127.0.0.1:3080";
-const TUNNEL_ENTRY = "http://127.0.0.1:4080";
 const GATE_PORT = 4080;
+const TUNNEL_ENTRY = `http://127.0.0.1:${GATE_PORT}`;
 const LOGIN_PORT = 9091;
 const URL_TIMEOUT_MS = 45e3;
 const RESPAWN_DELAY_MS = 5e3;
+const RESPAWN_MAX_DELAY_MS = 6e4;
+const DOWN_NOTIFY_INTERVAL_MS = 6e5;
+const SHUTDOWN_NOTIFY_TIMEOUT_MS = 3500;
+const URL_POLL_MS = 2e3;
+const STABILITY_MS = 3e4;
+const INCIDENT_CLOSE_MS = 6e5;
+const INCIDENT_WATCHDOG_MS = 15e3;
+const UPSTREAM_CHECK_TTL_MS = 1500;
 const LOGIN_LOCK_MS = 3e5;
 const LOGIN_MAX_FAILS = 5;
 const REVEAL_FREQ_MS = 6e4;
@@ -35,22 +44,94 @@ const CORS_ORIGINS = /* @__PURE__ */ new Set([
 	"http://localhost:3080",
 	"http://[::1]:3080"
 ]);
+const FEISHU_BASE = "https://open.feishu.cn";
 const PASSWORD_REF = credentialRef("DSH_REMOTE_PASSWORD");
 const SESSION_REF = credentialRef("DSH_REMOTE_SESSION_SECRET");
 const WEBHOOK_REF = credentialRef("DSH_REMOTE_WEBHOOK_URL");
 const APP_SECRET_REF = credentialRef("DSH_REMOTE_APP_SECRET");
-/** Turn Feishu send errors into an actionable message without hiding the raw response. */
+/**
+* 把飞书发消息错误转成「可执行下一步」的可读说明，同时原样保留 code / msg / log_id 供排查（Issue #40）。
+* - 已知错误给精确建议：99992361=跨应用 open_id 混用；230002=机器人不在目标群；
+*   230013=用户不可达（可用范围/权限停用/离职停用等）；230018=发言受限（群限制/禁言/被移出等多种可能，不武断归因单一原因）。
+* - 未知错误码不翻译硬猜，只保留原始 code/msg/log_id。
+*/
 function explainFeishuError(code, message = "", logId = "") {
 	const hints = {
-		"99992361": "open_id 不属于当前通知应用，请用 notifyAppId 对应的应用重新获取",
+		"99992361": "open_id 不属于当前通知应用（notifyAppId），请用同一应用重新获取 open_id",
 		"230002": "通知机器人不在目标群，请先把机器人加入该群",
-		"230018": "群设置禁止机器人发言，请允许机器人发言后重试",
-		"230013": "目标用户不在当前机器人可用范围，请检查应用可用范围"
+		"230018": "机器人发言受限：可能群设置限制发言、机器人被禁言或已被移出群，请检查群成员与发言设置",
+		"230013": "目标用户不可达：可能不在当前应用可用范围内、相关权限已停用或用户已离职/停用，请检查应用可用范围与用户状态"
 	};
-	const raw = message || "unknown";
+	const raw = String(message || "unknown");
 	const hint = hints[String(code)];
-	const suffix = `（code ${String(code)}${logId ? `，log_id ${logId}` : ""}）`;
-	return `发送失败：${hint ? `${hint}；` : ""}${raw}${suffix}`;
+	const base = "发送失败 code " + String(code) + "：" + raw;
+	const withHint = hint ? base + "（建议：" + hint + "）" : base;
+	return logId ? withHint + "（log_id: " + logId + "）" : withHint;
+}
+/** 飞书 log_id 优先读官方嵌套结构 error.log_id，兼容顶层 log_id 兜底（review 修正点 1）。 */
+function extractFeishuLogId(payload) {
+	const p = payload && typeof payload === "object" ? payload : {};
+	const inner = p.error && typeof p.error === "object" ? p.error : {};
+	return String(inner.log_id || p.log_id || "");
+}
+/**
+* 校验发消息接口返回体：code===0 正常返回；非 0 抛带 permanent 标记的可读错误。
+* 权限/参数/接收者路由类错误是永久错误，上层不得再空转 4 次重试拖 30 秒。
+*/
+function assertFeishuSendOk(sendJson) {
+	const j = sendJson && typeof sendJson === "object" ? sendJson : {};
+	const code = Number(j.code ?? -1);
+	if (code === 0) return;
+	const msg = String(j.msg || "unknown");
+	const logId = extractFeishuLogId(j);
+	const permanent = code === 99991672 || code === 99991661 || code === 99992361 || code === 230002 || code === 230013 || code === 230018 || /scope|权限|not found|invalid receive_id/i.test(msg);
+	const suffix = !permanent ? "（若为权限问题，请确认应用已开通 im:message 发消息权限；凭据有效不代表接收人可达）" : "";
+	const err = new Error(explainFeishuError(code, msg, logId) + suffix);
+	err.permanent = permanent;
+	err.feishuCode = code;
+	if (logId) err.logId = logId;
+	throw err;
+}
+/**
+* 按「当前通知通道」严格解析唯一接收者（Issue #38，纯函数，所有自动事件与手动测试通知共用）：
+* - group：有 notifyChatId 才走应用身份发群；没有 chatId 时只看 webhook，绝不回退到私聊 openId；
+* - dm：只用 notifyOpenId（ou_ → open_id，on_ → union_id），绝不再因为残留 notifyChatId 把私聊通知发进旧群！
+*/
+function resolveNotifyTarget(input) {
+	const channel = input.channel || "off";
+	if (channel === "off") return {
+		kind: "error",
+		error: "通知未开启"
+	};
+	if (channel === "group") {
+		const cid = String(input.notifyChatId || "").trim();
+		if (cid) return {
+			kind: "app",
+			receiveId: cid,
+			receiveIdType: "chat_id"
+		};
+		if (input.hasWebhook) return { kind: "webhook" };
+		return {
+			kind: "error",
+			error: "群聊未配置：点「拉取群列表」选群（走应用），或填群机器人 webhook 地址"
+		};
+	}
+	if (channel === "dm") {
+		const oid = String(input.notifyOpenId || "").trim();
+		if (!oid) return {
+			kind: "error",
+			error: "私聊需要 open_id（开放平台消息日志里可查）——不会回退使用群里残留的 chat_id"
+		};
+		return {
+			kind: "app",
+			receiveId: oid,
+			receiveIdType: oid.startsWith("on_") ? "union_id" : "open_id"
+		};
+	}
+	return {
+		kind: "error",
+		error: "未知通知通道：" + String(channel)
+	};
 }
 const inject = ["credentials"];
 const Config = z.object({
@@ -68,7 +149,11 @@ const Config = z.object({
 	notifyChatId: z.string().default("").describe("群通知 chat_id（页面「拉取群列表」自动填）"),
 	notifyChatName: z.string().default("").describe("群通知显示名（随 chat_id 保存）"),
 	autoRestart: z.boolean().default(true).describe("隧道进程意外退出时自动重拉（默认开）"),
-	sessionDays: z.number().int().min(1).max(30).default(7).describe("远程会话有效天数（1-30，不可永久）")
+	tunnelMode: z.enum(["quick", "named"]).default("quick").describe("隧道模式：quick=临时隧道（免账号，地址随重启变化）；named=固定域名（自有域名恒定地址，需 Cloudflare 授权）"),
+	tunnelHostname: z.string().default("").describe("固定隧道的接入域名（如 pc.example.com，需已托管在 Cloudflare；quick 模式留空）"),
+	tunnelName: z.string().default("dsh-remote").describe("Cloudflare 命名隧道的隧道名（named 模式用，同名隧道不存在时自动创建）"),
+	sessionDays: z.number().int().min(1).max(30).default(7).describe("远程会话有效天数（1-30，不可永久）"),
+	alias: z.string().max(64).default("").describe("机器别名：飞书推送卡片与登录页显示的简称（留空只显示主机名 · IP）")
 });
 function cliBinPath() {
 	return fileURLToPath(new URL("../bin/dsh-web.mjs", import.meta.url));
@@ -76,7 +161,8 @@ function cliBinPath() {
 const DSH_BIN_DIR = join(homedir(), ".dsh", "bin");
 const CLI_LINK = join(DSH_BIN_DIR, "dsh-web");
 const NPM_BIN = join(homedir(), ".npm-global", "bin", "dsh-web");
-function ensureLink(ctx, linkPath, target, ownStaleMarker = "") {
+const LEGACY_GATEWAY_BIN_DIR = join(homedir(), ".remote-control", "app", "bin");
+function ensureLink(ctx, linkPath, target, ownStaleMarker = "", legacyTakeoverMarker = "") {
 	let st = null;
 	try {
 		st = lstatSync(linkPath);
@@ -97,6 +183,20 @@ function ensureLink(ctx, linkPath, target, ownStaleMarker = "") {
 			unlinkSync(linkPath);
 			symlinkSync(target, linkPath);
 			say(ctx, "info", `[dsh-remote] 接管旧安装残留的悬空链 ${linkPath}（原指向 ${stale}）`);
+			return "created";
+		}
+	}
+	if (legacyTakeoverMarker && st.isSymbolicLink()) {
+		let legacy = "";
+		try {
+			legacy = String(readlinkSync(linkPath));
+		} catch {
+			legacy = "";
+		}
+		if (legacy.includes(legacyTakeoverMarker)) {
+			unlinkSync(linkPath);
+			symlinkSync(target, linkPath);
+			say(ctx, "info", "[dsh-remote] 升级退役网关的遗留命令链接 " + linkPath + "（原指向 " + legacy + "）——旧独立网关已退役");
 			return "created";
 		}
 	}
@@ -122,7 +222,7 @@ function materializeCli(ctx) {
 		try {
 			mkdirSync(dirname(NPM_BIN), { recursive: true });
 		} catch {}
-		const npmLink = ensureLink(ctx, NPM_BIN, CLI_LINK);
+		const npmLink = ensureLink(ctx, NPM_BIN, CLI_LINK, "", LEGACY_GATEWAY_BIN_DIR);
 		if (npmLink === "ok" || npmLink === "created") say(ctx, "info", "[dsh-remote] 命令已就绪：dsh-web（dsh-web help 看全部命令）");
 	} catch (e) {
 		say(ctx, "warn", "[dsh-remote] dsh-web 命令物化失败：" + e.message);
@@ -147,6 +247,171 @@ function findBinary(config, name) {
 	for (const p of candidates) if (p && existsSync(p)) return p;
 	return name;
 }
+const CF_RELEASE_BASE = "https://github.com/cloudflare/cloudflared/releases/latest/download";
+const DEPS_BIN_DIR = join(homedir(), ".remote-control", "bin");
+const DEPS_SIZE_LIMIT = 314572800;
+function cloudflaredAsset(platform, arch) {
+	const a = arch === "arm64" ? "arm64" : arch === "x64" ? "amd64" : "";
+	if (!a) return null;
+	if (platform === "darwin") return {
+		url: `${CF_RELEASE_BASE}/cloudflared-darwin-${a}.tgz`,
+		extract: "tgz"
+	};
+	if (platform === "linux") return {
+		url: `${CF_RELEASE_BASE}/cloudflared-linux-${a}`,
+		extract: "raw"
+	};
+	return null;
+}
+function caddyDownloadUrl(platform, arch) {
+	const a = arch === "arm64" ? "arm64" : arch === "x64" ? "amd64" : "";
+	if (!a) return null;
+	if (platform === "darwin" || platform === "linux") return `https://caddyserver.com/api/download?os=${platform}&arch=${a}`;
+	return null;
+}
+function binaryMissing(name, config) {
+	const p = findBinary(config, name);
+	if (p !== name && existsSync(p)) return false;
+	const w = spawnSync("which", [name], {
+		encoding: "utf8",
+		timeout: 5e3
+	});
+	return !(w.status === 0 && (w.stdout || "").trim());
+}
+function downloadBuffer(urlStr, timeoutMs = 3e5, redirects = 0) {
+	return new Promise((resolve, reject) => {
+		if (redirects > 5) {
+			reject(/* @__PURE__ */ new Error("重定向过多：" + urlStr.slice(0, 80)));
+			return;
+		}
+		let u;
+		try {
+			u = new URL(urlStr);
+		} catch {
+			reject(/* @__PURE__ */ new Error("非法下载地址：" + urlStr.slice(0, 80)));
+			return;
+		}
+		const req = (u.protocol === "https:" ? https : http).get({
+			hostname: u.hostname.replace(/^\[|\]$/g, ""),
+			port: u.port || (u.protocol === "https:" ? 443 : 80),
+			path: u.pathname + u.search,
+			headers: { "User-Agent": "dsh-remote-deps" },
+			agent: false
+		}, (res) => {
+			const status = res.statusCode || 0;
+			if (status >= 300 && status < 400 && res.headers.location) {
+				res.resume();
+				downloadBuffer(new URL(res.headers.location, u).toString(), timeoutMs, redirects + 1).then(resolve, reject);
+				return;
+			}
+			if (status !== 200) {
+				res.resume();
+				reject(/* @__PURE__ */ new Error("下载失败 HTTP " + status + "：" + urlStr.slice(0, 90)));
+				return;
+			}
+			const chunks = [];
+			let size = 0;
+			const timer = setTimeout(() => req.destroy(/* @__PURE__ */ new Error("下载超时（" + Math.round(timeoutMs / 1e3) + "s）")), timeoutMs);
+			res.on("data", (c) => {
+				chunks.push(c);
+				size += c.length;
+				if (size > DEPS_SIZE_LIMIT) req.destroy(/* @__PURE__ */ new Error("下载体积异常（>300MB）"));
+			});
+			res.on("end", () => {
+				clearTimeout(timer);
+				resolve(Buffer.concat(chunks));
+			});
+			res.on("error", (e) => {
+				clearTimeout(timer);
+				reject(e);
+			});
+		});
+		req.on("error", (e) => reject(e));
+	});
+}
+let depsInstallState = {
+	running: false,
+	targets: [],
+	startedAt: 0,
+	log: [],
+	error: ""
+};
+async function installOneBinary(name) {
+	const plat = process.platform;
+	const asset = name === "cloudflared" ? cloudflaredAsset(plat, process.arch) : caddyDownloadUrl(plat, process.arch);
+	if (!asset) throw new Error("不支持的平台：" + plat + "/" + process.arch);
+	const url = typeof asset === "string" ? asset : asset.url;
+	const extract = typeof asset === "string" ? "raw" : asset.extract;
+	depsInstallState.log.push(`[${name}] 下载 ${url.slice(0, 110)} …`);
+	const buf = await downloadBuffer(url);
+	depsInstallState.log.push(`[${name}] 下载完成（${Math.round(buf.length / 1024 / 1024)}MB）`);
+	mkdirSync(DEPS_BIN_DIR, { recursive: true });
+	const dest = join(DEPS_BIN_DIR, name);
+	const tmp = dest + ".download";
+	if (extract === "tgz") {
+		const tgz = tmp + ".tgz";
+		const stage = tmp + ".stage";
+		try {
+			writeFileSync(tgz, buf);
+			mkdirSync(stage, { recursive: true });
+			const r = spawnSync("tar", [
+				"-xzf",
+				tgz,
+				"-C",
+				stage
+			], {
+				encoding: "utf8",
+				timeout: 6e4
+			});
+			if (r.status !== 0) throw new Error("解压失败（tar）：" + (r.stderr || r.stdout || "").slice(0, 120));
+			const extracted = join(stage, name);
+			if (!existsSync(extracted)) throw new Error("压缩包内未找到 " + name);
+			renameSync(extracted, tmp);
+		} finally {
+			try {
+				rmSync(tgz, { force: true });
+			} catch {}
+			try {
+				rmSync(stage, {
+					recursive: true,
+					force: true
+				});
+			} catch {}
+		}
+	} else writeFileSync(tmp, buf);
+	chmodSync(tmp, 493);
+	const v = spawnSync(tmp, ["--version"], {
+		encoding: "utf8",
+		timeout: 15e3
+	});
+	if (v.status !== 0) {
+		try {
+			rmSync(tmp, { force: true });
+		} catch {}
+		throw new Error(name + " 安装后自检失败（--version 异常）：" + (v.stderr || v.stdout || "").slice(0, 120));
+	}
+	renameSync(tmp, dest);
+	depsInstallState.log.push(`[${name}] 安装完成：` + String(v.stdout || "").trim().slice(0, 60));
+}
+async function runDepsInstall(ctx, targets) {
+	depsInstallState = {
+		running: true,
+		targets: [...targets],
+		startedAt: Date.now(),
+		log: [],
+		error: ""
+	};
+	(async () => {
+		try {
+			for (const t of targets) await installOneBinary(t);
+			pushEvent("init", "组件安装完成：" + targets.join("、") + "（用时 " + Math.round((Date.now() - depsInstallState.startedAt) / 1e3) + "s）");
+		} catch (e) {
+			depsInstallState.error = e.message;
+			pushEvent("down", "组件安装失败：" + depsInstallState.error);
+		}
+		depsInstallState.running = false;
+	})();
+}
 function hex(bytes) {
 	return crypto.randomBytes(bytes).toString("hex");
 }
@@ -166,6 +431,17 @@ async function readBody(req, limit = BODY_LIMIT) {
 	return body;
 }
 const events = [];
+function loadEvents() {
+	try {
+		const prev = JSON.parse(readFileSync(join(RUN_DIR, "events.json"), "utf8"));
+		if (!Array.isArray(prev)) return;
+		for (const e of prev.slice(0, 20)) if (e && typeof e.time === "string" && typeof e.detail === "string") events.push({
+			time: e.time,
+			type: String(e.type || ""),
+			detail: e.detail
+		});
+	} catch {}
+}
 function pushEvent(type, detail) {
 	events.unshift({
 		time: (/* @__PURE__ */ new Date()).toISOString().replace("T", " ").slice(0, 19),
@@ -174,28 +450,290 @@ function pushEvent(type, detail) {
 	});
 	if (events.length > 20) events.pop();
 	try {
-		writeFileSync(join(RUN_DIR, "events.json"), JSON.stringify(events, null, 2));
+		const tmp = join(RUN_DIR, "events.json.tmp");
+		writeFileSync(tmp, JSON.stringify(events, null, 2));
+		renameSync(tmp, join(RUN_DIR, "events.json"));
 	} catch {}
 }
 let cfg = {};
 let currentUrl = "";
+let lastAnnouncedUrl = "";
 let sessionSecret = "";
+let toggleBusy = false;
+let cfLoginChild = null;
+let cfLoginUrl = "";
+function signSession(exp, secret) {
+	const payload = Buffer.from(String(exp)).toString("base64url");
+	return `v1.${payload}.${crypto.createHmac("sha256", secret).update(payload).digest("base64url")}`;
+}
+function verifySession(token, secret, now = Date.now()) {
+	const m = /^v1\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(token);
+	if (!m) return false;
+	const sig = crypto.createHmac("sha256", secret).update(m[1]).digest("base64url");
+	if (!timingSafeEq(m[2], sig)) return false;
+	const exp = Number(Buffer.from(m[1], "base64url").toString("utf8"));
+	return Number.isFinite(exp) && exp > now;
+}
 let dshSessionSecret = "";
 let password = "";
-let caddyChild = null;
-let cloudflaredChild = null;
-let loginServer = null;
+let gen = {
+	dead: false,
+	caddy: null,
+	tunnel: null,
+	server: null,
+	watchdog: null
+};
 let urlTimer = null;
 let stopping = false;
 let fiberAlive = null;
 const timers = /* @__PURE__ */ new Set();
 const failCounts = /* @__PURE__ */ new Map();
 const revealAt = /* @__PURE__ */ new Map();
+let failStreak = 0;
+let stabilityTimer = null;
+let gateFailStreak = 0;
+let caddyStartedAt = 0;
+let cloudflaredStartedAt = 0;
+let lastFailReason = "";
+let lastNotifyError = "";
+let incident = newIncidentState();
+let shutdownNotified = false;
+let incidentTimer = null;
+let upstreamReady = true;
+let upstreamCheckedAt = 0;
 function notifyText() {
 	return password;
 }
 const MARKET_URL = "https://github.com/oh-summy/dsh-nano-market";
-function cardFor(title, color, lines, url, note) {
+function primaryLanIp() {
+	for (const list of Object.values(networkInterfaces())) for (const net of list ?? []) if (net.family === "IPv4" && !net.internal) return net.address;
+	return "";
+}
+const MACHINE_HOST = hostname();
+const MACHINE_IP = primaryLanIp();
+function applyCapturedUrl(url, lastAnnouncedUrl) {
+	const announce = url !== lastAnnouncedUrl;
+	return {
+		currentUrl: url,
+		changed: lastAnnouncedUrl !== "" && announce,
+		announce
+	};
+}
+const RESERVED_TUNNEL_HOSTS = /* @__PURE__ */ new Set([
+	"api",
+	"www",
+	"blog",
+	"docs",
+	"help"
+]);
+function isTunnelLabel(label) {
+	const l = String(label || "").toLowerCase();
+	if (!l) return false;
+	if (RESERVED_TUNNEL_HOSTS.has(l)) return false;
+	if (l.startsWith("api")) return false;
+	return l.includes("-") || /\d/.test(l);
+}
+function extractTunnelUrl(logText) {
+	for (const line of String(logText || "").split("\n")) {
+		const m = /https:\/\/([a-z0-9-]+)\.trycloudflare\.com/i.exec(line);
+		if (!m) continue;
+		if (!isTunnelLabel(m[1])) continue;
+		return "https://" + m[1].toLowerCase() + ".trycloudflare.com";
+	}
+	return "";
+}
+function cfCertPath() {
+	return join(homedir(), ".cloudflared", "cert.pem");
+}
+function namedConfigFile() {
+	return join(RUN_DIR, "cloudflared-named.yml");
+}
+function isValidHostname(input) {
+	const s = String(input || "").trim().toLowerCase();
+	if (!s || s.length > 253) return false;
+	const labels = s.split(".");
+	if (labels.length < 2) return false;
+	return labels.every((l) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(l));
+}
+function sanitizeTunnelName(input) {
+	return String(input || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+}
+function parseTunnelList(stdout) {
+	try {
+		const j = JSON.parse(String(stdout || "[]"));
+		if (!Array.isArray(j)) return [];
+		return j.filter((x) => x && typeof x.id === "string" && typeof x.name === "string").map((x) => ({
+			id: x.id,
+			name: x.name
+		}));
+	} catch {
+		return [];
+	}
+}
+function extractLoginUrl(logText) {
+	const m = /https:\/\/dash\.cloudflare\.com\/argotunnel\?[^\s"']+/i.exec(String(logText || ""));
+	return m ? m[0] : "";
+}
+function logHasRegisteredConnection(logText) {
+	return /Registered tunnel connection/i.test(String(logText || ""));
+}
+function renderNamedConfig(tunnelId, credentialsFile, tunnelHostname) {
+	return `tunnel: ${tunnelId}
+credentials-file: ${credentialsFile}
+ingress:
+  - hostname: ${tunnelHostname}
+    service: http://127.0.0.1:${GATE_PORT}
+  - service: http_status:404
+`;
+}
+function namedTunnelArgs(configPath, tunnelName) {
+	return [
+		"tunnel",
+		"--config",
+		configPath,
+		"--no-autoupdate",
+		"--protocol",
+		"http2",
+		"run",
+		tunnelName
+	];
+}
+function describeTunnelFailure(logText) {
+	try {
+		const text = String(logText || "");
+		const m = /failed to request quick Tunnel:?\s*([^\n]*)/i.exec(text) || /\b(?:ERR|FATAL|ERROR)\b[:\s]+([^\n]*)/i.exec(text) || /\berror:\s*([^\n]*)/i.exec(text);
+		const raw = String(m && m[1] || "").trim().replace(/["']+$/, "");
+		if (!raw) return "";
+		let reason = "";
+		if (/connection reset by peer/i.test(raw)) reason = "连接被重置";
+		else if (/no such host/i.test(raw)) reason = "DNS 解析失败";
+		else if (/timeout|timed out/i.test(raw)) reason = "连接超时";
+		else if (/connection refused/i.test(raw)) reason = "连接被拒绝";
+		else if (/forbidden|unauthorized/i.test(raw)) reason = "被拒绝";
+		else if (/certificate|tls|ssl/i.test(raw)) reason = "TLS 握手失败";
+		const tail = raw.length > 140 ? raw.slice(0, 140) + "…" : raw;
+		return reason ? reason + "：" + tail : tail;
+	} catch {
+		return "";
+	}
+}
+function respawnDelayMs(attempt) {
+	const n = Math.max(0, Math.floor(Number(attempt) || 0));
+	return Math.min(RESPAWN_DELAY_MS * Math.pow(2, n), RESPAWN_MAX_DELAY_MS);
+}
+function newIncidentState() {
+	return {
+		open: false,
+		lastFailureAt: 0,
+		lastDownAt: 0,
+		lastRecoveredAt: 0,
+		lastWasRecovered: false
+	};
+}
+function incidentOnFailure(s, now, intervalMs = DOWN_NOTIFY_INTERVAL_MS) {
+	if (!s.open) return {
+		state: {
+			open: true,
+			lastFailureAt: now,
+			lastDownAt: now,
+			lastRecoveredAt: s.lastRecoveredAt,
+			lastWasRecovered: false
+		},
+		notify: true
+	};
+	const notify = s.lastWasRecovered || now - s.lastDownAt >= intervalMs;
+	return {
+		state: {
+			...s,
+			lastFailureAt: now,
+			lastDownAt: notify ? now : s.lastDownAt,
+			lastWasRecovered: false
+		},
+		notify
+	};
+}
+function incidentOnRecovery(s, now, intervalMs = DOWN_NOTIFY_INTERVAL_MS) {
+	const notify = s.open && now - s.lastRecoveredAt >= intervalMs;
+	return {
+		state: {
+			...s,
+			lastRecoveredAt: notify ? now : s.lastRecoveredAt,
+			lastWasRecovered: notify
+		},
+		notify
+	};
+}
+function incidentOnHealthy(s, now, closeMs = INCIDENT_CLOSE_MS) {
+	if (!s.open) return {
+		state: s,
+		closed: false
+	};
+	if (now - s.lastFailureAt < closeMs) return {
+		state: s,
+		closed: false
+	};
+	return {
+		state: {
+			...newIncidentState(),
+			lastDownAt: s.lastDownAt,
+			lastRecoveredAt: s.lastRecoveredAt
+		},
+		closed: true
+	};
+}
+function findOwnedPids(psOutput, opts) {
+	const found = [];
+	for (const line of String(psOutput || "").split("\n")) {
+		const m = /^\s*(\d+)\s+(.*)$/.exec(line);
+		if (!m) continue;
+		const pid = Number(m[1]);
+		if (!pid || pid === process.pid) continue;
+		const argv = m[2].trim().split(/\s+/);
+		const bin = (argv[0] || "").split("/").pop() || "";
+		if (bin === "caddy") {
+			const i = argv.indexOf("--config");
+			if (i >= 0 && argv[i + 1] === opts.caddyConfigPath) found.push(pid);
+			continue;
+		}
+		if (bin === "cloudflared") {
+			const args = argv.slice(1);
+			if (opts.tunnelConfigPath && opts.tunnelName) {
+				const expectNamed = namedTunnelArgs(opts.tunnelConfigPath, opts.tunnelName);
+				if (args.length === expectNamed.length && args.every((a, i) => a === expectNamed[i])) {
+					found.push(pid);
+					continue;
+				}
+			}
+			const expect = [
+				"tunnel",
+				"--url",
+				opts.tunnelEntry,
+				"--no-autoupdate",
+				"--protocol",
+				"http2"
+			];
+			if (args.length !== expect.length) continue;
+			if (!args.every((a, i) => a === expect[i])) continue;
+			found.push(pid);
+		}
+	}
+	return found;
+}
+function maskIp(ip) {
+	const parts = ip.split(".");
+	return parts.length === 4 ? parts.slice(0, 2).join(".") + ".***.***" : ip;
+}
+function formatMachineLine(alias, host, ip) {
+	return [
+		alias?.trim(),
+		host,
+		ip ? maskIp(ip) : ""
+	].filter(Boolean).join(" · ");
+}
+function machineLine(alias) {
+	return formatMachineLine(alias, MACHINE_HOST, MACHINE_IP);
+}
+function cardFor(title, color, lines, note) {
 	const elements = [];
 	for (const line of lines) if (line === "---") elements.push({ tag: "hr" });
 	else elements.push({
@@ -235,73 +773,188 @@ function cardFor(title, color, lines, url, note) {
 		elements
 	};
 }
-async function sendWebhook(card) {
+async function sendWebhook(card, timeoutMs = FETCH_TIMEOUT_MS) {
 	const hook = await getSecret(WEBHOOK_REF);
 	if (!hook) throw new Error("还没有填 webhook 地址——在下方通知设置里粘贴");
-	const res = await fetch(hook, {
+	const r = await directRequest(hook, {
 		method: "POST",
-		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify({
 			msg_type: "interactive",
 			card
 		}),
-		signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+		timeoutMs
 	});
-	if (!res.ok) throw new Error("webhook HTTP " + res.status);
+	if (r.status < 200 || r.status >= 300) throw new Error("webhook HTTP " + r.status);
 }
-async function getTenantToken() {
+let tenantToken = "";
+let tenantTokenAt = 0;
+const TENANT_TOKEN_TTL_MS = 54e5;
+async function getTenantToken(timeoutMs = FETCH_TIMEOUT_MS) {
+	if (tenantToken && Date.now() - tenantTokenAt < TENANT_TOKEN_TTL_MS) return tenantToken;
 	const appId = cfg.notifyAppId || "";
 	const appSecret = await getSecret(APP_SECRET_REF);
 	if (!appId || !appSecret) throw new Error("App ID / App Secret 未配置（先在通知设置里填好）");
-	const tokenJson = await (await fetch("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal", {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({
-			app_id: appId,
-			app_secret: appSecret
-		}),
-		signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
-	})).json();
+	const tokenJson = await postJson(FEISHU_BASE + "/open-apis/auth/v3/tenant_access_token/internal", {
+		app_id: appId,
+		app_secret: appSecret
+	}, {}, timeoutMs);
 	if (!tokenJson.tenant_access_token) throw new Error("凭据无效或权限缺失：" + (tokenJson.msg || "unknown"));
-	return tokenJson.tenant_access_token;
+	tenantToken = tokenJson.tenant_access_token;
+	tenantTokenAt = Date.now();
+	return tenantToken;
 }
-async function sendApp(card) {
-	const receiveId = cfg.notifyChatId || cfg.notifyOpenId;
-	if (!receiveId) throw new Error("接收者未配置：点「拉取群列表」选群，或填私聊 open_id / union_id");
-	const receiveIdType = cfg.notifyChatId ? "chat_id" : String(receiveId).startsWith("on_") ? "union_id" : "open_id";
-	const token = await getTenantToken();
-	const sendJson = await (await fetch(`https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=${receiveIdType}`, {
+async function sendApp(card, target, timeoutMs = FETCH_TIMEOUT_MS) {
+	if (!target.receiveId) throw new Error("接收者未配置：请按当前通道补齐 chat_id 或 open_id");
+	const token = await getTenantToken(timeoutMs);
+	assertFeishuSendOk(await postJson(`${FEISHU_BASE}/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(target.receiveIdType)}`, {
+		receive_id: target.receiveId,
+		msg_type: "interactive",
+		content: JSON.stringify(card)
+	}, { Authorization: "Bearer " + token }, timeoutMs));
+}
+function directRequest(urlStr, opts) {
+	const u = new URL(urlStr);
+	const mod = u.protocol === "https:" ? https : http;
+	const timeoutMs = opts.timeoutMs ?? FETCH_TIMEOUT_MS;
+	return new Promise((resolve, reject) => {
+		let settled = false;
+		let body = "";
+		const finish = (err, status = 0, text = "") => {
+			if (settled) return;
+			settled = true;
+			if (err) reject(err);
+			else resolve({
+				status,
+				text
+			});
+		};
+		const req = mod.request({
+			hostname: u.hostname.replace(/^\[|\]$/g, ""),
+			port: u.port || (u.protocol === "https:" ? 443 : 80),
+			path: u.pathname + u.search,
+			method: opts.method || "GET",
+			headers: opts.headers,
+			agent: false
+		}, (res) => {
+			res.setEncoding("utf8");
+			res.on("data", (c) => {
+				body += c;
+				if (body.length > BODY_LIMIT) req.destroy(/* @__PURE__ */ new Error("响应体超过上限"));
+			});
+			res.on("end", () => finish(null, res.statusCode || 0, body));
+			res.on("error", (e) => finish(e));
+		});
+		const total = setTimeout(() => req.destroy(/* @__PURE__ */ new Error("请求总超时（" + Math.round(timeoutMs / 1e3) + "s）")), timeoutMs);
+		total.unref?.();
+		req.setTimeout(timeoutMs, () => req.destroy(/* @__PURE__ */ new Error("请求超时（" + Math.round(timeoutMs / 1e3) + "s）")));
+		req.on("close", () => clearTimeout(total));
+		req.on("error", (e) => finish(e));
+		if (opts.body) req.write(opts.body);
+		req.end();
+	});
+}
+async function postJson(url, payload, headers = {}, timeoutMs = FETCH_TIMEOUT_MS) {
+	const r = await directRequest(url, {
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
-			Authorization: "Bearer " + token
+			...headers
 		},
-		body: JSON.stringify({
-			receive_id: receiveId,
-			msg_type: "interactive",
-			content: JSON.stringify(card)
-		}),
-		signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
-	})).json();
-	if (sendJson.code !== 0) throw new Error(explainFeishuError(sendJson.code, sendJson.msg, sendJson.log_id));
+		body: JSON.stringify(payload),
+		timeoutMs
+	});
+	try {
+		return JSON.parse(r.text || "{}");
+	} catch {
+		throw new Error("响应不是合法 JSON（HTTP " + r.status + "）：" + r.text.slice(0, 80));
+	}
 }
-async function sendNotify(ctx, event, url) {
+function errText(e) {
+	const err = e;
+	const msg = String(err?.message || e);
+	const cause = err?.cause;
+	const detail = cause ? String(cause.code || cause.message || "") : "";
+	if (!detail) return msg;
+	if (/ECONNREFUSED/.test(detail)) return msg + "（本机代理端口拒绝连接——代理是不是没开？）";
+	return msg + "（" + detail + "）";
+}
+const NOTIFY_RETRY_DELAYS_MS = [
+	0,
+	2e3,
+	8e3,
+	2e4
+];
+function sleepManaged(ms) {
+	return new Promise((resolve) => {
+		const t = setTimeout(() => {
+			timers.delete(t);
+			resolve();
+		}, ms);
+		timers.add(t);
+		if (typeof t.unref === "function") t.unref();
+	});
+}
+function hostAlive() {
+	return fiberAlive ? fiberAlive() : false;
+}
+async function sendNotifyWithRetry(ctx, event, url, extra) {
+	if ((cfg.notifyChannel || "off") === "off") return false;
+	let lastError = "";
+	for (let i = 0; i < NOTIFY_RETRY_DELAYS_MS.length; i++) {
+		if (NOTIFY_RETRY_DELAYS_MS[i] > 0) await sleepManaged(NOTIFY_RETRY_DELAYS_MS[i]);
+		if (stopping || !hostAlive()) return false;
+		const r = await sendNotify(ctx, event, url, extra, i < NOTIFY_RETRY_DELAYS_MS.length - 1);
+		if (r.ok) return true;
+		lastError = r.error || "";
+		if (r.permanent) break;
+	}
+	pushEvent("notify", `投递失败（${NOTIFY_RETRY_DELAYS_MS.length} 次尝试）：${lastError}`);
+	say(ctx, "warn", `[dsh-remote] 通知投递失败（已尝试 ${NOTIFY_RETRY_DELAYS_MS.length} 次）：${event}`);
+	return false;
+}
+async function sendNotify(ctx, event, url, extra, quiet = false, timeoutMs = FETCH_TIMEOUT_MS) {
 	const channel = cfg.notifyChannel || "off";
 	if (channel === "off") return {
 		ok: false,
 		error: "通知未开启"
 	};
-	const [title, color] = {
+	const [baseTitle, color] = {
 		started: ["远程访问已开启", "green"],
 		changed: ["访问地址已变化", "blue"],
 		down: ["远程访问已断开", "red"],
 		recovered: ["远程访问已恢复", "green"],
 		test: ["测试通知", "grey"],
-		enabled: ["通知已开启", "green"]
+		enabled: ["通知已开启", "green"],
+		password: ["访问密码已重置", "orange"],
+		cflogin: ["Cloudflare 需要授权", "orange"],
+		dshStarted: ["DSH 已启动 · 远程访问已开启", "blue"],
+		dshStopped: ["DSH 本体已停止 · 远程访问已关闭", "grey"]
 	}[event] ?? ["远程访问", "grey"];
+	const title = baseTitle + " · " + machineLine(cfg.alias);
 	const tier = notifyText();
 	let lines;
-	if (event === "down" || event === "recovered") lines = url ? ["**最新地址**", url] : ["隧道进程已退出，正在自动恢复。"];
+	if (event === "recovered") lines = url ? [
+		"**访问地址**",
+		url,
+		"---",
+		"**访问密码**",
+		tier
+	] : ["隧道已恢复，但暂时没拿到新地址。"];
+	else if (event === "down") {
+		const what = extra?.what === "gate" ? "密码门" : "隧道";
+		const willRecover = extra?.autoRestart !== false;
+		if (extra?.kind === "no-url") lines = [`${what}进程仍在运行，但一直没拿到访问地址，正在等待…`];
+		else if (willRecover) lines = [`${what}进程已退出，正在自动恢复。`];
+		else lines = [`${what}进程已退出，自动重启已关闭——远程访问当前不可用。`];
+		if (extra?.reason) lines.push("**原因**", extra.reason);
+		if (extra?.streak) lines.push(willRecover ? `已连续失败 ${extra.streak} 次，重试间隔会自动拉长（最长 60s）。` : `已连续失败 ${extra.streak} 次。`);
+	} else if (event === "dshStopped") lines = ["DSH 本体已停止，远程访问随之关闭，隧道链接已失效。", "无需操作：下次 DSH 启动后，远程访问将自动开启并推送新链接。"];
+	else if (event === "cflogin") lines = [
+		"固定隧道需要 Cloudflare 授权：在**任意设备**打开下面的链接，选择域名所在 zone 并授权。",
+		url || "",
+		"---",
+		"授权完成后回到管理页点「启动远程访问」，地址和密码会随后送达。"
+	].filter(Boolean);
 	else lines = url ? [
 		"**访问地址**",
 		url,
@@ -313,26 +966,37 @@ async function sendNotify(ctx, event, url) {
 		"**访问密码**",
 		tier
 	];
-	const card = cardFor(title, color, lines, url, "dsh-remote · by @oh-summy · " + (/* @__PURE__ */ new Date()).toLocaleString("zh-CN"));
+	const card = cardFor(title, color, lines, "dsh-remote · by @oh-summy · " + (/* @__PURE__ */ new Date()).toLocaleString("zh-CN"));
 	try {
-		if (channel === "group") {
-			const hook = await getSecret(WEBHOOK_REF);
-			if (cfg.notifyChatId) await sendApp(card);
-			else if (hook) await sendWebhook(card);
-			else throw new Error("群聊未配置：点「拉取群列表」选群（走应用），或填群机器人 webhook 地址");
-		} else {
-			if (!cfg.notifyOpenId) throw new Error("私聊需要 open_id（开放平台消息日志里可查）");
-			await sendApp(card);
+		const hasWebhook = channel === "group" ? Boolean(await getSecret(WEBHOOK_REF)) : false;
+		const target = resolveNotifyTarget({
+			channel,
+			notifyChatId: cfg.notifyChatId,
+			notifyOpenId: cfg.notifyOpenId,
+			hasWebhook
+		});
+		if (target.kind === "error") {
+			const err = new Error(target.error);
+			err.permanent = true;
+			throw err;
 		}
+		if (target.kind === "webhook") await sendWebhook(card, timeoutMs);
+		else await sendApp(card, {
+			receiveId: target.receiveId,
+			receiveIdType: target.receiveIdType
+		}, timeoutMs);
 		pushEvent(event, "通知已发送");
+		lastNotifyError = "";
 		return { ok: true };
 	} catch (e) {
-		const m = e.message;
-		pushEvent(event, "通知失败：" + m);
-		say(ctx, "warn", `[dsh-remote] notify failed: ${m}`);
+		const m = errText(e);
+		lastNotifyError = m;
+		if (!quiet) pushEvent(event, "通知失败：" + m);
+		say(ctx, "warn", "[dsh-remote] notify failed: " + m);
 		return {
 			ok: false,
-			error: m
+			error: m,
+			permanent: e?.permanent === true
 		};
 	}
 }
@@ -344,7 +1008,13 @@ function fallbackSecrets() {
 	}
 }
 function withTimeout(p, ms, fallback) {
-	return Promise.race([p, new Promise((resolve) => setTimeout(() => resolve(fallback), ms))]);
+	let timer;
+	const guard = new Promise((resolve) => {
+		timer = setTimeout(() => resolve(fallback), ms);
+	});
+	return Promise.race([p, guard]).finally(() => {
+		if (timer) clearTimeout(timer);
+	});
 }
 async function getSecret(ref) {
 	const ctx = globalThis.__dshRemoteCtx;
@@ -406,9 +1076,8 @@ function classify(req) {
 	const cfIp = String(req.headers["cf-connecting-ip"] || "");
 	const xff = String(req.headers["x-forwarded-for"] || "");
 	const socketAddr = String(req.socket.remoteAddress || "");
-	const loopback = socketAddr.includes("127.0.0.1") || socketAddr.includes("::1");
 	return {
-		isLocal: !cfIp && loopback && (!xff || xff.includes("127.0.0.1") || xff.includes("::1")),
+		isLocal: !cfIp && !xff && (socketAddr === "127.0.0.1" || socketAddr === "::1"),
 		ip: cfIp || xff || socketAddr
 	};
 }
@@ -479,10 +1148,12 @@ function startLoginServer(ctx) {
   .chip { border-radius: 10px; padding: 10px 12px; font-size: 13px; margin: 0 0 14px; line-height: 1.5; }
   .chip.err { background: rgba(220,38,38,.12); border: 1px solid rgba(220,38,38,.35); color: #fca5a5; }
   .foot { color: #5b7292; font-size: 12px; margin: 18px 0 0; line-height: 1.6; }
+  .machine{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;letter-spacing:.02em;color:#9fb6d9;margin:-6px 0 14px}
 </style></head>
 <body><div class="card">
   <div class="mark">deepseek harness · 远程访问</div>
   <h1>本机 DSH 的安全门</h1>
+  <p class="machine">${htmlEsc(machineLine(cfg.alias))}</p>
   <p class="sub">输入访问密码即可使用这台机器上的 DSH。会话 7 天内有效。</p>
   <span class="host">${htmlEsc(tunnelHost)}</span>
   <div class="tunnel"><span>你</span><span class="line"><i class="a"></i><i class="b"></i></span><span>Cloudflare</span><span class="line"><i class="a"></i><i class="b"></i></span><span>本机 DSH</span></div>
@@ -506,8 +1177,8 @@ function startLoginServer(ctx) {
 					failCounts.delete(ip);
 					const dsh = dshCookieParts(UPSTREAM_HOST);
 					const days = Math.min(Math.max(Number(cfg.sessionDays) || 7, 1), 30);
-					const cookies = [`rc_session=${sessionSecret}; HttpOnly; Path=/; Max-Age=${days * 86400}; SameSite=Lax`];
-					if (dsh) cookies.push(`${dsh.name}=${dsh.value}; HttpOnly; Path=/; Max-Age=${days * 86400}; SameSite=Lax`);
+					const cookies = [`rc_session=${signSession(Date.now() + days * 864e5, sessionSecret)}; HttpOnly; Path=/; Max-Age=${days * 86400}; SameSite=Strict; Secure`];
+					if (dsh) cookies.push(`${dsh.name}=${dsh.value}; HttpOnly; Path=/; Max-Age=${days * 86400}; SameSite=Strict; Secure`);
 					res.writeHead(302, {
 						Location: "/",
 						"Set-Cookie": cookies
@@ -528,9 +1199,25 @@ function startLoginServer(ctx) {
 				res.end("<meta charset='utf-8'>密码错误，<a href='/rc-login'>重试</a>");
 				return;
 			}
+			if (req.method === "GET" && path === "/rc-auth") {
+				const cv = /rc_session=([^;]+)/.exec(String(req.headers.cookie || ""))?.[1] ?? "";
+				if (!(Boolean(cv) && verifySession(cv, sessionSecret))) {
+					res.writeHead(401, { "Content-Type": "text/plain; charset=utf-8" });
+					res.end("unauthorized");
+					return;
+				}
+				if (!await upstreamAlive()) {
+					res.writeHead(503, { "Content-Type": "text/plain; charset=utf-8" });
+					res.end(`DSH 上游未就绪（${UPSTREAM_HOST} 无响应）：稍等几秒刷新；若持续如此，请在本机确认 dsh web 已启动。`);
+					return;
+				}
+				res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+				res.end("ok");
+				return;
+			}
 			if (path.startsWith("/rc-api/")) {
 				const cookieValue = /rc_session=([^;]+)/.exec(String(req.headers.cookie || ""))?.[1] ?? "";
-				if (!(isLocal || cookieValue && timingSafeEq(cookieValue, sessionSecret))) {
+				if (!(isLocal || cookieValue && verifySession(cookieValue, sessionSecret))) {
 					res.writeHead(401);
 					res.end("unauthorized");
 					return;
@@ -538,15 +1225,31 @@ function startLoginServer(ctx) {
 				if (req.method === "GET" && path === "/rc-api/state") {
 					const appSecret = await withTimeout(getSecret(APP_SECRET_REF), 2500, null);
 					const mask = (v, n) => v ? String(v).slice(0, n) + "••••••" : "";
+					upstreamAlive();
 					res.writeHead(200, { "Content-Type": "application/json" });
 					res.end(JSON.stringify({
-						running: !!cloudflaredChild?.pid && pidAlive(cloudflaredChild.pid),
+						running: !!gen.tunnel?.pid && pidAlive(gen.tunnel.pid),
 						url: currentUrl,
+						tunnelMode: (cfg.tunnelMode || "quick") === "named" ? "named" : "quick",
+						tunnelHostname: cfg.tunnelHostname || "",
+						cfCertExists: existsSync(cfCertPath()),
+						cfLoginPending: !!(cfLoginChild?.pid && pidAlive(cfLoginChild.pid)),
+						cfLoginUrl,
+						depsInstall: {
+							running: depsInstallState.running,
+							targets: depsInstallState.targets,
+							error: depsInstallState.error,
+							log: depsInstallState.log.slice(-10)
+						},
 						passwordMask: password.slice(0, 4) + "••••••••",
 						autoStart: cfg.autoStart === true,
 						autoRestart: cfg.autoRestart !== false,
 						sessionDays: Number(cfg.sessionDays) || 7,
 						channel: cfg.notifyChannel || "off",
+						alias: cfg.alias || "",
+						machineHost: MACHINE_HOST,
+						machineIp: MACHINE_IP,
+						machineLine: machineLine(cfg.alias),
 						hasWebhook: !!await withTimeout(getSecret(WEBHOOK_REF), 2500, null),
 						hasAppSecret: !!appSecret,
 						appIdMask: mask(cfg.notifyAppId, 6),
@@ -554,6 +1257,9 @@ function startLoginServer(ctx) {
 						appSecretMask: mask(appSecret, 4),
 						chatId: cfg.notifyChatId || "",
 						chatName: cfg.notifyChatName || "",
+						lastError: lastFailReason,
+						notifyError: lastNotifyError,
+						upstreamReady,
 						events
 					}));
 					return;
@@ -569,25 +1275,15 @@ function startLoginServer(ctx) {
 						const token = await getTenantToken();
 						out.token = true;
 						try {
-							out.imChat = (await (await fetch("https://open.feishu.cn/open-apis/im/v1/chats?page_size=1", {
-								headers: { Authorization: "Bearer " + token },
-								signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
-							})).json()).code === 0;
+							const r = await directRequest(FEISHU_BASE + "/open-apis/im/v1/chats?page_size=1", { headers: { Authorization: "Bearer " + token } });
+							out.imChat = JSON.parse(r.text || "{}").code === 0;
 						} catch {}
 						try {
-							const j = await (await fetch("https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=open_id", {
-								method: "POST",
-								headers: {
-									"Content-Type": "application/json",
-									Authorization: "Bearer " + token
-								},
-								body: JSON.stringify({
-									receive_id: "ou_0000000000000000000000000000",
-									msg_type: "text",
-									content: "{\"text\":\"x\"}"
-								}),
-								signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
-							})).json();
+							const j = await postJson(FEISHU_BASE + "/open-apis/im/v1/messages?receive_id_type=open_id", {
+								receive_id: "ou_0000000000000000000000000000",
+								msg_type: "text",
+								content: JSON.stringify({ text: "x" })
+							}, { Authorization: "Bearer " + token });
 							out.imMessage = !(j.code === 99991672 || j.code === 99991661 || /scope|权限/.test(String(j.msg || "")));
 						} catch {}
 					} catch (e) {
@@ -616,10 +1312,26 @@ function startLoginServer(ctx) {
 					await setSecret(ctx, PASSWORD_REF, password);
 					sessionSecret = hex(32);
 					await setSecret(ctx, SESSION_REF, sessionSecret);
-					restartCaddy(ctx);
-					pushEvent("password", "密码已重置（门会话已全部失效；已登录设备的 DSH 会话按其 7 天 TTL 仍有效）");
+					pushEvent("password", "密码已重置（所有远程会话已失效；请用新密码重新通过门禁）");
+					sendNotifyWithRetry(ctx, "password", currentUrl || null);
 					res.writeHead(200, { "Content-Type": "application/json" });
 					res.end(JSON.stringify({ ok: true }));
+					return;
+				}
+				if (req.method === "POST" && path === "/rc-api/shutdown-notify") {
+					if (!isLocal) {
+						res.writeHead(403, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ error: "仅本机 CLI 可调用" }));
+						return;
+					}
+					pushEvent("dsh-stopped", "DSH 本体即将停止（CLI 发起）");
+					const r = await sendNotify(ctx, "dshStopped", null);
+					if (r.ok) shutdownNotified = true;
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({
+						ok: r.ok,
+						error: r.error
+					}));
 					return;
 				}
 				if (req.method === "POST" && path === "/rc-api/notify-secret") {
@@ -629,22 +1341,34 @@ function startLoginServer(ctx) {
 					pushEvent("notify", "通知凭据已更新");
 					if (currentUrl) {
 						const ch = cfg.notifyChannel || "off";
-						if (ch === "dm" ? !!cfg.notifyOpenId : ch === "group" ? !!cfg.notifyChatId || !!await getSecret(WEBHOOK_REF) : false) sendNotify(ctx, "enabled", currentUrl);
+						if (ch === "dm" ? !!cfg.notifyOpenId : ch === "group" ? !!cfg.notifyChatId || !!await getSecret(WEBHOOK_REF) : false) sendNotifyWithRetry(ctx, "enabled", currentUrl);
 					}
 					res.writeHead(200, { "Content-Type": "application/json" });
 					res.end(JSON.stringify({ ok: true }));
 					return;
 				}
 				if (req.method === "POST" && path === "/rc-api/toggle") {
-					const target = !cfg.enabled;
+					if (toggleBusy) {
+						res.writeHead(409, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ error: "启停操作进行中，请稍候" }));
+						return;
+					}
+					toggleBusy = true;
 					try {
+						let want = null;
+						try {
+							const parsed = JSON.parse(await readBody(req) || "{}");
+							if (typeof parsed.enabled === "boolean") want = parsed.enabled;
+						} catch {}
+						const target = want === null ? !cfg.enabled : want;
 						if (target) await startTunnel(ctx);
 						else stopTunnel(ctx);
+						if (target && (!gen.tunnel?.pid || !pidAlive(gen.tunnel.pid))) throw new Error("隧道启动后进程退出——请查看 cloudflared 日志");
 						cfg = {
 							...cfg,
 							enabled: target
 						};
-						saveSettings();
+						if (!saveSettings()) throw new Error("settings persist failed");
 						res.writeHead(200, { "Content-Type": "application/json" });
 						res.end(JSON.stringify({
 							ok: true,
@@ -653,16 +1377,15 @@ function startLoginServer(ctx) {
 					} catch (e) {
 						res.writeHead(500, { "Content-Type": "application/json" });
 						res.end(JSON.stringify({ error: e.message }));
+					} finally {
+						toggleBusy = false;
 					}
 					return;
 				}
 				if (req.method === "GET" && path === "/rc-api/chats") {
 					try {
 						const token = await getTenantToken();
-						const chatsJson = await (await fetch("https://open.feishu.cn/open-apis/im/v1/chats?page_size=50", {
-							headers: { Authorization: "Bearer " + token },
-							signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
-						})).json();
+						const chatsJson = await directRequest(FEISHU_BASE + "/open-apis/im/v1/chats?page_size=50", { headers: { Authorization: "Bearer " + token } }).then((r) => JSON.parse(r.text || "{}"));
 						if (chatsJson.code !== 0) throw new Error("拉取失败 code " + chatsJson.code + "：" + (chatsJson.msg || "") + "（应用需要 im:chat 群组权限，且机器人要已被拉进群）");
 						const chats = (chatsJson.data?.items || []).map((c) => ({
 							chatId: c.chat_id,
@@ -698,14 +1421,66 @@ function startLoginServer(ctx) {
 					if (json.notifyChatName !== void 0) fields.notifyChatName = String(json.notifyChatName);
 					if (json.autoRestart !== void 0) fields.autoRestart = !!json.autoRestart;
 					if (json.autoStart !== void 0) fields.autoStart = !!json.autoStart;
+					if (json.tunnelMode !== void 0) {
+						const m = String(json.tunnelMode);
+						if (!["quick", "named"].includes(m)) {
+							res.writeHead(400, { "Content-Type": "application/json" });
+							res.end(JSON.stringify({ error: "隧道模式取值非法" }));
+							return;
+						}
+						fields.tunnelMode = m;
+					}
+					if (json.tunnelHostname !== void 0) {
+						const h = String(json.tunnelHostname).trim().toLowerCase();
+						if (h && !isValidHostname(h)) {
+							res.writeHead(400, { "Content-Type": "application/json" });
+							res.end(JSON.stringify({ error: "域名格式非法（应为如 pc.example.com 的 DNS 主机名）" }));
+							return;
+						}
+						fields.tunnelHostname = h;
+					}
+					if (json.tunnelName !== void 0) {
+						const n = sanitizeTunnelName(String(json.tunnelName).trim());
+						if (String(json.tunnelName).trim() && !n) {
+							res.writeHead(400, { "Content-Type": "application/json" });
+							res.end(JSON.stringify({ error: "隧道名只能含字母/数字/-/_" }));
+							return;
+						}
+						fields.tunnelName = n || "dsh-remote";
+					}
+					if (json.alias !== void 0) {
+						const rawAlias = typeof json.alias === "string" ? json.alias : "";
+						fields.alias = Array.from(rawAlias.replace(/[\u0000-\u001f\u007f]/g, "").trim()).slice(0, 64).join("");
+					}
 					if (json.sessionDays !== void 0) fields.sessionDays = Math.min(Math.max(parseInt(String(json.sessionDays), 10) || 7, 1), 30);
+					const prevCfg = cfg;
 					cfg = {
 						...cfg,
 						...fields
 					};
-					saveSettings();
+					if (!saveSettings()) {
+						cfg = prevCfg;
+						res.writeHead(500, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ error: "settings persist failed" }));
+						return;
+					}
 					pushEvent("config", "设置已保存（立即生效）");
-					if ((fields.notifyChannel && fields.notifyChannel !== "off" || fields.notifyChatId || fields.notifyOpenId) && (cfg.notifyChannel || "off") !== "off" && currentUrl) sendNotify(ctx, "enabled", currentUrl);
+					if ((fields.notifyChannel && fields.notifyChannel !== "off" || fields.notifyChatId || fields.notifyOpenId) && (cfg.notifyChannel || "off") !== "off" && currentUrl) sendNotifyWithRetry(ctx, "enabled", currentUrl);
+					const newMode = (cfg.tunnelMode || "quick") === "named" ? "named" : "quick";
+					const prevMode = (prevCfg.tunnelMode || "quick") === "named" ? "named" : "quick";
+					if (fields.tunnelMode !== void 0 && newMode !== prevMode && gen.tunnel?.pid && pidAlive(gen.tunnel.pid)) {
+						stopping = true;
+						killChild(gen.tunnel);
+						gen.tunnel = null;
+						currentUrl = "";
+						try {
+							rmSync(join(RUN_DIR, "url"), { force: true });
+						} catch {}
+						if (newMode === "named") spawnNamedCloudflared(ctx, gen, { surface: false }).catch(() => {});
+						else spawnCloudflared(ctx, gen);
+						stopping = false;
+						pushEvent("config", `隧道模式已切换（${prevMode} → ${newMode}）：旧模式隧道已停，按新模式重新拉起`);
+					}
 					res.writeHead(200, { "Content-Type": "application/json" });
 					res.end(JSON.stringify({ ok: true }));
 					return;
@@ -728,12 +1503,10 @@ function startLoginServer(ctx) {
 						};
 					}
 					out.dshSecret = !!dshSessionSecret;
-					out.cfAccount = true;
+					out.cfCert = existsSync(cfCertPath());
+					out.tunnelMode = (cfg.tunnelMode || "quick") === "named" ? "named" : "quick";
 					if (currentUrl) try {
-						const r = await fetch(currentUrl, {
-							redirect: "manual",
-							signal: AbortSignal.timeout(8e3)
-						});
+						const r = await directRequest(currentUrl, { timeoutMs: 8e3 });
 						out.tunnelLink = {
 							ok: r.status > 0 && r.status < 500,
 							status: r.status
@@ -765,6 +1538,128 @@ function startLoginServer(ctx) {
 					}));
 					return;
 				}
+				if (req.method === "POST" && path === "/rc-api/cf-login") {
+					if (existsSync(cfCertPath())) {
+						res.writeHead(200, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({
+							ok: true,
+							alreadyAuthorized: true
+						}));
+						return;
+					}
+					if (cfLoginChild?.pid && pidAlive(cfLoginChild.pid)) {
+						res.writeHead(200, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({
+							ok: true,
+							pending: true,
+							loginUrl: cfLoginUrl || null
+						}));
+						return;
+					}
+					const bin = findBinary(cfg, "cloudflared");
+					const loginLog = join(RUN_DIR, "cloudflared-login.log");
+					try {
+						writeFileSync(loginLog, "");
+					} catch {}
+					let lout = -1;
+					try {
+						lout = openSync(loginLog, "a");
+					} catch {
+						lout = -1;
+					}
+					cfLoginUrl = "";
+					cfLoginChild = spawn(bin, ["tunnel", "login"], { stdio: [
+						"ignore",
+						lout >= 0 ? lout : "ignore",
+						lout >= 0 ? lout : "ignore"
+					] });
+					try {
+						writeFileSync(join(RUN_DIR, "cf-login.pid"), String(cfLoginChild.pid));
+					} catch {}
+					say(ctx, "info", `[dsh-remote] cloudflared tunnel login spawning (pid ${cfLoginChild.pid})`);
+					const child = cfLoginChild;
+					child.on("close", () => {
+						if (lout >= 0) {
+							try {
+								closeSync(lout);
+							} catch {}
+							lout = -1;
+						}
+					});
+					child.unref?.();
+					const certWatch = setInterval(() => {
+						if (!child.pid || !pidAlive(child.pid)) {
+							clearInterval(certWatch);
+							if (cfLoginChild === child) cfLoginChild = null;
+							try {
+								rmSync(join(RUN_DIR, "cf-login.pid"), { force: true });
+							} catch {}
+							return;
+						}
+						if (!existsSync(cfCertPath())) return;
+						clearInterval(certWatch);
+						if (cfLoginChild === child) {
+							killChild(child);
+							cfLoginChild = null;
+						}
+						try {
+							rmSync(join(RUN_DIR, "cf-login.pid"), { force: true });
+						} catch {}
+						pushEvent("init", "Cloudflare 授权完成（cert.pem 已写入），可以启动固定隧道");
+						say(ctx, "info", "[dsh-remote] cloudflared cert obtained — fixed tunnel can start now");
+					}, 2e3);
+					let loginUrl = "";
+					for (let i = 0; i < 8 && child.pid && pidAlive(child.pid); i++) {
+						await new Promise((r) => setTimeout(r, 1e3));
+						loginUrl = extractLoginUrl(existsSync(loginLog) ? readFileSync(loginLog, "utf8") : "");
+						if (loginUrl) break;
+					}
+					cfLoginUrl = loginUrl;
+					if (loginUrl) {
+						pushEvent("init", "Cloudflare 授权已发起（链接已捕获，等待浏览器侧完成）");
+						sendNotifyWithRetry(ctx, "cflogin", loginUrl);
+					}
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({
+						ok: true,
+						pending: !loginUrl,
+						loginUrl: loginUrl || null
+					}));
+					return;
+				}
+				if (req.method === "POST" && path === "/rc-api/deps-install") {
+					if (depsInstallState.running) {
+						res.writeHead(409, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ error: "组件安装进行中，请等待完成" }));
+						return;
+					}
+					let targets = [];
+					try {
+						const parsed = JSON.parse(await readBody(req) || "{}");
+						if (Array.isArray(parsed.targets)) for (const t of parsed.targets) {
+							const n = String(t);
+							if (n === "cloudflared" || n === "caddy") targets.push(n);
+						}
+					} catch {}
+					if (targets.length === 0) {
+						for (const n of ["cloudflared", "caddy"]) if (binaryMissing(n, cfg)) targets.push(n);
+					}
+					if (targets.length === 0) {
+						res.writeHead(200, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({
+							ok: true,
+							detail: "组件齐备，无需安装"
+						}));
+						return;
+					}
+					runDepsInstall(ctx, targets);
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({
+						ok: true,
+						detail: "开始安装：" + targets.join("、") + "（数分钟，进度见环境检查）"
+					}));
+					return;
+				}
 			}
 			res.writeHead(404);
 			res.end();
@@ -792,6 +1687,76 @@ function portBusy(port) {
 			resolve(false);
 		});
 	});
+}
+function upstreamHttpOk(timeoutMs = 1500) {
+	return new Promise((resolve) => {
+		let done = false;
+		const finish = (ok) => {
+			if (done) return;
+			done = true;
+			resolve(ok);
+		};
+		let req;
+		try {
+			req = http.request({
+				host: "127.0.0.1",
+				port: Number(UPSTREAM_HOST.split(":")[1]) || 3080,
+				path: "/",
+				method: "GET",
+				agent: false,
+				timeout: timeoutMs,
+				headers: { "User-Agent": "dsh-remote-upstream-probe" }
+			}, (res) => {
+				res.resume();
+				finish(true);
+			});
+		} catch {
+			finish(false);
+			return;
+		}
+		req.on("timeout", () => {
+			req.destroy();
+			finish(false);
+		});
+		req.on("error", () => finish(false));
+		req.end();
+	});
+}
+let upstreamProbe = null;
+async function upstreamAlive() {
+	if (Date.now() - upstreamCheckedAt < UPSTREAM_CHECK_TTL_MS) return upstreamReady;
+	if (!upstreamProbe) upstreamProbe = upstreamHttpOk().finally(() => {
+		upstreamProbe = null;
+	});
+	upstreamReady = await upstreamProbe;
+	upstreamCheckedAt = Date.now();
+	return upstreamReady;
+}
+function tailFile(path, bytes) {
+	try {
+		const fd = openSync(path, "r");
+		try {
+			const size = fstatSync(fd).size;
+			const len = Math.min(bytes, size);
+			const buf = Buffer.alloc(len);
+			const read = readSync(fd, buf, 0, len, size - len);
+			return buf.subarray(0, read).toString("utf8").trim();
+		} finally {
+			closeSync(fd);
+		}
+	} catch {
+		return "";
+	}
+}
+function caddyErrorReason(path) {
+	const lines = tailFile(path, 8e3).split("\n");
+	for (let i = lines.length - 1; i >= 0; i--) {
+		if (!/"level":"(?:error|fatal)"/i.test(lines[i])) continue;
+		if (!/"logger":"http\.log/i.test(lines[i])) continue;
+		const m = /"msg":"((?:[^"\\]|\\.)*)"/.exec(lines[i]);
+		if (m && m[1]) return m[1].slice(0, 140);
+	}
+	return "";
 }
 function waitPortFree(port, tries = 10) {
 	return new Promise((resolve) => {
@@ -824,6 +1789,25 @@ function readPid(name) {
 		return 0;
 	}
 }
+function killChild(child) {
+	const pid = child?.pid;
+	if (!pid) return;
+	try {
+		process.kill(pid, "SIGTERM");
+	} catch {
+		return;
+	}
+	sleepSync(300);
+	if (!pidAlive(pid)) return;
+	try {
+		process.kill(pid, "SIGKILL");
+	} catch {}
+}
+function sleepSync(ms) {
+	try {
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+	} catch {}
+}
 const PROFILE_PATCH = join(homedir(), ".dsh", "profiles", "web", "cordis.patch.yml");
 const SETTINGS_FILE = join(RUN_DIR, "settings.json");
 function readUserBlock() {
@@ -840,12 +1824,7 @@ function readUserBlock() {
 			end = i;
 			break;
 		}
-		return {
-			lines,
-			start,
-			end,
-			text: lines.slice(start, end).join("\n")
-		};
+		return { text: lines.slice(start, end).join("\n") };
 	} catch {
 		return null;
 	}
@@ -861,12 +1840,42 @@ function loadSettings() {
 		if (c === "dm" || c === "group" || c === "off") return c;
 		return "off";
 	};
-	const s = (() => {
+	const raw = (() => {
+		let text;
 		try {
-			return JSON.parse(readFileSync(SETTINGS_FILE, "utf8"));
+			text = readFileSync(SETTINGS_FILE, "utf8");
+		} catch (error) {
+			if (error.code === "ENOENT") {
+				const cur = readUserBlock();
+				const migrated = {};
+				if (cur) for (const k of [
+					"enabled",
+					"autoRestart",
+					"notifyChannel",
+					"notifyAppId",
+					"notifyOpenId",
+					"sessionDays"
+				]) {
+					const v = blockValue(cur.text, k);
+					if (v !== null) migrated[k] = v === "true" ? true : v === "false" ? false : k === "sessionDays" ? Number(v) : v;
+				}
+				return migrated;
+			}
+			throw error;
+		}
+		let parsed;
+		try {
+			parsed = JSON.parse(text);
 		} catch {
+			parsed = void 0;
+		}
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+			renameSync(SETTINGS_FILE, SETTINGS_FILE + ".corrupt-" + Date.now());
+			const dir = dirname(SETTINGS_FILE);
+			const olds = readdirSync(dir).filter((f) => f.startsWith("settings.json.corrupt-")).sort();
+			for (const f of olds.slice(0, Math.max(0, olds.length - 5))) rmSync(join(dir, f), { force: true });
 			const cur = readUserBlock();
-			const s = {};
+			const migrated = {};
 			if (cur) for (const k of [
 				"enabled",
 				"autoRestart",
@@ -876,13 +1885,15 @@ function loadSettings() {
 				"sessionDays"
 			]) {
 				const v = blockValue(cur.text, k);
-				if (v !== null) s[k] = v === "true" ? true : v === "false" ? false : k === "sessionDays" ? Number(v) : v;
+				if (v !== null) migrated[k] = v === "true" ? true : v === "false" ? false : k === "sessionDays" ? Number(v) : v;
 			}
-			return s;
+			return migrated;
 		}
+		return parsed;
 	})();
-	s.notifyChannel = migrateChannel(s.notifyChannel);
-	if (s.autoStart === void 0) s.autoStart = s.enabled === true;
+	const s = raw;
+	if (raw.notifyChannel !== void 0) s.notifyChannel = migrateChannel(raw.notifyChannel);
+	if (s.autoStart === void 0 && raw.enabled !== void 0) s.autoStart = raw.enabled === true;
 	if (!s.notifyChatId && s.notifyChannel === "group" && s.notifyOpenId) s.notifyChannel = "dm";
 	return s;
 }
@@ -891,16 +1902,28 @@ function saveSettings() {
 		enabled: cfg.enabled === true,
 		autoStart: cfg.autoStart === true,
 		autoRestart: cfg.autoRestart !== false,
+		tunnelMode: (cfg.tunnelMode || "quick") === "named" ? "named" : "quick",
+		tunnelHostname: cfg.tunnelHostname || "",
+		tunnelName: sanitizeTunnelName(cfg.tunnelName || "") || "dsh-remote",
 		notifyChannel: cfg.notifyChannel || "off",
 		notifyAppId: cfg.notifyAppId || "",
 		notifyOpenId: cfg.notifyOpenId || "",
 		notifyChatId: cfg.notifyChatId || "",
 		notifyChatName: cfg.notifyChatName || "",
-		sessionDays: Number(cfg.sessionDays) || 7
+		sessionDays: Number(cfg.sessionDays) || 7,
+		alias: cfg.alias || ""
 	};
+	const tmp = SETTINGS_FILE + ".tmp";
 	try {
-		writeFileSync(SETTINGS_FILE, JSON.stringify(s, null, 2));
-	} catch {}
+		writeFileSync(tmp, JSON.stringify(s, null, 2));
+		renameSync(tmp, SETTINGS_FILE);
+		return true;
+	} catch {
+		try {
+			rmSync(tmp, { force: true });
+		} catch {}
+		return false;
+	}
 }
 async function reapOrphans(ctx) {
 	for (const name of ["caddy", "cloudflared"]) {
@@ -914,14 +1937,81 @@ async function reapOrphans(ctx) {
 			rmSync(join(RUN_DIR, name + ".pid"));
 		}
 	}
+	const owned = findOwnedPids(spawnSync("ps", ["-eo", "pid=,command="], { encoding: "utf8" }).stdout || "", {
+		caddyConfigPath: join(RUN_DIR, "Caddyfile"),
+		tunnelEntry: TUNNEL_ENTRY,
+		tunnelConfigPath: namedConfigFile(),
+		tunnelName: sanitizeTunnelName(cfg.tunnelName || "dsh-remote") || "dsh-remote"
+	});
+	for (const pid of owned) {
+		if (pid === gen.caddy?.pid || pid === gen.tunnel?.pid) continue;
+		try {
+			process.kill(pid, "SIGTERM");
+			say(ctx, "info", `[dsh-remote] reaped orphan by argv (pid ${pid})`);
+		} catch {}
+		for (let i = 0; i < 15 && pidAlive(pid); i++) await new Promise((r) => setTimeout(r, 100));
+		if (pidAlive(pid)) try {
+			process.kill(pid, "SIGKILL");
+			say(ctx, "warn", `[dsh-remote] orphan (pid ${pid}) ignored SIGTERM → SIGKILL`);
+		} catch {}
+	}
+	if (owned.length) await waitPortFree(GATE_PORT, 20);
 	if (!await waitPortFree(GATE_PORT)) throw new Error(`端口 ${GATE_PORT} 被非本插件进程占用（可能 v0.3.x 网关在跑：先 dsh-web stop）— fail loud，不抢端口`);
-	await waitPortFree(LOGIN_PORT);
+	if (!gen.server) await waitPortFree(LOGIN_PORT);
 }
-function spawnCaddy(ctx) {
+function spawnHostWatchdog(ctx, g) {
+	killWatchdog(g);
+	const script = [
+		`while kill -0 ${process.pid} 2>/dev/null; do sleep 1; done`,
+		`kill "$(cat ${JSON.stringify(join(RUN_DIR, "caddy.pid"))} 2>/dev/null)" 2>/dev/null`,
+		`kill "$(cat ${JSON.stringify(join(RUN_DIR, "cloudflared.pid"))} 2>/dev/null)" 2>/dev/null`,
+		`sleep 1`,
+		`kill -9 "$(cat ${JSON.stringify(join(RUN_DIR, "caddy.pid"))} 2>/dev/null)" 2>/dev/null`,
+		`kill -9 "$(cat ${JSON.stringify(join(RUN_DIR, "cloudflared.pid"))} 2>/dev/null)" 2>/dev/null`,
+		`rm -f ${JSON.stringify(join(RUN_DIR, "caddy.pid"))} ${JSON.stringify(join(RUN_DIR, "cloudflared.pid"))} ${JSON.stringify(join(RUN_DIR, "watchdog.pid"))} ${JSON.stringify(join(RUN_DIR, "url"))}`
+	].join("\n");
+	try {
+		g.watchdog = spawn("/bin/sh", ["-c", script], {
+			detached: true,
+			stdio: "ignore"
+		});
+		g.watchdog.on?.("error", () => {});
+		g.watchdog.unref?.();
+		writeFileSync(join(RUN_DIR, "watchdog.pid"), String(g.watchdog.pid));
+		say(ctx, "info", `[dsh-remote] 宿主看门狗已就位（pid ${g.watchdog.pid}）`);
+	} catch {}
+}
+function killWatchdog(g) {
+	if (g.watchdog?.pid) try {
+		process.kill(g.watchdog.pid, "SIGKILL");
+	} catch {}
+	try {
+		rmSync(join(RUN_DIR, "watchdog.pid"), { force: true });
+	} catch {}
+	g.watchdog = null;
+}
+function killCfLogin() {
+	if (cfLoginChild?.pid) try {
+		killChild(cfLoginChild);
+	} catch {}
+	cfLoginChild = null;
+	cfLoginUrl = "";
+	try {
+		rmSync(join(RUN_DIR, "cf-login.pid"), { force: true });
+	} catch {}
+}
+function spawnCaddy(ctx, g) {
 	const alive = () => fiberAlive?.() ?? false;
 	const caddyfile = join(RUN_DIR, "Caddyfile");
-	writeFileSync(caddyfile, renderCaddyfile());
-	caddyChild = spawn(findBinary(cfg, "caddy"), [
+	caddyStartedAt = Date.now();
+	try {
+		const tmp = caddyfile + ".tmp";
+		writeFileSync(tmp, renderCaddyfile());
+		renameSync(tmp, caddyfile);
+	} catch {
+		writeFileSync(caddyfile, renderCaddyfile());
+	}
+	g.caddy = spawn(findBinary(cfg, "caddy"), [
 		"run",
 		"--config",
 		caddyfile
@@ -929,7 +2019,6 @@ function spawnCaddy(ctx) {
 		cwd: RUN_DIR,
 		env: {
 			...process.env,
-			RC_TOKEN: sessionSecret,
 			RC_UPSTREAM: UPSTREAM,
 			RC_LOG_DIR: RUN_DIR
 		},
@@ -939,35 +2028,71 @@ function spawnCaddy(ctx) {
 			"ignore"
 		]
 	});
-	writeFileSync(join(RUN_DIR, "caddy.pid"), String(caddyChild.pid));
-	caddyChild.on("error", (e) => {
+	try {
+		writeFileSync(join(RUN_DIR, "caddy.pid"), String(g.caddy.pid));
+	} catch {}
+	g.caddy.on("error", (e) => {
 		pushEvent("down", "caddy 启动失败：" + e.message);
 		say(ctx, "error", "[dsh-remote] caddy error: " + e.message);
 	});
-	caddyChild.on("exit", () => {
+	const child = g.caddy;
+	child.on("close", () => {
+		try {
+			if (readPid("caddy") === child.pid) rmSync(join(RUN_DIR, "caddy.pid"), { force: true });
+		} catch {}
 		if (stopping) return;
 		if (!alive()) return;
-		pushEvent("down", "caddy 退出，5s 后自动重拉");
-		timers.add(setTimeout(() => {
-			if (alive() && cfg.autoRestart !== false) spawnCaddy(ctx);
-		}, RESPAWN_DELAY_MS));
+		if (g.caddy !== child) return;
+		if (g.dead) return;
+		if (Date.now() - caddyStartedAt > 6e4) gateFailStreak = 0;
+		gateFailStreak += 1;
+		if (stabilityTimer) {
+			clearTimeout(stabilityTimer);
+			timers.delete(stabilityTimer);
+			stabilityTimer = null;
+		}
+		const reason = caddyErrorReason(join(RUN_DIR, "caddy.log")) || "密码门进程（caddy）已退出";
+		lastFailReason = reason;
+		if (cfg.autoRestart === false) {
+			if (urlTimer) {
+				clearInterval(urlTimer);
+				urlTimer = null;
+			}
+			pushEvent("down", "caddy 退出（自动重启已关闭）");
+			openIncident(ctx, reason, gateFailStreak, "密码门");
+			return;
+		}
+		const delay = respawnDelayMs(gateFailStreak - 1);
+		pushEvent("down", `密码门（caddy）退出，${Math.round(delay / 1e3)}s 后自动重拉（连续第 ${gateFailStreak} 次）`);
+		openIncident(ctx, reason, gateFailStreak, "密码门");
+		const t = setTimeout(() => {
+			timers.delete(t);
+			if (alive() && cfg.autoRestart !== false && !g.dead) spawnCaddy(ctx, g);
+		}, delay);
+		timers.add(t);
 	});
 }
-function restartCaddy(ctx) {
-	try {
-		if (caddyChild?.pid) process.kill(caddyChild.pid);
-	} catch {}
-}
-function spawnCloudflared(ctx) {
+function spawnCloudflared(ctx, g, opts = {}) {
 	const alive = () => fiberAlive?.() ?? false;
+	let bootAnnounce = opts.boot === true;
 	if (urlTimer) {
 		clearInterval(urlTimer);
 		urlTimer = null;
 	}
 	const logFile = join(RUN_DIR, "cloudflared.log");
-	writeFileSync(logFile, "");
-	const out = openSync(logFile, "a");
-	cloudflaredChild = spawn(findBinary(cfg, "cloudflared"), [
+	try {
+		writeFileSync(logFile, "");
+	} catch {}
+	let out = -1;
+	try {
+		out = openSync(logFile, "a");
+	} catch {
+		out = -1;
+	}
+	try {
+		rmSync(join(RUN_DIR, "url"), { force: true });
+	} catch {}
+	g.tunnel = spawn(findBinary(cfg, "cloudflared"), [
 		"tunnel",
 		"--url",
 		TUNNEL_ENTRY,
@@ -976,59 +2101,373 @@ function spawnCloudflared(ctx) {
 		"http2"
 	], { stdio: [
 		"ignore",
-		out,
-		out
+		out >= 0 ? out : "ignore",
+		out >= 0 ? out : "ignore"
 	] });
-	writeFileSync(join(RUN_DIR, "cloudflared.pid"), String(cloudflaredChild.pid));
-	say(ctx, "info", `[dsh-remote] cloudflared spawning (pid ${cloudflaredChild.pid})`);
+	try {
+		writeFileSync(join(RUN_DIR, "cloudflared.pid"), String(g.tunnel.pid));
+	} catch {}
+	say(ctx, "info", `[dsh-remote] cloudflared spawning (pid ${g.tunnel.pid})`);
 	const startedAt = Date.now();
-	let announced = currentUrl;
+	cloudflaredStartedAt = startedAt;
+	let announced = "";
+	let urlTimeoutFired = false;
+	currentUrl = "";
 	urlTimer = setInterval(() => {
-		const m = (existsSync(logFile) ? readFileSync(logFile, "utf8") : "").match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
-		if (m && m[0] !== announced) {
-			const changed = announced !== "";
-			announced = m[0];
-			currentUrl = m[0];
-			writeFileSync(join(RUN_DIR, "url"), m[0] + "\n");
-			say(ctx, "info", `[dsh-remote] tunnel ${changed ? "changed" : "up"}: ${m[0]}`);
-			pushEvent(changed ? "changed" : "started", m[0]);
-			sendNotify(ctx, changed ? "changed" : "started", m[0]);
-		} else if (!announced && Date.now() - startedAt > URL_TIMEOUT_MS) {
-			clearInterval(urlTimer);
-			urlTimer = null;
+		if (!child.pid || !pidAlive(child.pid)) return;
+		const text = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+		const found = extractTunnelUrl(text);
+		if (found) {
+			const captured = applyCapturedUrl(found, lastAnnouncedUrl);
+			if (announced) bootAnnounce = false;
+			announced = captured.currentUrl;
+			currentUrl = captured.currentUrl;
+			writeFileSync(join(RUN_DIR, "url"), captured.currentUrl + "\n");
+			lastFailReason = "";
+			if (incident.open) {
+				if (!stabilityTimer) armStabilityTimer(ctx, g);
+			} else if (captured.announce) {
+				lastAnnouncedUrl = captured.currentUrl;
+				const event = bootAnnounce && !captured.changed ? "dshStarted" : captured.changed ? "changed" : "started";
+				say(ctx, "info", `[dsh-remote] tunnel ${event}: ${captured.currentUrl}`);
+				pushEvent(event, captured.currentUrl);
+				sendNotifyWithRetry(ctx, event, captured.currentUrl);
+			}
+		} else if (!announced && !urlTimeoutFired && Date.now() - startedAt > URL_TIMEOUT_MS) {
+			urlTimeoutFired = true;
+			const reason = describeTunnelFailure(text) || "45s 内未拿到隧道地址（cloudflared 没能建立隧道）";
+			lastFailReason = reason;
 			say(ctx, "warn", `[dsh-remote] no URL within 45s — see ${logFile}`);
-			pushEvent("down", "45s 内未捕获到 URL");
+			pushEvent("down", "45s 内未捕获到隧道地址：" + reason);
+			openIncident(ctx, reason, failStreak, "隧道", "no-url");
 		}
-	}, 2e3);
-	cloudflaredChild.on("error", (e) => {
+	}, URL_POLL_MS);
+	g.tunnel.on("error", (e) => {
 		pushEvent("down", "cloudflared 启动失败：" + e.message);
 		say(ctx, "error", "[dsh-remote] cloudflared error: " + e.message);
 	});
-	cloudflaredChild.on("exit", () => {
-		closeSync(out);
+	const child = g.tunnel;
+	child.on("close", () => {
+		if (out >= 0) {
+			try {
+				closeSync(out);
+			} catch {}
+			out = -1;
+		}
+		try {
+			if (readPid("cloudflared") === child.pid) rmSync(join(RUN_DIR, "cloudflared.pid"), { force: true });
+		} catch {}
 		if (stopping) return;
 		if (!alive()) return;
+		if (g.tunnel !== child) return;
+		if (g.dead) return;
+		currentUrl = "";
+		try {
+			rmSync(join(RUN_DIR, "url"), { force: true });
+		} catch {}
+		failStreak += 1;
+		if (stabilityTimer) {
+			clearTimeout(stabilityTimer);
+			timers.delete(stabilityTimer);
+			stabilityTimer = null;
+		}
+		const reason = describeTunnelFailure(existsSync(logFile) ? readFileSync(logFile, "utf8") : "");
+		lastFailReason = reason;
 		if (cfg.autoRestart === false) {
-			pushEvent("down", "cloudflared 退出（自动重启已关闭）");
+			if (urlTimer) {
+				clearInterval(urlTimer);
+				urlTimer = null;
+			}
+			pushEvent("down", "cloudflared 退出（自动重启已关闭）" + (reason ? "：" + reason : ""));
 			say(ctx, "warn", "[dsh-remote] cloudflared exited, auto-restart off");
+			openIncident(ctx, reason, failStreak, "隧道");
 			return;
 		}
-		pushEvent("down", "cloudflared 退出，5s 后自动重拉（quick tunnel 会自己死，事实 13）");
-		sendNotify(ctx, "down", currentUrl || null);
-		timers.add(setTimeout(() => {
-			if (alive() && cfg.autoRestart !== false) spawnCloudflared(ctx);
-		}, RESPAWN_DELAY_MS));
+		const delay = respawnDelayMs(failStreak - 1);
+		pushEvent("down", `cloudflared 退出，${Math.round(delay / 1e3)}s 后自动重拉（连续第 ${failStreak} 次）` + (reason ? "：" + reason : ""));
+		openIncident(ctx, reason, failStreak, "隧道");
+		const t = setTimeout(() => {
+			timers.delete(t);
+			if (alive() && cfg.autoRestart !== false && !g.dead) spawnCloudflared(ctx, g);
+		}, delay);
+		timers.add(t);
 	});
 }
+function ensureNamedTunnelReady(cfgNow, bin) {
+	const tunnelName = sanitizeTunnelName(cfgNow.tunnelName || "dsh-remote") || "dsh-remote";
+	if (!isValidHostname(cfgNow.tunnelHostname || "")) throw new Error("固定隧道未配置域名：先在管理页填写接入域名（如 pc.example.com）");
+	if (!existsSync(cfCertPath())) throw new Error("Cloudflare 未授权：先在管理页「发起授权」（cloudflared tunnel login），授权完成后启动");
+	const list = spawnSync(bin, [
+		"tunnel",
+		"list",
+		"--output",
+		"json"
+	], {
+		encoding: "utf8",
+		timeout: 2e4
+	});
+	if (list.status !== 0 || !(list.stdout || "").trim()) throw new Error("cloudflared tunnel list 失败：" + (list.stderr || list.stdout || "无输出").trim().slice(0, 160));
+	let entry = parseTunnelList(list.stdout).find((t) => t.name === tunnelName);
+	if (!entry) {
+		const created = spawnSync(bin, [
+			"tunnel",
+			"create",
+			tunnelName
+		], {
+			encoding: "utf8",
+			timeout: 3e4
+		});
+		if (created.status !== 0) throw new Error("创建 Cloudflare 隧道失败：" + (created.stderr || created.stdout || "无输出").trim().slice(0, 160));
+		entry = parseTunnelList(spawnSync(bin, [
+			"tunnel",
+			"list",
+			"--output",
+			"json"
+		], {
+			encoding: "utf8",
+			timeout: 2e4
+		}).stdout || "").find((t) => t.name === tunnelName);
+		if (!entry) throw new Error("隧道已创建但列表中未找到：" + tunnelName);
+		pushEvent("init", "Cloudflare 隧道已创建：" + tunnelName);
+	}
+	const routed = spawnSync(bin, [
+		"tunnel",
+		"route",
+		"dns",
+		tunnelName,
+		String(cfgNow.tunnelHostname).toLowerCase()
+	], {
+		encoding: "utf8",
+		timeout: 3e4
+	});
+	if (routed.status !== 0 && !/already exists/i.test((routed.stderr || "") + (routed.stdout || ""))) throw new Error("绑定 DNS（route dns）失败：" + (routed.stderr || routed.stdout || "无输出").trim().slice(0, 160));
+	const configFile = namedConfigFile();
+	const body = renderNamedConfig(entry.id, join(homedir(), ".cloudflared", entry.id + ".json"), String(cfgNow.tunnelHostname).toLowerCase());
+	try {
+		const tmp = configFile + ".tmp";
+		writeFileSync(tmp, body);
+		renameSync(tmp, configFile);
+	} catch {
+		writeFileSync(configFile, body);
+	}
+	return {
+		tunnelId: entry.id,
+		configFile
+	};
+}
+async function spawnNamedCloudflared(ctx, g, opts = {}) {
+	const alive = () => fiberAlive?.() ?? false;
+	let bootAnnounce = opts.boot === true;
+	const tunnelName = sanitizeTunnelName(cfg.tunnelName || "dsh-remote") || "dsh-remote";
+	const fixedUrl = "https://" + String(cfg.tunnelHostname || "").trim().toLowerCase();
+	if (urlTimer) {
+		clearInterval(urlTimer);
+		urlTimer = null;
+	}
+	const logFile = join(RUN_DIR, "cloudflared.log");
+	let out = -1;
+	let args;
+	try {
+		args = namedTunnelArgs(ensureNamedTunnelReady(cfg, findBinary(cfg, "cloudflared")).configFile, tunnelName);
+	} catch (e) {
+		const reason = e.message;
+		lastFailReason = reason;
+		pushEvent("down", "固定隧道未能启动：" + reason);
+		say(ctx, "warn", "[dsh-remote] named tunnel preflight failed: " + reason);
+		if (opts.throwOnError) throw e;
+		if (opts.surface !== false) openIncident(ctx, reason, failStreak, "隧道", "no-url");
+		return;
+	}
+	try {
+		writeFileSync(logFile, "");
+	} catch {}
+	try {
+		out = openSync(logFile, "a");
+	} catch {
+		out = -1;
+	}
+	try {
+		rmSync(join(RUN_DIR, "url"), { force: true });
+	} catch {}
+	g.tunnel = spawn(findBinary(cfg, "cloudflared"), args, { stdio: [
+		"ignore",
+		out >= 0 ? out : "ignore",
+		out >= 0 ? out : "ignore"
+	] });
+	try {
+		writeFileSync(join(RUN_DIR, "cloudflared.pid"), String(g.tunnel.pid));
+	} catch {}
+	say(ctx, "info", `[dsh-remote] cloudflared (named) spawning (pid ${g.tunnel.pid}, tunnel ${tunnelName})`);
+	const startedAt = Date.now();
+	cloudflaredStartedAt = startedAt;
+	let announced = "";
+	let urlTimeoutFired = false;
+	currentUrl = "";
+	urlTimer = setInterval(() => {
+		if (!child.pid || !pidAlive(child.pid)) return;
+		const text = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+		if (logHasRegisteredConnection(text)) {
+			const captured = applyCapturedUrl(fixedUrl, lastAnnouncedUrl);
+			if (announced) bootAnnounce = false;
+			announced = captured.currentUrl;
+			currentUrl = captured.currentUrl;
+			writeFileSync(join(RUN_DIR, "url"), captured.currentUrl + "\n");
+			lastFailReason = "";
+			if (incident.open) {
+				if (!stabilityTimer) armStabilityTimer(ctx, g);
+			} else if (captured.announce) {
+				lastAnnouncedUrl = captured.currentUrl;
+				const event = bootAnnounce && !captured.changed ? "dshStarted" : captured.changed ? "changed" : "started";
+				say(ctx, "info", `[dsh-remote] tunnel ${event}: ${captured.currentUrl}`);
+				pushEvent(event, captured.currentUrl);
+				sendNotifyWithRetry(ctx, event, captured.currentUrl);
+			}
+		} else if (!announced && !urlTimeoutFired && Date.now() - startedAt > URL_TIMEOUT_MS) {
+			urlTimeoutFired = true;
+			const reason = describeTunnelFailure(text) || "45s 内隧道未完成注册（凭据无效 / 网络不通 / config 有误）";
+			lastFailReason = reason;
+			say(ctx, "warn", `[dsh-remote] named tunnel not registered within 45s — see ${logFile}`);
+			pushEvent("down", "45s 内未完成隧道注册：" + reason);
+			openIncident(ctx, reason, failStreak, "隧道", "no-url");
+		}
+	}, URL_POLL_MS);
+	g.tunnel.on("error", (e) => {
+		pushEvent("down", "cloudflared 启动失败：" + e.message);
+		say(ctx, "error", "[dsh-remote] cloudflared error: " + e.message);
+	});
+	const child = g.tunnel;
+	child.on("close", () => {
+		if (out >= 0) {
+			try {
+				closeSync(out);
+			} catch {}
+			out = -1;
+		}
+		try {
+			if (readPid("cloudflared") === child.pid) rmSync(join(RUN_DIR, "cloudflared.pid"), { force: true });
+		} catch {}
+		if (stopping) return;
+		if (!alive()) return;
+		if (g.tunnel !== child) return;
+		if (g.dead) return;
+		currentUrl = "";
+		try {
+			rmSync(join(RUN_DIR, "url"), { force: true });
+		} catch {}
+		failStreak += 1;
+		if (stabilityTimer) {
+			clearTimeout(stabilityTimer);
+			timers.delete(stabilityTimer);
+			stabilityTimer = null;
+		}
+		const reason = describeTunnelFailure(existsSync(logFile) ? readFileSync(logFile, "utf8") : "");
+		lastFailReason = reason;
+		if (cfg.autoRestart === false) {
+			if (urlTimer) {
+				clearInterval(urlTimer);
+				urlTimer = null;
+			}
+			pushEvent("down", "cloudflared 退出（自动重启已关闭）" + (reason ? "：" + reason : ""));
+			say(ctx, "warn", "[dsh-remote] cloudflared exited, auto-restart off");
+			openIncident(ctx, reason, failStreak, "隧道");
+			return;
+		}
+		const delay = respawnDelayMs(failStreak - 1);
+		pushEvent("down", `cloudflared 退出，${Math.round(delay / 1e3)}s 后自动重拉（连续第 ${failStreak} 次）` + (reason ? "：" + reason : ""));
+		openIncident(ctx, reason, failStreak, "隧道");
+		const t = setTimeout(() => {
+			timers.delete(t);
+			if (alive() && cfg.autoRestart !== false && !g.dead) spawnNamedCloudflared(ctx, g).catch(() => {});
+		}, delay);
+		timers.add(t);
+	});
+}
+function openIncident(ctx, reason, streak, what, kind = "exited") {
+	const r = incidentOnFailure(incident, Date.now());
+	incident = r.state;
+	ensureIncidentWatchdog(ctx);
+	if (!r.notify) {
+		pushEvent("down", "持续故障中：本次不再重复通知（同一事件只推一条）");
+		return;
+	}
+	const why = reason || (what === "密码门" ? "密码门进程退出，日志里没有更多信息（可能被系统回收）" : "隧道进程退出，日志里没有更多信息（可能被系统回收）");
+	pushEvent("down", `${what}故障：${why}`);
+	sendNotifyWithRetry(ctx, "down", null, {
+		reason: why,
+		streak,
+		what: what === "密码门" ? "gate" : "tunnel",
+		autoRestart: cfg.autoRestart !== false,
+		kind
+	});
+}
+function ensureIncidentWatchdog(ctx) {
+	if (incidentTimer) {
+		clearInterval(incidentTimer);
+		timers.delete(incidentTimer);
+		incidentTimer = null;
+	}
+	const t = setInterval(() => {
+		const r = incidentOnHealthy(incident, Date.now());
+		if (!r.closed) return;
+		incident = r.state;
+		failStreak = 0;
+		gateFailStreak = 0;
+		if (incidentTimer) {
+			clearInterval(incidentTimer);
+			timers.delete(incidentTimer);
+			incidentTimer = null;
+		}
+		if (currentUrl && currentUrl !== lastAnnouncedUrl) {
+			lastAnnouncedUrl = currentUrl;
+			say(ctx, "info", `[dsh-remote] tunnel changed after incident: ${currentUrl}`);
+			pushEvent("changed", currentUrl);
+			sendNotifyWithRetry(ctx, "changed", currentUrl);
+		}
+	}, INCIDENT_WATCHDOG_MS);
+	incidentTimer = t;
+	timers.add(t);
+}
+function armStabilityTimer(ctx, g) {
+	const child = g.tunnel;
+	if (!child?.pid) return;
+	const pid = child.pid;
+	const t = setTimeout(() => {
+		timers.delete(t);
+		stabilityTimer = null;
+		if (!incident.open) return;
+		if (!pidAlive(pid)) return;
+		if (g.tunnel !== child) return;
+		if (child.exitCode !== null || child.signalCode !== null) return;
+		if (Date.now() - cloudflaredStartedAt < STABILITY_MS) return;
+		if (!g.caddy?.pid || !pidAlive(g.caddy.pid)) return;
+		const url = currentUrl;
+		if (!url) return;
+		const r = incidentOnRecovery(incident, Date.now());
+		incident = r.state;
+		if (!r.notify) return;
+		lastAnnouncedUrl = url;
+		say(ctx, "info", `[dsh-remote] tunnel recovered: ${url}`);
+		pushEvent("recovered", url);
+		sendNotifyWithRetry(ctx, "recovered", url);
+	}, STABILITY_MS);
+	stabilityTimer = t;
+	timers.add(t);
+}
 async function startTunnel(ctx) {
-	if (cloudflaredChild?.pid && pidAlive(cloudflaredChild.pid)) return;
+	if (gen.tunnel?.pid && pidAlive(gen.tunnel.pid)) return;
 	stopping = false;
+	const missing = ["cloudflared", "caddy"].filter((n) => binaryMissing(n, cfg));
+	if (missing.length) throw new Error("组件未安装：" + missing.join("、") + "——在管理页环境检查处「安装缺失组件」一键装好后再启动");
 	await reapOrphans(ctx);
-	spawnCaddy(ctx);
-	spawnCloudflared(ctx);
+	if (!hostAlive()) throw new Error("宿主正在关停，未启动隧道");
+	spawnCaddy(ctx, gen);
+	spawnHostWatchdog(ctx, gen);
+	if ((cfg.tunnelMode || "quick") === "named") await spawnNamedCloudflared(ctx, gen, { throwOnError: true });
+	else spawnCloudflared(ctx, gen);
 }
 function stopTunnel(ctx) {
-	if (!cloudflaredChild && !caddyChild) {
+	killCfLogin();
+	if (!gen.tunnel && !gen.caddy) {
 		currentUrl = "";
 		return;
 	}
@@ -1037,17 +2476,26 @@ function stopTunnel(ctx) {
 		clearInterval(urlTimer);
 		urlTimer = null;
 	}
+	if (stabilityTimer) {
+		clearTimeout(stabilityTimer);
+		timers.delete(stabilityTimer);
+		stabilityTimer = null;
+	}
 	for (const t of timers) clearTimeout(t);
 	timers.clear();
-	try {
-		if (caddyChild?.pid) process.kill(caddyChild.pid);
-	} catch {}
-	try {
-		if (cloudflaredChild?.pid) process.kill(cloudflaredChild.pid);
-	} catch {}
-	caddyChild = null;
-	cloudflaredChild = null;
+	if (incidentTimer) {
+		clearInterval(incidentTimer);
+		incidentTimer = null;
+	}
+	killWatchdog(gen);
+	killChild(gen.caddy);
+	killChild(gen.tunnel);
+	gen.caddy = null;
+	gen.tunnel = null;
 	currentUrl = "";
+	incident = newIncidentState();
+	failStreak = 0;
+	gateFailStreak = 0;
 	for (const f of [
 		"caddy.pid",
 		"cloudflared.pid",
@@ -1063,12 +2511,15 @@ function renderCaddyfile() {
 	admin off
 	auto_https off
 	log {
-		output file ${JSON.stringify(join(RUN_DIR, "caddy.log"))}
+		output file ${JSON.stringify(join(RUN_DIR, "caddy.log"))} {
+			roll_size 1MiB
+			roll_keep 2
+		}
 		level WARN
 	}
 }
 
-:4080 {
+:${GATE_PORT} {
 	bind 127.0.0.1
 	# 访问日志：定位"远程 403"到底有没有到我们的门（没到 = 网络路径被拦）
 	log {
@@ -1078,8 +2529,10 @@ function renderCaddyfile() {
 		}
 		level INFO
 	}
-	@authed header_regexp Cookie .*{$RC_TOKEN}.*
-	@authed-dsh header_regexp Cookie dsh-auth-.*
+	# rc_session = 签名会话令牌（v1.<exp>.<sig>）：门只做格式匹配，签名与过期在插件侧 /rc-api 校验（审查 #47）
+	# rc_session 存在才走门（无 cookie → 登录页）；门内先 forward_auth 到插件做真实校验
+	# （签名 + 过期），伪造/过期/重置前令牌一律 401（审查三轮 P1-1：格式匹配 ≠ 授权）。
+	@authed header_regexp Cookie rc_session=v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+
 	@login path /rc-login
 	@api path /rc-api/*
 	@localapi remote_ip 127.0.0.1
@@ -1095,12 +2548,17 @@ function renderCaddyfile() {
 			reverse_proxy 127.0.0.1:${LOGIN_PORT}
 		}
 		handle {
-			header Location /rc-login
-			respond 302
+			header Content-Type "application/json; charset=utf-8"
+			respond "{\\"error\\":\\"unauthorized\\"}" 401
 		}
 	}
 
 	handle @authed {
+		# 真实会话校验（审查三轮 P1-1）：Caddy 先把原始头（含 Cookie）转发给插件 /rc-auth，
+		# verifySession 通过才放行到 DSH；删除 dsh-auth 单独放行路径（重置密码语义，审查三轮 P1-2）。
+		forward_auth 127.0.0.1:${LOGIN_PORT} {
+			uri /rc-auth
+		}
 		reverse_proxy ${UPSTREAM} {
 			# 过期/无效的 dsh-auth cookie：DSH 回 401/403 → 送回登录页（杜绝死路 403）
 			@fence status 401 403
@@ -1112,15 +2570,14 @@ function renderCaddyfile() {
 		}
 	}
 
-	handle @authed-dsh {
-		reverse_proxy ${UPSTREAM} {
-			@fence status 401 403
-			handle_response @fence {
-				error 401 "fence"
-			}
-			header_up Host ${UPSTREAM_HOST}
-			header_up Origin http://${UPSTREAM_HOST}
-		}
+	# API/RPC 无 Cookie 或 Cookie 格式不符：直接 JSON 401，不进 HTML 登录页（Issue #35）
+	@rcRpcNoAuth {
+		path /api /api/*
+		not header_regexp Cookie rc_session=v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+
+	}
+	handle @rcRpcNoAuth {
+		header Content-Type "application/json; charset=utf-8"
+		respond "{\\"error\\":\\"unauthorized\\"}" 401
 	}
 
 	handle {
@@ -1129,6 +2586,12 @@ function renderCaddyfile() {
 	}
 
 	handle_errors {
+		# API/RPC 路径上的 401（会话无效/上游 fence 拦截）/503 等错误一律按原状态码返回机器可读响应，绝不 302
+		@errRpc path /rc-api/* /api /api/*
+		handle @errRpc {
+			header Content-Type "application/json; charset=utf-8"
+			respond "{\\"error\\":\\"request_failed\\",\\"status\\":{http.error.status_code}}" {http.error.status_code}
+		}
 		handle {
 			header Location /rc-login
 			respond 302
@@ -1139,24 +2602,47 @@ function renderCaddyfile() {
 }
 function apply(ctx, config = {}) {
 	globalThis.__dshRemoteCtx = ctx;
-	cfg = {
-		...config,
-		...loadSettings()
-	};
+	try {
+		cfg = {
+			...config,
+			...loadSettings()
+		};
+	} catch (error) {
+		cfg = { ...config };
+		say(ctx, "error", "[dsh-remote] settings.json 读取失败，已用默认配置启动：" + error.message);
+	}
 	mkdirSync(RUN_DIR, { recursive: true });
+	loadEvents();
 	ctx.effect(() => {
 		materializeCli(ctx);
-		let dead = false;
-		const isAlive = () => !dead;
+		const myGen = {
+			dead: false,
+			caddy: null,
+			tunnel: null,
+			server: null,
+			watchdog: null
+		};
+		const isAlive = () => !myGen.dead;
+		const prevGen = gen;
+		gen = myGen;
 		fiberAlive = isAlive;
+		if (prevGen && !prevGen.dead) {
+			prevGen.dead = true;
+			killWatchdog(prevGen);
+			killChild(prevGen.caddy);
+			killChild(prevGen.tunnel);
+			try {
+				prevGen.server?.close();
+			} catch {}
+		}
 		const boot = async () => {
 			await ensureSecrets(ctx);
 			if (!isAlive()) return;
-			loginServer = startLoginServer(ctx);
+			myGen.server = startLoginServer(ctx);
 			for (let attempt = 0;; attempt++) try {
 				await new Promise((resolve, reject) => {
-					loginServer.once("error", reject);
-					loginServer.listen(LOGIN_PORT, "127.0.0.1", () => resolve());
+					myGen.server.once("error", reject);
+					myGen.server.listen(LOGIN_PORT, "127.0.0.1", () => resolve());
 				});
 				break;
 			} catch (e) {
@@ -1166,44 +2652,74 @@ function apply(ctx, config = {}) {
 			}
 			if (!isAlive()) {
 				try {
-					loginServer.close();
+					myGen.server.close();
 				} catch {}
-				loginServer = null;
+				myGen.server = null;
 				return;
 			}
 			say(ctx, "info", `[dsh-remote] login/api listening on 127.0.0.1:${LOGIN_PORT}`);
 			if (cfg.autoStart !== true) return;
 			await reapOrphans(ctx);
 			if (!isAlive()) return;
-			spawnCaddy(ctx);
-			spawnCloudflared(ctx);
+			stopping = false;
+			spawnCaddy(ctx, myGen);
+			spawnHostWatchdog(ctx, myGen);
+			if ((cfg.tunnelMode || "quick") === "named") await spawnNamedCloudflared(ctx, myGen, {
+				boot: true,
+				surface: false
+			});
+			else spawnCloudflared(ctx, myGen, { boot: true });
+			cfg = {
+				...cfg,
+				enabled: true
+			};
+			saveSettings();
 		};
 		boot().catch((e) => {
 			say(ctx, "error", "[dsh-remote] 启动失败：" + e.message);
 			pushEvent("down", "启动失败：" + e.message);
 		});
 		return () => {
-			dead = true;
-			fiberAlive = null;
+			myGen.dead = true;
+			if (fiberAlive === isAlive) fiberAlive = null;
+			const wasRunning = !!(myGen.tunnel?.pid || myGen.caddy?.pid);
+			if (!shutdownNotified && wasRunning) sendNotify(ctx, "dshStopped", null, void 0, false, SHUTDOWN_NOTIFY_TIMEOUT_MS).catch(() => {});
+			shutdownNotified = false;
 			if (urlTimer) {
 				clearInterval(urlTimer);
 				urlTimer = null;
 			}
+			if (stabilityTimer) {
+				clearTimeout(stabilityTimer);
+				timers.delete(stabilityTimer);
+				stabilityTimer = null;
+			}
 			for (const t of timers) clearTimeout(t);
 			timers.clear();
+			killWatchdog(myGen);
+			killCfLogin();
+			killChild(myGen.caddy);
+			killChild(myGen.tunnel);
 			try {
-				if (caddyChild?.pid) process.kill(caddyChild.pid);
+				myGen.server?.close();
 			} catch {}
-			try {
-				if (cloudflaredChild?.pid) process.kill(cloudflaredChild.pid);
-			} catch {}
-			try {
-				loginServer?.close();
-			} catch {}
-			caddyChild = null;
-			cloudflaredChild = null;
-			loginServer = null;
-			currentUrl = "";
+			myGen.caddy = null;
+			myGen.tunnel = null;
+			myGen.server = null;
+			if (gen === myGen) {
+				gen.caddy = null;
+				gen.tunnel = null;
+				gen.server = null;
+				currentUrl = "";
+			}
+			if (incidentTimer) {
+				clearInterval(incidentTimer);
+				timers.delete(incidentTimer);
+				incidentTimer = null;
+			}
+			incident = newIncidentState();
+			failStreak = 0;
+			gateFailStreak = 0;
 			for (const f of [
 				"caddy.pid",
 				"cloudflared.pid",
@@ -1215,4 +2731,4 @@ function apply(ctx, config = {}) {
 		};
 	});
 }
-export { Config, apply, explainFeishuError, inject, materializeCli };
+export { Config, apply, applyCapturedUrl, assertFeishuSendOk, binaryMissing, caddyDownloadUrl, cfCertPath, cloudflaredAsset, describeTunnelFailure, ensureNamedTunnelReady, explainFeishuError, extractFeishuLogId, extractLoginUrl, extractTunnelUrl, findOwnedPids, formatMachineLine, incidentOnFailure, incidentOnHealthy, incidentOnRecovery, inject, isTunnelLabel, isValidHostname, logHasRegisteredConnection, maskIp, materializeCli, namedConfigFile, namedTunnelArgs, newIncidentState, parseTunnelList, renderCaddyfile, renderNamedConfig, resolveNotifyTarget, respawnDelayMs, sanitizeTunnelName, signSession, verifySession };

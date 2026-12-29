@@ -36,6 +36,11 @@ const zh = {
   statusRunning: "隧道运行中",
   statusStopped: "隧道已停止——远程入口关闭，无链接也无需密码",
   statusReading: "隧道状态读取中…",
+  faultTitle: "隧道故障",
+  upstreamDown: "DSH 上游未就绪（127.0.0.1:3080 无响应）：远端访问会被挡住，等 DSH web 起来即可。",
+  notifyFaultTitle: "飞书通知未送达",
+  faultHintNetwork: "看着像网络/代理问题：把 api.trycloudflare.com 加进直连规则，或关掉代理的 TUN 模式后再试。",
+  faultHintGeneric: "先看下方事件日志的详情；必要时在这里「停止远程访问」再「启动远程访问」。",
   stop: "停止远程访问",
   start: "启动远程访问",
   stopping: "正在停止…",
@@ -55,6 +60,10 @@ const zh = {
   resetConfirm: "重置",
   resetting: "正在重置…",
   resetDone: "密码已重置",
+  alias: "机器别名",
+  aliasTip: "飞书卡片与登录页显示的简称（留空只显示主机名 · 内网 IP）。",
+  aliasPlaceholder: "给这台机器起个简称（如 办公室-Mac）",
+  aliasSaving: "保存中…",
   notify: "飞书通知",
   notifyTip: "开启后选择群聊或私聊；链接变化时自动推送新地址和完整密码。",
   notifyOn: "通知已开启",
@@ -73,6 +82,32 @@ const zh = {
   autoStart: "跟随 DSH 启动",
   autoStartTip: "开启后每次 DSH 启动都会自动拉起隧道，并经飞书推送新链接和密码；关闭则只在手动点「启动」时开启。切换在下次启动 DSH 时生效。",
   autoStartSaved: "已保存，下次启动 DSH 时生效",
+  tunnelMode: "隧道模式",
+  tunnelModeTip: "临时：免账号零配置，地址随重启变化。固定：自有域名恒定地址，需一次 Cloudflare 授权（域名需已托管在 Cloudflare）。切换立即生效：在跑的隧道会按新模式重启，两种模式互斥、不会同时存在。",
+  modeQuick: "临时隧道",
+  modeNamed: "固定域名",
+  modeSaved: "隧道模式已切换（在跑的隧道已按新模式重启）",
+  tunnelHostname: "固定域名",
+  tunnelHostnameTip: "访问入口的完整域名（如 pc.example.com）；点「启动远程访问」时会自动建隧道、绑 DNS、写配置。",
+  tunnelHostnamePlaceholder: "pc.example.com",
+  tunnelName: "隧道名",
+  tunnelNameTip: "Cloudflare 侧的隧道名（默认 dsh-remote）；同名隧道不存在时启动会自动创建。",
+  tunnelNamePlaceholder: "dsh-remote",
+  cfAuth: "Cloudflare 授权",
+  cfAuthTip: "固定隧道需一次性授权：点「发起授权」拿链接，在任意设备的浏览器打开，选择域名所在 zone 并授权。",
+  cfAuthOk: "已授权",
+  cfAuthMissing: "未授权",
+  cfAuthBtn: "发起授权",
+  cfAuthorizing: "正在发起授权…",
+  cfAuthWaiting: "等待你在浏览器完成授权（链接可复制到任意设备打开）…",
+  cfAuthOpenHint: "打开授权页",
+  cfAuthDone: "已授权：填好固定域名后点「启动远程访问」即可",
+  urlTipNamed: "固定隧道：地址恒定不变，重启/重拉后仍是同一个链接。",
+  depsInstallBtn: "安装缺失组件",
+  depsInstallTip: "从官方发布直下 cloudflared/caddy 到本机插件目录（无需 brew/root），装完环境检查自动变绿。",
+  depsInstalling: "正在安装…",
+  depsInstallRunning: "正在安装：{targets}（数分钟，完成后环境检查自动更新）",
+  depsInstallFailed: "组件安装失败：",
   envHintCloudflared: "未安装——brew install cloudflared（装最新版即可，quick tunnel 无需 Cloudflare 账号）",
   envHintCaddy: "未安装——brew install caddy（装最新版即可）",
   envTitle: "环境检查",
@@ -103,7 +138,7 @@ const zh = {
   checkFailed: "检查失败：{error}",
   checkAppHint: "请检查 App ID / Secret",
   notifyTo: "通知到群",
-  notifyToTip: "用 notifyAppId 对应的应用身份发到选定的群；机器人必须已入群且可发言。或用下面的群机器人 webhook，二选一。",
+  notifyToTip: "用通知应用身份发到选定的群（机器人须已入群可发言）；webhook 仅在未选任何群时兜底使用。凭据校验通过不代表群或成员一定可达。",
   noChatSelected: "（点右侧拉取）",
   chatSelected: "已选：{name}",
   noChatOption: "（不通知到群）",
@@ -117,14 +152,16 @@ const zh = {
   webhookNew: "webhook 地址（最简单，不用 App ID）",
   webhookSaved: "webhook 地址已保存",
   receiver: "接收者",
-  receiverTip: "open_id 必须来自 notifyAppId 对应的应用（测试/正式应用不可混用）；union_id 仅按官方开发商范围使用。开放平台「消息日志」里可查。",
+  receiverTip: "open_id 必须来自当前通知应用（测试/正式应用不可混用）；union_id 仅在同一开发商名下的应用间通用。切到私聊后不会发进旧群。",
   receiverSaved: "接收者已保存",
   appIdSaved: "App ID 已保存",
   secretSaved: "App Secret 已保存",
   envCloudflared: "cloudflared",
   envCaddy: "caddy",
-  envCfAccount: "Cloudflare 账号",
-  envNoAccount: "临时隧道免配置，无需注册",
+  envCfAuth: "Cloudflare 授权凭据",
+  envCfAuthOk: "cert.pem 已就绪",
+  envCfAuthMissing: "未授权（固定域名模式需要先授权）",
+  envCfQuick: "临时隧道免配置，无需凭据",
   envTunnelLink: "隧道链路自检",
   envLoginOk: "登录页可达",
   envDshSecret: "DSH 会话密钥（远程登录免二次校验）",
@@ -136,6 +173,11 @@ const en = {
   statusRunning: "Tunnel running",
   statusStopped: "Tunnel stopped — the remote entrance is closed; no link and no password needed",
   statusReading: "Reading tunnel status…",
+  faultTitle: "Tunnel fault",
+  upstreamDown: "DSH upstream is not ready (127.0.0.1:3080 not responding): remote access is blocked until dsh web is up.",
+  notifyFaultTitle: "Feishu notification not delivered",
+  faultHintNetwork: "Looks like a network/proxy problem: add api.trycloudflare.com to the direct rules, or turn the proxy's TUN mode off and retry.",
+  faultHintGeneric: "Check the event log below for details; if needed, stop and start remote access from this page.",
   stop: "Stop remote access",
   start: "Start remote access",
   stopping: "Stopping…",
@@ -155,6 +197,10 @@ const en = {
   resetConfirm: "Reset",
   resetting: "Resetting…",
   resetDone: "Password reset",
+  alias: "Machine alias",
+  aliasTip: "Shown on the Feishu card and the login page (empty = hostname · LAN IP only).",
+  aliasPlaceholder: "A short name for this machine (e.g. office-mac)",
+  aliasSaving: "Saving…",
   notify: "Feishu notification",
   notifyTip: "Turn on to pick a group chat or a direct message; new addresses and the full password are pushed automatically.",
   notifyOn: "Notifications on",
@@ -173,6 +219,32 @@ const en = {
   autoStart: "Start with DSH",
   autoStartTip: "When on, every DSH start brings the tunnel up automatically and pushes the fresh link and password via Feishu; when off, it only starts when you press Start. Takes effect the next time DSH starts.",
   autoStartSaved: "Saved; takes effect next time DSH starts",
+  tunnelMode: "Tunnel mode",
+  tunnelModeTip: "Quick: no account or setup, the address changes on restarts. Named: your own domain with a fixed address; needs a one-time Cloudflare authorization (domain must be hosted on Cloudflare). Switching takes effect immediately: the running tunnel restarts under the new mode; the two modes are mutually exclusive and never run at the same time.",
+  modeQuick: "Quick tunnel",
+  modeNamed: "Fixed domain",
+  modeSaved: "Tunnel mode switched (running tunnel restarted under the new mode)",
+  tunnelHostname: "Fixed domain",
+  tunnelHostnameTip: "The full hostname of the entrance (e.g. pc.example.com); pressing Start creates the tunnel, binds DNS and writes the config automatically.",
+  tunnelHostnamePlaceholder: "pc.example.com",
+  tunnelName: "Tunnel name",
+  tunnelNameTip: "Tunnel name on the Cloudflare side (default dsh-remote); created automatically on start when missing.",
+  tunnelNamePlaceholder: "dsh-remote",
+  cfAuth: "Cloudflare authorization",
+  cfAuthTip: "One-time authorization for the fixed tunnel: press Authorize to get a link, open it in any device's browser, and authorize the zone that owns the domain.",
+  cfAuthOk: "Authorized",
+  cfAuthMissing: "Not authorized",
+  cfAuthBtn: "Authorize…",
+  cfAuthorizing: "Starting authorization…",
+  cfAuthWaiting: "Waiting for you to finish in the browser (open the link on any device)…",
+  cfAuthOpenHint: "Open the authorization page",
+  cfAuthDone: "Authorized: fill in the fixed domain and press Start",
+  urlTipNamed: "Named tunnel: the address never changes — same link after restarts and respawns.",
+  depsInstallBtn: "Install missing components",
+  depsInstallTip: "Downloads official cloudflared/caddy binaries into the plugin's own directory (no brew/root needed); the env check turns green when done.",
+  depsInstalling: "Installing…",
+  depsInstallRunning: "Installing {targets} (takes minutes; the env check updates when done)",
+  depsInstallFailed: "Install failed: ",
   envHintCloudflared: "Not installed — brew install cloudflared (latest is fine; the quick tunnel needs no Cloudflare account)",
   envHintCaddy: "Not installed — brew install caddy (latest is fine)",
   envTitle: "Environment check",
@@ -203,7 +275,7 @@ const en = {
   checkFailed: "Check failed: {error}",
   checkAppHint: "Check the App ID / Secret",
   notifyTo: "Post to group",
-  notifyToTip: "Posts to the chosen group as the notifyAppId app; the bot must be in the group and allowed to post. Or use the group-bot webhook below — pick one.",
+  notifyToTip: "Posts to the chosen group via the notify app (bot must be in the group). Webhook is used ONLY when no group chat is selected. Valid credentials do not guarantee a reachable recipient.",
   noChatSelected: "(fetch on the right)",
   chatSelected: "Selected: {name}",
   noChatOption: "(no group notification)",
@@ -217,14 +289,16 @@ const en = {
   webhookNew: "Webhook URL (simplest; no App ID needed)",
   webhookSaved: "Webhook URL saved",
   receiver: "Receiver",
-  receiverTip: "The open_id must come from the notifyAppId app (test and production apps cannot be mixed); use union_id only within its documented developer scope. Find it under \"Message log\".",
+  receiverTip: "open_id must come from the current notify app (never mix test and production apps). union_id works only among apps owned by the same developer account. Switching to DM never posts to a leftover group chat.",
   receiverSaved: "Receiver saved",
   appIdSaved: "App ID saved",
   secretSaved: "App Secret saved",
   envCloudflared: "cloudflared",
   envCaddy: "caddy",
-  envCfAccount: "Cloudflare account",
-  envNoAccount: "The quick tunnel needs no configuration or registration",
+  envCfAuth: "Cloudflare credentials",
+  envCfAuthOk: "cert.pem ready",
+  envCfAuthMissing: "not authorized (required for fixed-domain mode)",
+  envCfQuick: "the quick tunnel needs no credentials",
   envTunnelLink: "Tunnel self-check",
   envLoginOk: "sign-in page reachable",
   envDshSecret: "DSH session secret (remote sign-in skips the second check)",
@@ -257,6 +331,8 @@ const RC_CSS = `
 .rc-link:hover{text-decoration:underline}
 .rc-msg{color:var(--dsw-alias-label-secondary);font-size:13px;min-height:18px;margin:0}
 .rc-msg.err{color:var(--dsw-alias-state-error-primary)}
+.rc-fault{border:1px solid rgba(220,38,38,.35);background:rgba(220,38,38,.08);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:4px}
+.rc-fault .rc-msg{white-space:pre-wrap;word-break:break-word;min-height:0}
 .rc-danger{color:var(--dsw-alias-state-error-primary)}
 .rc-sec{font-size:11px;font-weight:600;color:var(--dsw-alias-label-tertiary);text-transform:uppercase;letter-spacing:.05em;margin:10px 0 0}
 .rc-events{border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);padding:10px 12px;max-height:200px;overflow:auto;font-size:12px;color:var(--dsw-alias-label-tertiary);background:var(--dsw-alias-bg-layer-3);display:flex;flex-direction:column;gap:2px}
@@ -319,6 +395,13 @@ function RemoteManager({ t: hostT, locale }) {
   const [secretDraft, setSecretDraft] = React.useState(undefined);
   const [hookDraft, setHookDraft] = React.useState(undefined);
   const [oidDraft, setOidDraft] = React.useState(undefined);
+  const [aliasDraft, setAliasDraft] = React.useState(undefined); // undefined = 显示 state.alias；编辑中持有草稿（审查 P1-1）
+  const [hostDraft, setHostDraft] = React.useState(undefined); // 固定域名草稿（与 alias 同一草稿语义）
+  const [nameDraft, setNameDraft] = React.useState(undefined); // 隧道名草稿
+  // state 追上草稿（保存成功）→ 清草稿；保存失败 state 不变 → 草稿保留，输入不丢。
+  React.useEffect(() => {
+    if (aliasDraft !== undefined && state?.alias === aliasDraft) setAliasDraft(undefined);
+  }, [state?.alias, aliasDraft]);
   const liveRef = React.useRef(true);
   const lastChannelRef = React.useRef("group");
 
@@ -374,11 +457,14 @@ function RemoteManager({ t: hostT, locale }) {
     try {
       const r = await rcApi(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
       setMessage(r && r.error ? { text: t("failed") + r.error, err: true } : { text: doneText ?? (r && r.detail ? String(r.detail) : t("done")) });
+      return !(r && r.error);
     } catch (reason) {
       setMessage({ text: t("failed") + (reason?.message || String(reason)), err: true });
+      return false;
+    } finally {
+      setBusy(false);
+      setTimeout(() => { if (liveRef.current) void refresh(); }, 400);
     }
-    setBusy(false);
-    setTimeout(() => { if (liveRef.current) void refresh(); }, 400);
   }
 
   const ch = (state?.channel || "off");
@@ -442,6 +528,27 @@ function RemoteManager({ t: hostT, locale }) {
     }
   }
 
+  // 发起 Cloudflare 授权（固定隧道）：拿授权链接并在新页签打开；
+  // 弹窗被拦也不丢——state.cfLoginUrl 会随 5s 轮询出现，授权行里有可点/可复制的链接兜底。
+  // 授权可能要 20s 以上才返回（等 cloudflared 打印链接）：单独放宽超时。
+  async function runCfLogin() {
+    setMessage({ text: t("cfAuthorizing") });
+    setBusy(true);
+    try {
+      const r = await rcApi("/rc-api/cf-login", { method: "POST", signal: AbortSignal.timeout(20000) });
+      if (r.alreadyAuthorized) setMessage({ text: t("cfAuthDone") });
+      else if (r.loginUrl) {
+        try { window.open(r.loginUrl, "_blank"); } catch { /* 弹窗被拦：链接在授权行里照常可点 */ }
+        setMessage({ text: t("cfAuthWaiting") });
+      } else setMessage({ text: t("cfAuthWaiting") });
+    } catch (reason) {
+      setMessage({ text: t("failed") + (reason?.message || String(reason)), err: true });
+    } finally {
+      setBusy(false);
+      setTimeout(() => { if (liveRef.current) void refresh(); }, 400);
+    }
+  }
+
   // 掩码输入的通用语义：聚焦清掉掩码（露出 placeholder），失焦提交新值；
   // 没有新值就恢复掩码展示。等价于旧版的 onchange 提交，不会逐键请求。
   function maskedInput({ mask, draft, setDraft, placeholder, commit }) {
@@ -472,15 +579,29 @@ function RemoteManager({ t: hostT, locale }) {
       : state ? jsx(P.Tag, { tone: state.running ? "success" : "neutral", children: state.running ? t("statusRunning") : t("statusStopped") })
       : null,
     state?.running
-      ? jsx(P.Button, { variant: "outline", size: "sm", className: "rc-danger", disabled: busy, onClick: () => act("/rc-api/toggle", t("stopping")), children: t("stop") })
+      ? jsx(P.Button, { variant: "outline", size: "sm", className: "rc-danger", disabled: busy, onClick: () => act("/rc-api/toggle", t("stopping"), { enabled: false }), children: t("stop") })
       : state
-        ? jsx(P.Button, { variant: "primary", size: "sm", disabled: busy, onClick: () => act("/rc-api/toggle", t("starting")), children: t("start") })
+        ? jsx(P.Button, { variant: "primary", size: "sm", disabled: busy, onClick: () => act("/rc-api/toggle", t("starting"), { enabled: true }), children: t("start") })
         : null,
   ] });
 
+  // 故障横幅（事故 2026-11-28 后新增）：把失败原因直接摆出来——
+  // 用户最需要知道的是「不是你插件坏了，是本机代理把 Cloudflare 域名劫持了」。
+  // 提示语要看故障类型：网络/代理类的才给「加直连规则」的建议，
+  // 其他故障给通用建议——一律套代理提示会误导人（复审 P2-14）。
+  const faultText = [state?.lastError, state?.notifyError].filter(Boolean).join(" ");
+  const networkish = /连接|DNS|超时|拒绝|代理|reset|refused|timeout|fetch failed/i.test(faultText);
+  const upstreamDown = state && state.upstreamReady === false;
+  const faultRow = (state?.lastError || state?.notifyError || upstreamDown) ? jsx("div", { className: "rc-fault", role: "alert", children: [
+    state?.lastError ? jsx("p", { className: "rc-msg err", children: t("faultTitle") + "：" + state.lastError }) : null,
+    state?.notifyError ? jsx("p", { className: "rc-msg err", children: t("notifyFaultTitle") + "：" + state.notifyError }) : null,
+    upstreamDown ? jsx("p", { className: "rc-msg err", children: t("upstreamDown") }) : null,
+    jsx("p", { className: "rc-msg", children: t(networkish ? "faultHintNetwork" : "faultHintGeneric") }),
+  ] }) : null;
+
   const urlRow = state?.running && state.url ? jsxs("div", { className: "rc-row", children: [
     jsx("a", { className: "rc-link", target: "_blank", href: state.url, children: state.url }),
-    jsx(InfoTip, { label: t("urlTip") }),
+    jsx(InfoTip, { label: state?.tunnelMode === "named" ? t("urlTipNamed") : t("urlTip") }),
     jsx(P.Button, { variant: "ghost", size: "sm", onClick: () => {
       navigator.clipboard.writeText(state.url).then(() => setMessage({ text: t("copied") })).catch((reason) => setMessage({ text: t("failed") + (reason?.message || ""), err: true }));
     }, children: t("copyLink") }),
@@ -566,6 +687,51 @@ function RemoteManager({ t: hostT, locale }) {
     ),
   ] }) : null;
 
+  // 隧道模式 + 固定域名（named）：quick 保持零配置原样；named 需要域名 + 一次性 Cloudflare 授权。
+  const isNamed = state?.tunnelMode === "named";
+  const modeRow = Row({ label: t("tunnelMode"), tip: t("tunnelModeTip"), children:
+    jsx(P.SegmentedControl, {
+      id: "rc-mode",
+      label: t("tunnelMode"),
+      value: isNamed ? "named" : "quick",
+      disabled: busy || state === null,
+      options: [
+        { value: "quick", label: t("modeQuick") },
+        { value: "named", label: t("modeNamed") },
+      ],
+      onChange: (next) => act("/rc-api/config", t("modeSaved"), { tunnelMode: next }),
+    }) });
+  const namedRows = !isNamed ? null : jsxs(Fragment, { children: [
+    Row({ label: t("tunnelHostname"), tip: t("tunnelHostnameTip"), children:
+      jsx(P.Input, { className: "rc-input", disabled: busy, value: hostDraft !== undefined ? hostDraft : (state?.tunnelHostname || ""), placeholder: t("tunnelHostnamePlaceholder"),
+        onChange: (event) => setHostDraft(event.target.value),
+        onBlur: async () => {
+          const v = (hostDraft !== undefined ? hostDraft : (state?.tunnelHostname || "")).trim().toLowerCase();
+          if (v === (state?.tunnelHostname || "")) { setHostDraft(undefined); return; }
+          const ok = await act("/rc-api/config", t("done"), { tunnelHostname: v });
+          if (!ok) setHostDraft(v); else setHostDraft(undefined);
+        },
+        onKeyDown: (event) => { if (event.key === "Enter") event.currentTarget.blur(); } }) }),
+    Row({ label: t("tunnelName"), tip: t("tunnelNameTip"), children:
+      jsx(P.Input, { className: "rc-input", disabled: busy, value: nameDraft !== undefined ? nameDraft : (state?.tunnelName || "dsh-remote"), placeholder: t("tunnelNamePlaceholder"),
+        onChange: (event) => setNameDraft(event.target.value),
+        onBlur: async () => {
+          const v = (nameDraft !== undefined ? nameDraft : "dsh-remote").trim();
+          if (v === (state?.tunnelName || "dsh-remote")) { setNameDraft(undefined); return; }
+          const ok = await act("/rc-api/config", t("done"), { tunnelName: v });
+          if (!ok) setNameDraft(v); else setNameDraft(undefined);
+        },
+        onKeyDown: (event) => { if (event.key === "Enter") event.currentTarget.blur(); } }) }),
+    Row({ label: t("cfAuth"), tip: t("cfAuthTip"), children: jsxs(Fragment, { children: [
+      jsx(P.Tag, { tone: state?.cfCertExists ? "success" : "danger", children: state?.cfCertExists ? t("cfAuthOk") : t("cfAuthMissing") }),
+      state?.cfLoginPending && state?.cfLoginUrl
+        ? jsx("a", { className: "rc-link", target: "_blank", rel: "noreferrer", href: state.cfLoginUrl, children: t("cfAuthOpenHint") })
+        : null,
+      jsx(P.Button, { variant: "outline", size: "sm", disabled: busy || state === null, onClick: () => void runCfLogin(),
+        children: state?.cfLoginPending ? t("cfAuthWaiting") : t("cfAuthBtn") }),
+    ] }) }),
+  ] });
+
   // 跟随启动：独立于「现在是否在跑」的模式开关（写 settings.json，下次启动 DSH 生效）
   const autoStartRow = Row({ label: t("autoStart"), tip: t("autoStartTip"), children:
     jsx(P.Switch, {
@@ -575,6 +741,15 @@ function RemoteManager({ t: hostT, locale }) {
       onChange: () => act("/rc-api/config", t("autoStartSaved"), { autoStart: !(state?.autoStart === true) }),
     }) });
 
+  // 缺失组件的一键安装（负责人 2026-12-16 要求：首次配置时把必要组件装齐，别人装上也能用）
+  const missingDeps = env && !env.unreachable ? ["cloudflared", "caddy"].filter((n) => env[n] && env[n].found === false) : [];
+  const depsInstallRow = missingDeps.length ? Row({ label: t("depsInstallBtn"), tip: t("depsInstallTip"), children: jsxs(Fragment, { children: [
+    jsx(P.Button, { variant: "outline", size: "sm", disabled: busy || state?.depsInstall?.running, onClick: () => act("/rc-api/deps-install", t("depsInstalling"), { targets: missingDeps }),
+      children: state?.depsInstall?.running ? t("depsInstalling") : t("depsInstallBtn") }),
+    state?.depsInstall?.running ? jsx("span", { className: "rc-msg", children: t("depsInstallRunning", { targets: (state.depsInstall.targets || missingDeps).join(", ") }) }) : null,
+    state?.depsInstall?.error ? jsx("span", { className: "rc-msg err", children: t("depsInstallFailed") + state.depsInstall.error }) : null,
+  ] }) }) : null;
+
   const envRows = env === null ? jsx("span", { className: "rc-msg", children: t("envReading") })
     : env.unreachable ? jsx("span", { className: "rc-msg", children: t("envUnreachable") })
     : jsxs(Fragment, { children: [
@@ -582,7 +757,9 @@ function RemoteManager({ t: hostT, locale }) {
           env.cloudflared.found ? (env.cloudflared.version || env.cloudflared.path || "") : t("envHintCloudflared")),
         envRow("caddy", t("envCaddy"), env.caddy.found,
           env.caddy.found ? (env.caddy.version || env.caddy.path || "") : t("envHintCaddy")),
-        envRow("cf", t("envCfAccount"), env.cfAccount, t("envNoAccount")),
+        depsInstallRow,
+        envRow("cf", t("envCfAuth"), env.cfCert === true,
+          env.cfCert ? t("envCfAuthOk") : (env.tunnelMode === "named" ? t("envCfAuthMissing") : t("envCfQuick"))),
         env.tunnelLink ? envRow("tunnel", t("envTunnelLink"), env.tunnelLink.ok, env.tunnelLink.ok ? "HTTP " + env.tunnelLink.status + " · " + t("envLoginOk") : String(env.tunnelLink.status)) : null,
         envRow("secret", t("envDshSecret"), env.dshSecret, env.dshSecret ? "" : t("envNotRead")),
       ] });
@@ -591,9 +768,23 @@ function RemoteManager({ t: hostT, locale }) {
     jsx("style", { children: RC_CSS }),
     errorRow,
     statusRow,
+    faultRow,
+    modeRow,
+    namedRows,
     autoStartRow,
     urlRow,
     passwordRow,
+    Row({ label: t("alias"), tip: t("aliasTip"), children:
+      jsx(P.Input, { className: "rc-input", disabled: busy, value: aliasDraft !== undefined ? aliasDraft : (state?.alias || ""), placeholder: t("aliasPlaceholder"),
+        onChange: (event) => setAliasDraft(event.target.value),
+        onBlur: async () => {
+          const v = (aliasDraft !== undefined ? aliasDraft : (state?.alias || "")).trim();
+          if (v === (state?.alias || "")) { setAliasDraft(undefined); return; }
+          const ok = await act("/rc-api/config", t("aliasSaving"), { alias: v });
+          // 成功：草稿暂时保持 = v，state 刷新追上后由下方 effect 清除；失败：草稿保留，输入不丢（审查二轮 P1-2）。
+          if (!ok) setAliasDraft(v);
+        },
+        onKeyDown: (event) => { if (event.key === "Enter") event.currentTarget.blur(); } }) }),
     // 瞬时反馈走浮窗：不独占一行、不推移布局
     message ? jsx("p", { className: "rc-toast" + (message.err ? " err" : ""), role: "status", children: message.text }) : null,
     Row({ label: t("notify"), tip: t("notifyTip"), children: jsxs(Fragment, { children: [
