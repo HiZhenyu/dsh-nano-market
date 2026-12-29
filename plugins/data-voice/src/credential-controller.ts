@@ -1,5 +1,5 @@
 // 凭据动作控制器：处理设置页的 选择/测试/保存/导入文件/一键 Google OAuth，并把脱敏状态写入快照
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -12,6 +12,7 @@ import {
   readCredentialFileSync, extractFeishuFromObj, extractGoogleFromObj, getFeishuTenantToken,
   getGoogleAccessToken, resolveFeishuAuth, resolveGoogleAuth, maskSecret, readShellEnv,
   mergeAndSaveMainGoogle, upsertGoogleCredentialByEmail, migrateToSingleGoogleFile, exchangeGoogleCode, GOOGLE_SCOPE_SHEETS, GOOGLE_SCOPE_BQ, MAIN_GOOGLE_ID,
+  buildServiceAccountJwt, parseOAuthCallbackInput, findGcloudBin,
   type KeyMap,
 } from "./credentials.js";
 import { inspectBqAccess, clearBqCache, listBqDatasets } from "./adapters/bq.js";
@@ -46,6 +47,28 @@ export function createCredentialController(deps: Deps) {
   const testResults: Record<string, CredOptionTest> = {};
   let oauthFlow: OAuthFlowState = { status: "idle", message: "" };
   let currentServer: http.Server | null = null;
+  interface OAuthSession {
+    stateParam: string;
+    redirectUri: string;
+    purpose: string;
+    timer: ReturnType<typeof setTimeout>;
+    inflight: Promise<void> | null;
+    completed: boolean;
+    cancelled: boolean;
+    complete: (code: string, errParam?: string) => Promise<void>;
+  }
+  let activeOAuthSession: OAuthSession | null = null;
+  const stopActiveOAuthSession = (closeServer = true) => {
+    if (activeOAuthSession) {
+      activeOAuthSession.cancelled = true;
+      clearTimeout(activeOAuthSession.timer);
+      activeOAuthSession = null;
+    }
+    if (closeServer && currentServer) {
+      try { currentServer.close(); } catch { }
+      currentServer = null;
+    }
+  };
   let pendingResolveUrl = '';
   let running = false;
   let disposedCc = false;
@@ -283,7 +306,7 @@ export function createCredentialController(deps: Deps) {
       oauthFlow = { status: "authorizing", purpose: "gcloud", message: "正在打开浏览器执行 gcloud auth login，请完成 Google 账号登录…" };
       await buildAndPublish();
       try {
-        await execFileP("gcloud", ["auth", "login", "--update-adc"], { timeout: 180000 });
+        await execFileP(findGcloudBin() || "gcloud", ["auth", "login", "--update-adc"], { timeout: 180000 });
         clearTokenCaches(); clearBqCache();
         oauthFlow = { status: "success", purpose: "gcloud", message: "✓ gcloud 登录成功（ADC 已更新），现在可以直接免授权读取 BigQuery" };
         await buildAndPublish();
@@ -295,8 +318,113 @@ export function createCredentialController(deps: Deps) {
       }
       return;
     }
+    if (action === "clear-oauth-state") {
+      stopActiveOAuthSession(true);
+      oauthFlow = { status: "idle", message: "" };
+      await buildAndPublish();
+      return;
+    }
+    if (action === "complete-google-oauth") {
+      let parsed: { code?: string; state?: string; error?: string };
+      try {
+        parsed = parseOAuthCallbackInput(String(cmd.callbackUrl || ""));
+      } catch (e) {
+        oauthFlow = { status: "error", purpose: activeOAuthSession ? activeOAuthSession.purpose : "bigquery", message: String((e as Error)?.message || e) };
+        await buildAndPublish();
+        return;
+      }
+      if (parsed.error) {
+        oauthFlow = { status: "error", purpose: activeOAuthSession ? activeOAuthSession.purpose : "bigquery", message: "Google 授权未完成：" + parsed.error };
+        await buildAndPublish();
+        return;
+      }
+      const sess = activeOAuthSession;
+      if (!sess || sess.cancelled) {
+        // 刚完成授权后重复提交是常见现象，直接视为幂等成功提示而不是报错
+        if (oauthFlow.status === "success") return;
+        oauthFlow = { status: "error", purpose: "bigquery", message: "当前没有正在等待中的 Google 授权会话（可能已超时或已处理完成）。请重新点击「授权」按钮获取最新链接后再粘贴。" };
+        await buildAndPublish();
+        return;
+      }
+      if (parsed.state && parsed.state !== sess.stateParam) {
+        oauthFlow = { status: "error", purpose: sess.purpose, message: "粘贴链接的 state 与当前授权会话不一致（可能是旧授权链接）。请重新点击「授权」获取最新链接后重新登录粘贴。" };
+        await buildAndPublish();
+        return;
+      }
+      if (!parsed.code) {
+        oauthFlow = { status: "error", purpose: sess.purpose, message: "粘贴的内容里未找到 code= 参数，请复制浏览器地址栏中的完整网址后重试（当前授权仍在等待中）。" };
+        await buildAndPublish();
+        return;
+      }
+      // 立即把界面切回「正在处理授权」，让用户知道点击已生效
+      oauthFlow = { status: "authorizing", purpose: sess.purpose, message: "正在用回调授权码换取 Google 凭据…" };
+      await buildAndPublish();
+      await sess.complete(parsed.code);
+      return;
+    }
+    if (action === "save-google-service-account") {
+      let rawObj: Record<string, unknown>;
+      try {
+        if (typeof cmd.json === "string") rawObj = JSON.parse(cmd.json);
+        else if (cmd.json && typeof cmd.json === "object") rawObj = cmd.json as Record<string, unknown>;
+        else rawObj = {};
+      } catch {
+        oauthFlow = { status: "error", purpose: "bigquery", message: "服务账号 JSON 格式解析失败：请粘贴 Google Cloud 下载的完整 JSON 密钥文件内容（首字符应为 { ）" };
+        await buildAndPublish();
+        return;
+      }
+      let ex: ReturnType<typeof extractGoogleFromObj>;
+      try { ex = extractGoogleFromObj(rawObj); } catch (e) {
+        oauthFlow = { status: "error", purpose: "bigquery", message: String((e as Error)?.message || e) };
+        await buildAndPublish();
+        return;
+      }
+      if (ex.kind !== "service_account" || !ex.client_email || !ex.private_key) {
+        oauthFlow = { status: "error", purpose: "bigquery", message: "该 JSON 不是服务账号密钥（需包含 type: service_account、client_email 与 private_key）" };
+        await buildAndPublish();
+        return;
+      }
+      oauthFlow = { status: "authorizing", purpose: "bigquery", message: "正在验证服务账号 BigQuery 读取权限…" };
+      await buildAndPublish();
+      try {
+        const assertion = buildServiceAccountJwt(ex.client_email, ex.private_key, GOOGLE_SCOPE_BQ);
+        const cr = await curlJson("POST", "https://oauth2.googleapis.com/token", { headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }).toString(), timeoutSec: 20 });
+        const tj = cr.data || {};
+        if (cr.status < 200 || cr.status >= 300 || !tj.access_token) {
+          throw new Error(String(tj.error_description || tj.error || ("HTTP " + cr.status)).slice(0, 160));
+        }
+        const email = ex.client_email;
+        let id = "";
+        try {
+          const gDir = path.join(getHiddenCredDir(dir), "google");
+          for (const fn of await readdir(gDir).catch(() => [] as string[])) {
+            if (!fn.endsWith(".json")) continue;
+            const prev = JSON.parse(await readFile(path.join(gDir, fn), "utf8").catch(() => "{}"));
+            if ((prev.kind === "service_account" || (prev.client_email && prev.private_key)) && prev.client_email === email) { id = String(prev.id || fn.replace(".json", "")); break; }
+          }
+        } catch { }
+        if (!id) id = makeId("goo");
+        await writeSecretJson(path.join(getHiddenCredDir(dir), "google", id + ".json"), {
+          id, kind: "service_account", label: "服务账号 " + email,
+          client_email: email, private_key: ex.private_key, scopes: [GOOGLE_SCOPE_BQ], createdAt: new Date().toISOString(),
+        });
+        await saveAuthSettings(dir, { bqGoogleOptionId: id });
+        clearTokenCaches(); clearBqCache(); lastBqDatasets = undefined;
+        // 预热一次缓存 token 并同步拉取 BQ 信息，确保下一份快照立即为可用态
+        await getGoogleAccessToken(dir, id, { purpose: "bigquery" }).catch(() => null);
+        const info = await inspectBqAccess().catch(() => null);
+        if (info) lastBqInfo = info;
+        oauthFlow = { status: "success", purpose: "bigquery", message: "✓ 服务账号验证成功并已启用 BigQuery 只读权限（免浏览器授权）：" + email };
+        await buildAndPublish();
+        await deps.onCredentialChanged("google").catch(() => {});
+      } catch (e) {
+        oauthFlow = { status: "error", purpose: "bigquery", message: "服务账号 BigQuery 权限验证未通过：" + String((e as Error)?.message || e).slice(0, 200) + "（请确认该服务账号已在对应 GCP 项目被授予 BigQuery User / Viewer 读取角色）" };
+        await buildAndPublish();
+      }
+      return;
+    }
     if (action === "start-google-oauth") {
-      if (currentServer) { try { currentServer.close(); } catch { } currentServer = null; }
+      stopActiveOAuthSession(true);
       // client_id/secret 来源链：显式参数 → 指定 client 文件 → gws client_secret.json → 环境变量 / rc
       let clientId = String(cmd.clientId || "").trim();
       let clientSecret = String(cmd.clientSecret || "").trim();
@@ -325,7 +453,7 @@ export function createCredentialController(deps: Deps) {
         clientSecret = clientSecret || sh.vars.GOOGLE_OAUTH_CLIENT_SECRET || "";
       }
       if (!clientId || !clientSecret) {
-        oauthFlow = { status: "error", message: "未找到可用的 Google OAuth Client ID / Secret。请在下方手动填写 client_id 和 client_secret，或导入 client_secret.json 文件。" };
+        oauthFlow = { status: "error", purpose: cmd.purpose === "bigquery" ? "bigquery" : "sheets", message: "未找到可用的 Google OAuth Client ID / Secret（若只想读取 BigQuery 且本机有 gcloud/服务账号，可优先使用上方「使用服务账号 JSON 直连」免浏览器方式；若坚持用 OAuth，请在下方手动填写 client_id 和 client_secret，或导入 client_secret.json 文件）" };
         await buildAndPublish();
         return;
       }
@@ -357,109 +485,125 @@ export function createCredentialController(deps: Deps) {
   const runLoopbackOAuth = async (clientId: string, clientSecret: string, _label: string, dir: string, scopeList: string[], purpose: string, opts?: { newAccount?: boolean }): Promise<void> => {
     const scope = scopeList.join(" ");
     const stateParam = crypto.randomBytes(16).toString("hex");
-    let redirectUri = "";
     const server = http.createServer();
     currentServer = server;
-    const finished = new Promise<void>((resolve) => {
-      const finish = async () => { try { server.close(); } catch { } if (currentServer === server) currentServer = null; resolve(); };
-      const timer = setTimeout(() => {
-        oauthFlow = { status: "error", message: "Google 授权超时（5 分钟内未完成），请重新点击授权获取新链接" };
-        void buildAndPublish().then(finish);
-      }, 5 * 60 * 1000);
-      server.on("request", (req, res) => {
-        void (async () => {
+    const session: OAuthSession = {
+      stateParam, redirectUri: "", purpose,
+      timer: setTimeout(() => {}),
+      inflight: null, completed: false, cancelled: false,
+      complete: async () => {},
+    };
+    const cleanupSession = (closeSrv: boolean) => {
+      clearTimeout(session.timer);
+      if (activeOAuthSession === session) activeOAuthSession = null;
+      if (closeSrv) { try { server.close(); } catch { } if (currentServer === server) currentServer = null; }
+    };
+    session.complete = (code: string, errParam?: string): Promise<void> => {
+      if (session.cancelled || session.completed || disposedCc) return Promise.resolve();
+      if (session.inflight) return session.inflight;
+      session.inflight = (async () => {
+        if (!code || errParam) {
+          session.completed = true;
+          oauthFlow = { status: "error", purpose, message: "Google 授权被取消或失败：" + (errParam || "未返回授权码") };
+          await buildAndPublish();
+          cleanupSession(true);
+          return;
+        }
+        let tk: any;
+        try {
+          tk = await exchangeGoogleCode(clientId, clientSecret, code, session.redirectUri);
+        } catch (e) {
+          oauthFlow = { status: "error", purpose, message: "换取 Google token 失败：" + String((e as Error)?.message || e).slice(0, 160) + "（请确认粘贴的是刚完成授权的完整最新网址；若链接已过期请重新点「授权」）" };
+          await buildAndPublish();
+          return;
+        }
+        if (session.cancelled || session.completed) return;
+        session.completed = true;
+        clearTimeout(session.timer);
+        if (opts && opts.newAccount) {
+          let email = "";
           try {
-            const u = new URL(String(req.url || "/"), "http://127.0.0.1");
-            if (u.pathname !== "/oauth2callback") { res.writeHead(404); res.end("not found"); return; }
-            if (u.searchParams.get("state") !== stateParam) { res.writeHead(400); res.end("invalid state"); return; }
-            const code = u.searchParams.get("code") || "";
-            const errParam = u.searchParams.get("error") || "";
-            if (!code || errParam) {
-              clearTimeout(timer);
-              res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-              res.end("<meta charset=utf-8><h3>授权未完成：" + (errParam || "未返回授权码") + "</h3><p>你可以关闭此页面回数说面板重试。</p>");
-              oauthFlow = { status: "error", message: "Google 授权被取消或失败：" + (errParam || "无授权码") };
-              await buildAndPublish();
-              finish();
-              return;
-            }
-                        let tk: any;
-            try {
-              tk = await exchangeGoogleCode(clientId, clientSecret, code, redirectUri);
-            } catch (e) {
-              clearTimeout(timer);
-              oauthFlow = { status: "error", message: String((e as Error)?.message || e).slice(0, 160), purpose };
-              await buildAndPublish();
-              res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-              res.end("<meta charset=utf-8><h3>授权换取 token 失败</h3><p>请回数说面板查看原因并重试。</p>");
-              finish();
-              return;
-            }
-            clearTimeout(timer);
-            if (opts && opts.newAccount) {
-              let email = "";
-              try {
-                const ui = await curlJson("GET", "https://www.googleapis.com/oauth2/v2/userinfo", { headers: { Authorization: "Bearer " + tk.access_token }, timeoutSec: 12 });
-                email = String((ui.data && ui.data.email) || "");
-              } catch { }
-              const saved = await upsertGoogleCredentialByEmail(dir, email || ("bq-acc-" + Date.now()), {
-                client_id: clientId, client_secret: clientSecret,
-                ...(tk.refresh_token ? { refresh_token: tk.refresh_token } : {}),
-                access_token: tk.access_token, expiry_date: Date.now() + Number(tk.expires_in || 3600) * 1000,
-                scopes: scopeList,
-              });
-              await saveAuthSettings(dir, { bqGoogleOptionId: saved.id });
-              clearTokenCaches(); clearBqCache();
-              testResults[saved.id] = { ok: true, message: "✓ BigQuery 账号已添加" + (email ? "（" + email + "）" : "") + "并切换为当前 BQ 账号", checkedAt: new Date().toISOString() };
-            } else if (purpose === "bigquery") {
-              let email = "";
-              try { const ui = await curlJson("GET", "https://www.googleapis.com/oauth2/v2/userinfo", { headers: { Authorization: "Bearer " + tk.access_token }, timeoutSec: 10 }); email = String((ui.data && ui.data.email) || ""); } catch { }
-              const st: any = await loadAuthSettings(dir).catch(() => ({}));
-              if (st.bqGoogleOptionId && st.bqGoogleOptionId !== "gcloud-adc:default" && st.bqGoogleOptionId !== MAIN_GOOGLE_ID) {
-                const saved = await upsertGoogleCredentialByEmail(dir, email, { client_id: clientId, client_secret: clientSecret, ...(tk.refresh_token ? { refresh_token: tk.refresh_token } : {}), access_token: tk.access_token, expiry_date: Date.now() + Number(tk.expires_in || 3600) * 1000, scopes: scopeList });
-                await saveAuthSettings(dir, { bqGoogleOptionId: saved.id });
-              } else {
-                await mergeAndSaveMainGoogle(dir, { client_id: clientId, client_secret: clientSecret, ...(tk.refresh_token ? { refresh_token: tk.refresh_token } : {}), ...(email ? { email } : {}), access_token: tk.access_token, expiry_date: Date.now() + Number(tk.expires_in || 3600) * 1000, scopes: scopeList }, true);
-                await saveAuthSettings(dir, { bqGoogleOptionId: MAIN_GOOGLE_ID });
-              }
-              clearTokenCaches(); clearBqCache();
-              testResults[MAIN_GOOGLE_ID] = { ok: true, message: "✓ BigQuery 读取权限已增量合并到原凭据文件", checkedAt: new Date().toISOString() };
-            } else {
-              await mergeAndSaveMainGoogle(dir, {
-                client_id: clientId, client_secret: clientSecret,
-                ...(tk.refresh_token ? { refresh_token: tk.refresh_token } : {}),
-                access_token: tk.access_token, expiry_date: Date.now() + Number(tk.expires_in || 3600) * 1000,
-                scopes: scopeList,
-              }, true);
-              clearTokenCaches(); clearBqCache();
-              testResults[MAIN_GOOGLE_ID] = { ok: true, message: "✓ Google 授权成功（权限合并保存到隐藏目录单一文件，自动续期）", checkedAt: new Date().toISOString() };
-            }
-            oauthFlow = { status: "success", purpose, message: "Google 授权成功！凭据已原地保存到隐藏目录单一文件，正在自动读取…" };
-            await buildAndPublish();
-            res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-            res.end("<meta charset=utf-8><body style='font-family:system-ui;padding:40px;text-align:center'><h2 style='color:#16a34a'>✓ Google Sheets 授权成功</h2><p>凭据已安全保存到数说隐藏目录。你可以关闭此页面回到数说。</p></body>");
-            // 续跑授权前挂起的链接识别（在添加页原地授权的场景）
-            if (pendingResolveUrl && deps.resolveLink && deps.onResolvedLink) {
-              const targetUrl = pendingResolveUrl;
-              try {
-                const lr = await deps.resolveLink(targetUrl);
-                await deps.onResolvedLink(lr);
-              } catch { }
-            }
-            await deps.onCredentialChanged("google").catch(() => {});
-            finish();
-          } catch (e) {
-            clearTimeout(timer);
-            res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-            res.end("<meta charset=utf-8><h3>回调处理异常</h3>");
-            oauthFlow = { status: "error", message: "回调处理异常：" + String((e as Error)?.message || e).slice(0, 140) };
-            await buildAndPublish();
-            finish();
+            const ui = await curlJson("GET", "https://www.googleapis.com/oauth2/v2/userinfo", { headers: { Authorization: "Bearer " + tk.access_token }, timeoutSec: 12 });
+            email = String((ui.data && ui.data.email) || "");
+          } catch { }
+          const saved = await upsertGoogleCredentialByEmail(dir, email || ("bq-acc-" + Date.now()), {
+            client_id: clientId, client_secret: clientSecret,
+            ...(tk.refresh_token ? { refresh_token: tk.refresh_token } : {}),
+            access_token: tk.access_token, expiry_date: Date.now() + Number(tk.expires_in || 3600) * 1000,
+            scopes: scopeList,
+          });
+          await saveAuthSettings(dir, { bqGoogleOptionId: saved.id });
+          clearTokenCaches(); clearBqCache();
+          testResults[saved.id] = { ok: true, message: "✓ BigQuery 账号已添加" + (email ? "（" + email + "）" : "") + "并切换为当前 BQ 账号", checkedAt: new Date().toISOString() };
+        } else if (purpose === "bigquery") {
+          let email = "";
+          try { const ui = await curlJson("GET", "https://www.googleapis.com/oauth2/v2/userinfo", { headers: { Authorization: "Bearer " + tk.access_token }, timeoutSec: 10 }); email = String((ui.data && ui.data.email) || ""); } catch { }
+          const st: any = await loadAuthSettings(dir).catch(() => ({}));
+          if (st.bqGoogleOptionId && st.bqGoogleOptionId !== "gcloud-adc:default" && st.bqGoogleOptionId !== MAIN_GOOGLE_ID) {
+            const saved = await upsertGoogleCredentialByEmail(dir, email, { client_id: clientId, client_secret: clientSecret, ...(tk.refresh_token ? { refresh_token: tk.refresh_token } : {}), access_token: tk.access_token, expiry_date: Date.now() + Number(tk.expires_in || 3600) * 1000, scopes: scopeList });
+            await saveAuthSettings(dir, { bqGoogleOptionId: saved.id });
+          } else {
+            await mergeAndSaveMainGoogle(dir, { client_id: clientId, client_secret: clientSecret, ...(tk.refresh_token ? { refresh_token: tk.refresh_token } : {}), ...(email ? { email } : {}), access_token: tk.access_token, expiry_date: Date.now() + Number(tk.expires_in || 3600) * 1000, scopes: scopeList }, true);
+            await saveAuthSettings(dir, { bqGoogleOptionId: MAIN_GOOGLE_ID });
           }
-        })();
+          clearTokenCaches(); clearBqCache();
+          testResults[MAIN_GOOGLE_ID] = { ok: true, message: "✓ BigQuery 读取权限已增量合并到凭据文件", checkedAt: new Date().toISOString() };
+        } else {
+          await mergeAndSaveMainGoogle(dir, {
+            client_id: clientId, client_secret: clientSecret,
+            ...(tk.refresh_token ? { refresh_token: tk.refresh_token } : {}),
+            access_token: tk.access_token, expiry_date: Date.now() + Number(tk.expires_in || 3600) * 1000,
+            scopes: scopeList,
+          }, true);
+          clearTokenCaches(); clearBqCache();
+          testResults[MAIN_GOOGLE_ID] = { ok: true, message: "✓ Google 授权成功（权限合并保存到隐藏目录单一文件，自动续期）", checkedAt: new Date().toISOString() };
+        }
+        oauthFlow = { status: "success", purpose, message: purpose === "bigquery" ? "✓ BigQuery Google 账号授权成功！凭据已安全保存，正在自动加载项目与表…" : "✓ Google 授权成功！凭据已原地保存到隐藏目录单一文件，正在自动读取…" };
+        await buildAndPublish();
+        cleanupSession(true);
+        if (pendingResolveUrl && deps.resolveLink && deps.onResolvedLink) {
+          const targetUrl = pendingResolveUrl;
+          try {
+            const lr = await deps.resolveLink(targetUrl);
+            await deps.onResolvedLink(lr);
+          } catch { }
+        }
+        await deps.onCredentialChanged("google").catch(() => {});
+      })().then(() => { session.inflight = null; }, (e) => {
+        session.inflight = null;
+        oauthFlow = { status: "error", purpose, message: "授权回调处理异常：" + String((e as Error)?.message || e).slice(0, 140) };
+        void buildAndPublish().catch(() => {});
       });
+      return session.inflight;
+    };
+    session.timer = setTimeout(() => {
+      if (session.cancelled || session.completed || disposedCc) return;
+      session.completed = true;
+      oauthFlow = { status: "error", purpose, message: "Google 授权等待超时（5 分钟内未完成），请重新点击「授权」获取新链接" };
+      void buildAndPublish().catch(() => {});
+      cleanupSession(true);
+    }, 5 * 60 * 1000);
+    try { (session.timer as unknown as { unref?: () => void }).unref?.(); } catch { }
+    activeOAuthSession = session;
+    server.on("request", (req, res) => {
+      void (async () => {
+        try {
+          const u = new URL(String(req.url || "/"), "http://127.0.0.1");
+          if (u.pathname !== "/oauth2callback") { res.writeHead(404); res.end("not found"); return; }
+          if (u.searchParams.get("state") !== session.stateParam) { res.writeHead(400); res.end("invalid state"); return; }
+          await session.complete(u.searchParams.get("code") || "", u.searchParams.get("error") || undefined);
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          if (oauthFlow.status === "success") {
+            res.end("<meta charset=utf-8><h3>授权成功，Google 凭据已保存</h3><p>你可以关闭此页面回到数说面板。</p>");
+          } else {
+            res.end("<meta charset=utf-8><h3>本次回调未完成，请回数说面板查看原因或重新操作</h3>");
+          }
+        } catch {
+          try { res.writeHead(200); res.end("ok"); } catch { }
+        }
+      })();
     });
-    // 固定回调端口 19876 优先（便于用户在 Google 控制台预登记 redirect_uri），被占用自动回落随机端口
+    // 固定回调端口 19876 优先，被占用自动回落随机端口
     const tryListen = (port: number) => new Promise<boolean>((resolve) => {
       const onErr = () => { resolve(false); };
       server.once("error", onErr);
@@ -469,9 +613,9 @@ export function createCredentialController(deps: Deps) {
     if (!okFixed) await tryListen(0);
     const addr = server.address();
     const port = typeof addr === "object" && addr ? addr.port : 0;
-    redirectUri = "http://127.0.0.1:" + port + "/oauth2callback";
+    session.redirectUri = "http://127.0.0.1:" + port + "/oauth2callback";
     const authUrl = "https://accounts.google.com/o/oauth2/v2/auth?client_id=" + encodeURIComponent(clientId)
-      + "&redirect_uri=" + encodeURIComponent(redirectUri)
+      + "&redirect_uri=" + encodeURIComponent(session.redirectUri)
       + "&response_type=code&scope=" + encodeURIComponent(scope)
       + "&access_type=offline&prompt=" + encodeURIComponent(opts && opts.newAccount ? "consent select_account" : "consent") + (opts && opts.newAccount ? "" : "&include_granted_scopes=true") + "&state=" + encodeURIComponent(stateParam);
     let qrDataUrl: string | undefined;
@@ -481,16 +625,15 @@ export function createCredentialController(deps: Deps) {
       const buf = await readFile(qrFile);
       qrDataUrl = "data:image/png;base64," + buf.toString("base64");
     } catch { /* 无 lark-cli 时只展示链接 */ }
-    oauthFlow = { status: "authorizing", purpose, verificationUrl: authUrl, ...(qrDataUrl ? { qrDataUrl } : {}), message: "请在自动打开的浏览器页面里登录 Google 账号并允许表格只读权限（也可扫码），完成后此处自动填入表格标题" };
+    oauthFlow = { status: "authorizing", purpose, verificationUrl: authUrl, ...(qrDataUrl ? { qrDataUrl } : {}), message: "请在浏览器打开授权链接完成 Google 登录。若你在远程服务器访问数说、授权后页面打不开 127.0.0.1，请复制浏览器地址栏的完整网址粘贴到下方即可。" };
     await buildAndPublish();
-    // macOS 下自动在默认浏览器打开 Google 授权页（失败也不影响面板里的按钮与二维码）
     try {
       if (process.platform === "darwin") {
         const child = execFile("open", [authUrl], { timeout: 8000 }, () => {});
         child.unref?.();
       }
     } catch { }
-    await finished;
+    // 关键：不在这里 await 5 分钟的 finished，立即返回释放 handle() 的 running 队列锁，回调与手动粘贴均可实时处理
   };
 
   const handle = async (raw: string): Promise<void> => {
@@ -500,7 +643,8 @@ export function createCredentialController(deps: Deps) {
     try {
       await handleOne(raw);
     } catch (e) {
-      oauthFlow = { status: "error", message: "操作未完成：" + String((e as Error)?.message || e).slice(0, 160) };
+      const p = activeOAuthSession ? activeOAuthSession.purpose : (oauthFlow.purpose || (/bigquery/i.test(raw) ? "bigquery" : "sheets"));
+      oauthFlow = { status: "error", purpose: p, message: "操作未完成：" + String((e as Error)?.message || e).slice(0, 160) };
       await buildAndPublish().catch(() => {});
     } finally {
       running = false;
@@ -509,6 +653,6 @@ export function createCredentialController(deps: Deps) {
     }
   };
 
-  const dispose = () => { disposedCc = true; pendingQueue.length = 0; for (const t of pendingTimersCc) clearTimeout(t); pendingTimersCc.clear(); if (currentServer) { try { currentServer.close(); } catch { } currentServer = null; } };
+  const dispose = () => { disposedCc = true; pendingQueue.length = 0; for (const t of pendingTimersCc) clearTimeout(t); pendingTimersCc.clear(); stopActiveOAuthSession(true); };
   return { handle, buildAndPublish, dispose };
 }

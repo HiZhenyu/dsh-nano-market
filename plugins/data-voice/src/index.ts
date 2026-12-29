@@ -27,7 +27,7 @@ function runDetachedRet(ctx: unknown, fn: () => unknown): unknown {
 function runDetached(ctx: unknown, fn: () => void): void {
   void runDetachedRet(ctx, fn);
 }
-import { readdir } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { DataVoiceStore, cleanTags } from "./store.js";
 import { probeSource, runSourceProbeCheck } from "./probes.js";
@@ -945,6 +945,49 @@ const DATA_VOICE_PROMPT_GUIDE = [
       } catch { /* 老宿主无该事件则跳过 */ }
     }
   }
+
+  // 快照读取专用 HTTP 通道（官方 webServer.register，auth 默认 required 沿用宿主登录鉴权）：
+  // 前端同源 fetch 直接读取当前实例 <dataDir>/index.json，绕开 workspaceFiles 在 DSH 0.4 的绝对路径与 roots 目录边界限制。
+  // 用 ctx.inject(["webServer"], ...) 软依赖：无 webServer 的环境自动跳过；wctx.effect 自动处理热重载/卸载注销。
+  try {
+    if (typeof ctx.inject === "function") {
+      ctx.inject(["webServer"], (wctx: any) => {
+        try {
+          const route = {
+            kind: "exact",
+            path: "/plugins/data-voice/index.json",
+            handler: async (_req: any, res: any) => {
+              try {
+                const fp = path.join(store.dataDir, 'index.json');
+                let st = await stat(fp).catch(() => null);
+                if (!st) { await sync(); st = await stat(fp).catch(() => null); }
+                if (!st) {
+                  res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
+                  res.end('{}');
+                  return;
+                }
+                const etag = '"' + st.size.toString(16) + '-' + Math.floor(Number(st.mtimeMs)).toString(16) + '"';
+                const inm = String((_req && _req.headers && _req.headers['if-none-match']) || '');
+                if (inm && inm.split(',').map((x: string) => x.trim()).includes(etag)) {
+                  res.writeHead(304, { 'ETag': etag, 'Cache-Control': 'no-cache' });
+                  res.end();
+                  return;
+                }
+                const body = await readFile(fp, 'utf8');
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache', 'ETag': etag, 'Content-Length': Buffer.byteLength(body) });
+                res.end(body);
+              } catch {
+                try { res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end('{}'); } catch { }
+              }
+            },
+          };
+          wctx.effect(() => wctx.webServer.register(route), 'data-voice: snapshot index.json route');
+        } catch { /* webServer 不可用时静默降级 */ }
+      });
+    }
+  } catch { }
+  // 启动预热一次凭据与 BQ 可用态（纯内存/JWT，不 spawn lark-cli），让新连接的面板首屏即拿到最新 credentials.bq
+  later(() => { void credController.buildAndPublish().catch(() => {}); }, 3000);
 
   return async () => {
     // disposer：注销工具（宿主 register 返回的 disposer 逐个转发）；
