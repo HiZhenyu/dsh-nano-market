@@ -98,3 +98,9 @@ test("插件打包清单：每个插件 files 必须覆盖 main 入口、bundle.
     }
   }
 });
+
+test("nano-market 默认 build 脚本绝不在 CI 重生成离线快照（防外部 npm 发版把无关 PR 判脏打红）", () => {
+  const pkg = JSON.parse(readFileSync(path.join(root, "plugins", "nano-market", "package.json"), "utf8"));
+  assert.ok(!pkg.scripts.build.includes("gen-snapshot.mjs"), "nano-market scripts.build 不得调用 gen-snapshot.mjs（它会拉取实时 npm 数据改写源码快照导致 git status 变脏）");
+  assert.ok(pkg.scripts["gen-snapshot"] && pkg.scripts["gen-snapshot"].includes("gen-snapshot.mjs"), "必须保留显式 scripts[\"gen-snapshot\"] 供发版前手动刷新离线快照");
+});
