@@ -105,9 +105,18 @@ test("assertWebhookOk：识别飞书 webhook HTTP 200 业务失败（token/签�
     () => assertWebhookOk({ status: 200, text: JSON.stringify({ StatusCode: 190211, StatusMessage: "token invalid" }) }),
     (err) => err.permanent === true,
   );
-  // 频控允许重试（permanent=false）
+  // 频控允许重试（permanent=false）——即使 msg 里含 token/signature 等字样也不得被正则误判为永久
   assert.throws(
     () => assertWebhookOk({ status: 200, text: JSON.stringify({ code: 190223, msg: "rate limited" }) }),
+    (err) => err.permanent === false,
+  );
+  assert.throws(
+    () => assertWebhookOk({ status: 200, text: JSON.stringify({ code: 190223, msg: "rate limit on webhook token signature" }) }),
+    (err) => err.permanent === false,
+    "已知频控码不因 msg 含 token/signature 被误判为永久",
+  );
+  assert.throws(
+    () => assertWebhookOk({ status: 200, text: JSON.stringify({ code: 11232, msg: "Too many request with token" }) }),
     (err) => err.permanent === false,
   );
   // HTTP 500 瞬时 vs HTTP 403 永久 vs 非 JSON

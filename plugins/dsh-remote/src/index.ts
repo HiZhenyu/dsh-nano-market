@@ -833,8 +833,11 @@ export function assertWebhookOk(r: { status: number; text: string }): void {
     : (code === 190224 || code === 190225) ? "出口 IP 不在机器人白名单内，请配置公网 IP 白名单或关闭 IP 限制"
     : (code === 190211 || code === 190213) ? "webhook token 无效或机器人已被移除，请重新添加自定义机器人并复制新地址"
     : (code === 190223 || code === 11232) ? "触发频率限制，稍后重试" : "";
-  const perm = code === 190211 || code === 190213 || code === 190221 || code === 190224 || code === 190225 || code === 190244
-    || (!Number.isFinite(code)) || (/token|signature|sign|permission/i.test(msg) && !/rate|limit|频率/i.test(msg));
+  // 已知频控码（190223 / 11232）优先判瞬时，绝不因 msg 里偶然出现 token/sign 等词被误判永久；
+  // msg 正则兜底只处理未知码且不含频控提示的情形。
+  const isRateLimit = code === 190223 || code === 11232 || /rate\s*limit|too many|频率/i.test(msg);
+  const perm = !isRateLimit && (code === 190211 || code === 190213 || code === 190221 || code === 190224 || code === 190225 || code === 190244
+    || !Number.isFinite(code) || /token|signature|permission/i.test(msg));
   return mk("webhook 投递失败 code " + codeText + "：" + msg + (hint ? "（建议：" + hint + "）" : ""), perm);
 }
 
@@ -870,7 +873,7 @@ async function getTenantToken(timeoutMs = FETCH_TIMEOUT_MS): Promise<string> {
   if (!tokenJson.tenant_access_token) {
     const code = Number(tokenJson.code ?? -1);
     const msg = String(tokenJson.msg || "unknown");
-    const perm = code === 10003 || code === 10012 || code === 10013 || code === 10014 || /app_id|app_secret|invalid.*credential|凭据/i.test(msg);
+    const perm = code === 10003 || code === 10012 || code === 10013 || code === 10014 || /invalid.*app_?(id|secret)|app_(id|secret).*invalid/i.test(msg);
     const err = new Error("获取飞书 token 失败 code " + code + "：" + msg) as FeishuSendError;
     err.permanent = perm;
     err.feishuCode = code;
