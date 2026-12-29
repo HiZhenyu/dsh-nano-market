@@ -98,3 +98,17 @@ test("插件打包清单：每个插件 files 必须覆盖 main 入口、bundle.
     }
   }
 });
+
+test("release-plugin.yml：npm 回读预算充足且确认上架后才触发索引刷新（杜绝包已发出却假红且不刷索引）", () => {
+  const yml = readWf("release-plugin.yml");
+  const verifyIdx = yml.indexOf("- name: Verify npm serves the released version");
+  const refreshIdx = yml.indexOf("- name: Refresh the market index immediately");
+  assert.ok(verifyIdx > 0 && refreshIdx > verifyIdx, "必须包含 Verify npm serves 与 Refresh 两个步骤且顺序在后");
+  const verifySeg = yml.slice(verifyIdx, refreshIdx);
+  assert.ok(verifySeg.includes("seq 1 40"), "npm 回读重试预算必须 ≥ 40 次（~10 分钟，覆盖 npm 1-5 分钟处理延迟）");
+  assert.ok(!/registry did not serve[^\n]*exit 1/.test(verifySeg), "npm CDN 传播未超时完成时不应把已 publish 成功的流水线判失败");
+  assert.ok(verifySeg.includes("served=true") && verifySeg.includes("served=false"), "回读步骤必须输出 served 状态供后续步骤判断");
+  const refreshSeg = yml.slice(refreshIdx);
+  assert.ok(refreshSeg.includes("steps.verify.outputs.served"), "索引刷新必须显式检查 verify 的 served 输出");
+  assert.ok(refreshSeg.includes("gh workflow run publish.yml --ref main --repo"), "触发 publish.yml 必须带 --repo 防止 remote 解析失败");
+});
