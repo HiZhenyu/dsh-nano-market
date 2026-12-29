@@ -64,7 +64,7 @@ function assertIdentPart(name, label = "标识符") {
 function quoteIdent(name) {
 	return "\"" + assertIdentPart(name, "标识符").split("\"").join("\"\"") + "\"";
 }
-const BT = String.fromCharCode(96);
+const BT$1 = String.fromCharCode(96);
 /** 将数据库列类型归一化为通用逻辑类型（int/float/bool/date/string）。 */
 function mapColumnType(rawType, columnType = "") {
 	const t = String(rawType || "").replace(/^Nullable\(/i, "").replace(/\)$/, "").toUpperCase().trim();
@@ -205,7 +205,7 @@ function lexSql(sql, opts = {}) {
 			if (!closed) throw new DataVoiceError("bad-sql", "SQL 含未闭合的单引号字符串");
 			continue;
 		}
-		if (ch === "\"" || ch === BT) {
+		if (ch === "\"" || ch === BT$1) {
 			const keepContent = keepLength && !(ch === "\"" && doubleQuoteIsString);
 			out += keepLength ? ch : "id";
 			i++;
@@ -5162,6 +5162,165 @@ async function probeSource(cfg) {
 		};
 	}
 }
+const BT = String.fromCharCode(96);
+function cleanIdentPart(part) {
+	let s = String(part || "").trim();
+	while (s.length && (s[0] === BT || s[0] === String.fromCharCode(34) || s[0] === "[")) s = s.slice(1);
+	while (s.length) {
+		const c = s[s.length - 1];
+		if (c === BT || c === String.fromCharCode(34) || c === "]") s = s.slice(0, -1);
+		else break;
+	}
+	return s.trim();
+}
+function cleanTableIdent(raw) {
+	return String(raw || "").split(".").map(cleanIdentPart).filter(Boolean).join(".");
+}
+/**
+* 从只读 SQL 中提取 FROM / JOIN 后面的表标识候选：
+* 先等长遮蔽字符串字面量与注释（防 SELECT 字面量里出现 FROM orders 误判），收集并排除 CTE 名。
+*/
+function extractSqlTableCandidates(sql, kind = "sqlite") {
+	const s = String(sql || "");
+	if (!s) return [];
+	const dialect = kind === "pg" || kind === "mysql" || kind === "bq" || kind === "clickhouse" ? kind : "sqlite";
+	const masked = maskLiteralsKeepLen(s, {
+		dialect,
+		doubleQuoteIsString: kind !== "clickhouse"
+	});
+	const cteScan = maskLiteralsKeepLen(s, {
+		dialect,
+		doubleQuoteIsString: false
+	});
+	const cteNames = /* @__PURE__ */ new Set();
+	const cteRe = /* @__PURE__ */ new RegExp("(?:\\bWITH\\b(?:\\s+RECURSIVE)?|,)\\s*((?:`[^`]+`|\\\"[^\"]+\\\"|\\[[^\\]]+\\]|[A-Za-z_\\u0080-\\uFFFF][A-Za-z0-9_$\\u0080-\\uFFFF]*))\\s*(?:\\([^)]*\\)\\s*)?AS\\s*\\(", "gi");
+	let cm;
+	while ((cm = cteRe.exec(cteScan)) !== null) {
+		const nm = cleanTableIdent(cm[1]);
+		if (nm) cteNames.add(nm.toLowerCase());
+	}
+	const re = /* @__PURE__ */ new RegExp("\\b(?:FROM|JOIN)\\s+((?:`[^`]+`|\\\"[^\"]+\\\"|\\[[^\\]]+\\]|[A-Za-z_\\u0080-\\uFFFF][A-Za-z0-9_$\\u0080-\\uFFFF]*)(?:\\s*\\.\\s*(?:`[^`]+`|\\\"[^\"]+\\\"|\\[[^\\]]+\\]|[A-Za-z_\\u0080-\\uFFFF][A-Za-z0-9_$\\u0080-\\uFFFF]*)){0,3})", "gi");
+	const out = [];
+	const seen = /* @__PURE__ */ new Set();
+	let m;
+	while ((m = re.exec(masked)) !== null) {
+		const clean = cleanTableIdent(m[1]);
+		if (!clean) continue;
+		const low = clean.toLowerCase();
+		if (cteNames.has(low) || cteNames.has(low.split(".").pop() || low)) continue;
+		if (low.startsWith("information_schema") || low === "dual") continue;
+		if (!seen.has(low)) {
+			seen.add(low);
+			out.push(clean);
+		}
+		if (out.length >= 30) break;
+	}
+	return out;
+}
+/**
+* 把候选表名解析为源内已登记的规范 tableId（与 resolveCanonicalTableIds 同规则：
+* 先精确匹配，再唯一后缀匹配；歧义候选宁可不匹配也不猜错表），去重并最多取 limit 个。
+*/
+function resolveInvolvedTableIds(refTableIds, candidates, limit = 8) {
+	const refs = refTableIds.map((r) => cleanTableIdent(r)).filter(Boolean);
+	const out = [];
+	for (const rawCand of candidates) {
+		const cand = cleanTableIdent(rawCand);
+		if (!cand) continue;
+		let hit = refs.find((r) => r === cand);
+		if (!hit) {
+			const ci = refs.filter((r) => r.toLowerCase() === cand.toLowerCase());
+			if (ci.length === 1) hit = ci[0];
+		}
+		if (!hit) {
+			const suffix = refs.filter((r) => cand.endsWith("." + r) || r.endsWith("." + cand));
+			if (suffix.length === 1) hit = suffix[0];
+		}
+		if (hit && !out.includes(hit)) out.push(hit);
+		if (out.length >= limit) break;
+	}
+	return out;
+}
+/** 渲染已批准正式规则（只含 rules 与 cases / 精简 sql，不含概述与 pending） */
+function formatCompactRuleLines(rules) {
+	const out = [];
+	for (const r of rules || []) {
+		let body = String(r.content || "").trim().replace(/\s*\n\s*/g, " ");
+		if (Array.isArray(r.cases) && r.cases.length) {
+			const casesText = r.cases.map((c) => String(c.scene || "") + "=[" + (c.values || []).join("/") + "]").join("；");
+			body += (body.endsWith("：") || body.endsWith(":") ? "" : "；") + "取值对照：" + casesText;
+		}
+		if (r.sql && (r.kind === "示例 SQL" || r.kind === "计算公式")) {
+			const sqlOneLine = String(r.sql).trim().replace(/\s*\n\s*/g, " ");
+			body += "（SQL：" + (sqlOneLine.length > 220 ? sqlOneLine.slice(0, 220) + "…" : sqlOneLine) + "）";
+		}
+		if (body.length > 700) body = body.slice(0, 700) + "…（完整规则见 read_profile）";
+		out.push("- 规则 #" + r.rules_id + "【" + (r.kind || "业务规则") + "】" + r.rules_name + "：" + body);
+	}
+	return out;
+}
+/**
+* 构造本次查询附带的规则文本：
+* 1) 源级通用规则（若已批准且非空）；2) 本次 SQL/tableId/tables 实际涉及表的表级正式规则（仅含非空规则的表）。
+* 无任何规则时返回 text = ""（调用方不打印任何规则块，零噪音）。
+*/
+async function buildQueryRulesContext(store, tenant, cfg, args) {
+	const adapter = getAdapter(cfg.kind);
+	let refTableIds = [];
+	try {
+		refTableIds = (await adapter.listTables(cfg)).map((t) => t.tableId);
+	} catch {
+		refTableIds = [];
+	}
+	const candidates = [];
+	const pushCand = (v) => {
+		const s = String(v || "").trim();
+		if (s) candidates.push(s);
+	};
+	if (args.tableId) pushCand(args.tableId);
+	if (Array.isArray(args.tables)) for (const t of args.tables) pushCand(t);
+	if (args.sql) for (const t of extractSqlTableCandidates(String(args.sql), cfg.kind)) candidates.push(t);
+	if (Array.isArray(args.queries)) for (const q of args.queries) {
+		const sql = q && typeof q === "object" ? String(q.sql || "") : "";
+		if (sql) for (const t of extractSqlTableCandidates(sql, cfg.kind)) candidates.push(t);
+	}
+	let involved = resolveInvolvedTableIds(refTableIds, candidates, 8);
+	if (!refTableIds.length) involved = resolveInvolvedTableIds((await store.listTableProfiles(tenant, cfg.id).catch(() => [])).map((x) => x.tableId), candidates, 8);
+	const sections = [];
+	const overflowTables = [];
+	let usedChars = 0;
+	const srcProf = await store.readProfile(tenant, cfg.id, void 0, cfg.kind).catch(() => null);
+	if (srcProf && Array.isArray(srcProf.rules) && srcProf.rules.length) {
+		const block = ["【数据源级通用规则】（sourceId=" + cfg.id + "）", ...formatCompactRuleLines(srcProf.rules)].join("\n");
+		if (usedChars + block.length <= 8300) {
+			sections.push(block);
+			usedChars += block.length;
+		}
+	}
+	for (const tid of involved) {
+		const p = await store.readProfile(tenant, cfg.id, tid, cfg.kind).catch(() => null);
+		if (!p || !Array.isArray(p.rules) || !p.rules.length) continue;
+		const block = ["【表 " + tid + " 正式规则】", ...formatCompactRuleLines(p.rules)].join("\n");
+		if (usedChars + block.length <= 8300) {
+			sections.push(block);
+			usedChars += block.length;
+		} else overflowTables.push(tid);
+	}
+	if (!sections.length) return {
+		tableIds: involved,
+		text: ""
+	};
+	if (overflowTables.length) sections.push("（其余涉及表 " + overflowTables.join("、") + " 的规则因单次篇幅上限未展开，需要时用 datavoice_read_profile({ sourceId: " + JSON.stringify(cfg.id) + ", tableIds: " + JSON.stringify(overflowTables) + " }) 读取。）");
+	const head = [
+		"### 本次查询涉及表的正式规则（数说自动附带 · 已批准生效）",
+		"只附带本次 SQL/参数实际涉及的表规则与源级通用规则（未涉及表的规则不展开）。作答前必须先读完并遵守：",
+		""
+	].join("\n");
+	return {
+		tableIds: involved,
+		text: head + sections.join("\n\n")
+	};
+}
 // src/query-tool.ts
 function toSqlValue(v) {
 	if (v === null || v === void 0) return null;
@@ -5488,7 +5647,7 @@ async function querySourceData(deps, args) {
 function makeQueryTool(deps) {
 	return {
 		name: "datavoice_query",
-		description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计。返回 results 数组，每项含 { label, table?, columns, rows, rowCount, scope, scopeNote?, error? }。tableId 支持完整标识（如 dataset.table）或唯一裸表名（自动匹配）。SQL 模式：sqlite/pg/mysql/bq(BigQuery)/clickhouse 全部走原生数据库只读 SQL 下推，返回 scope=full（全表精确结果）；仅飞书/Google 表格、CSV/Excel 等非 SQL 源在隔离内存库计算并返回 scope=sample（此时聚合数字仅为样本统计，详见 scopeNote 警告，不可当作全表精确数字汇报）。原生 SQL 下推时请直接使用该源的原生 SQL 语法（如 BigQuery 可用反引号全名 `project.dataset.table` 或 `dataset.table`），一次批量 queries 传入多条统计即可，无需再用 bash 调用 bq/psql CLI。",
+		description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计。返回 results 数组，每项含 { label, table?, columns, rows, rowCount, scope, scopeNote?, error? }；并会在结果上方自动附上本次查询实际涉及的表与源级的已批准正式规则（rulesContext，仅含规则不含概述，未涉及表的规则不带入）——回答时必须同时遵守其中的暗号/话术约定、过滤枚举口径与反问规则。SQL 模式：sqlite/pg/mysql/bq(BigQuery)/clickhouse 全部走原生数据库只读 SQL 下推，返回 scope=full（全表精确结果）；仅飞书/Google 表格、CSV/Excel 等非 SQL 源在隔离内存库计算并返回 scope=sample（此时聚合数字仅为样本统计，详见 scopeNote 警告，不可当作全表精确数字汇报）。原生 SQL 下推时请直接使用该源的原生 SQL 语法（如 BigQuery 可用反引号全名 `project.dataset.table` 或 `dataset.table`），一次批量 queries 传入多条统计即可，无需再用 bash 调用 bq/psql CLI。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -5541,7 +5700,12 @@ function makeQueryTool(deps) {
 					sourceId: { type: "string" },
 					sourceName: { type: "string" },
 					kind: { type: "string" },
-					results: { type: "array" }
+					results: { type: "array" },
+					rulesContext: { type: "string" },
+					rulesTableIds: {
+						type: "array",
+						items: { type: "string" }
+					}
 				},
 				required: [
 					"sourceId",
@@ -5555,12 +5719,14 @@ function makeQueryTool(deps) {
 				const lines = ["数据源: " + v.sourceName + "（id=" + v.sourceId + "，类型=" + v.kind + "）"];
 				const list = Array.isArray(v.results) ? v.results : [];
 				lines.push("共 " + list.length + " 个结果块（结构：results[] 数组，每项含 label / columns / rows / rowCount / error）：");
+				if (v.rulesContext) lines.push("", v.rulesContext);
 				for (const item of list) {
 					lines.push("");
 					lines.push("### " + item.label + (item.error ? "（执行失败: " + item.error + "）" : "（返回 " + item.rowCount + " 行 · " + (item.scope === "full" ? "scope=full 源库全量执行/全量结果" : "scope=sample 抽样或限量结果") + "）"));
 					if (item.scopeNote && !item.error) lines.push("> " + item.scopeNote);
 					if (!item.error) lines.push(renderMarkdownTable(item.rows || [], item.columns));
 				}
+				if (v.rulesContext) lines.push("", "【作答前规则核对】上方已附本次涉及表的已批准正式规则与源级通用规则（优先级高于直觉）：① 凡规则约定暗号/固定话术（源级或表级），本次回答实际用到了哪张表的数据，对应暗号/话术就要逐一写进回复告知用户（不能只报源暗号）；② 若某个结果块返回 0 行或数值异常小，先对照上方枚举值与过滤口径检查本次 SQL 条件（上面已附规则，无需仅为拿规则再调 read_profile），修正后重查；③ 命中反问规则且用户尚未确认时，先简要提问确认再下最终结论。");
 				return [{
 					type: "text",
 					text: lines.join("\n")
@@ -5568,10 +5734,20 @@ function makeQueryTool(deps) {
 			}
 		},
 		async execute(args) {
-			return toLossless(await querySourceData({
+			const safeArgs = args || {};
+			const r = await querySourceData({
 				store: deps.store,
 				tenant: deps.tenant
-			}, args || {}));
+			}, safeArgs);
+			try {
+				const cfg = await resolveSource(deps.store, String(safeArgs.sourceId || ""));
+				const rc = await buildQueryRulesContext(deps.store, deps.tenant, cfg, safeArgs);
+				if (rc.text) {
+					r.rulesContext = rc.text;
+					r.rulesTableIds = rc.tableIds;
+				}
+			} catch {}
+			return toLossless(r);
 		}
 	};
 }
@@ -5840,7 +6016,7 @@ function createDataVoiceTools(deps) {
 	};
 	const readProfile = {
 		name: "datavoice_read_profile",
-		description: "读取一张表（或一个数据源）的完整数据档案 Data Profile（第一部分概述 overview + 第二部分全部已批准业务规则 rules + schema 快照）。用于拿到候选表后读取口径、指标公式、枚举场景、连表规则和示例 SQL。样本数据行请用 datavoice_query。",
+		description: "读取一张表（或一个数据源）的完整数据档案 Data Profile（概述 overview + 全部已批准业务规则 rules + schema 快照）。用于选表对比、查完整列定义与示例 SQL；若只为查数，可直接用 datavoice_query——它会在结果上方自动附带本次涉及表的正式规则，无需为拿规则逐表预读本工具。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -5882,11 +6058,20 @@ function createDataVoiceTools(deps) {
 		},
 		async execute(args) {
 			const sourceId = String(args?.sourceId ?? "").trim();
-			const tableId = args?.tableId ? String(args.tableId).trim() : void 0;
 			const cfg = await findSource(store, sourceId);
+			const adapter = getAdapter(cfg.kind);
+			const resolveTid = async (tid) => {
+				try {
+					return (await resolveCanonicalTableIds(adapter, cfg, [tid])).canonical[0] || tid;
+				} catch {
+					return tid;
+				}
+			};
+			const tableId = args?.tableId ? await resolveTid(String(args.tableId).trim()) : void 0;
 			const srcProf = await store.readProfile(tenant, sourceId, void 0, cfg.kind);
 			const srcRules = srcProf ? srcProf.rules : [];
-			const batchIds = Array.isArray(args.tableIds) ? args.tableIds.map(String).filter(Boolean).slice(0, 5) : [];
+			const rawBatch = Array.isArray(args.tableIds) ? args.tableIds.map(String).filter(Boolean).slice(0, 5) : [];
+			const batchIds = await Promise.all(rawBatch.map(resolveTid));
 			if (batchIds.length > 0) {
 				const items = [];
 				for (const tid of batchIds) {
@@ -5972,7 +6157,7 @@ function createDataVoiceTools(deps) {
 	};
 	const profileOverviews = {
 		name: "datavoice_profile_overviews",
-		description: "获取所有数据源与数据表的实时「数据档案概述」清单（每张表仅含一句话介绍、什么时候用、什么时候不用与关键词，轻量）。用于用户未指定表时渐进式找表：先读此清单选出 2~5 张候选表，再用 datavoice_read_profile 读候选表完整规则。数据实时读取，无缓存索引文件。",
+		description: "获取所有数据源与数据表的实时「数据档案概述」清单（每张表仅含一句话介绍、什么时候用、什么时候不用与关键词，轻量，不含表级正式规则）。用于用户未指定表时渐进式找表选出 1~3 张候选表；候选表正式规则可用 datavoice_read_profile 批量读取，或直接在 datavoice_query 查数时随结果自动附带。数据实时读取，无缓存索引文件。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -10606,7 +10791,7 @@ async function buildDataSourceContextText(store, refs, tenant = "default") {
 		}
 		lines.push("");
 		if (r.tableId) lines.push("【执行纪律】① 若上方「目标表数据档案」或「数据源档案」中有正式规则（包括暗号/固定话术约定、反问规则、计算公式、过滤条件、枚举口径），必须严格执行，优先级高于样本数据直觉——例如规则要求向用户说明某句暗号，则在回答中明确带上！② 上方正式规则已由插件直接注入上下文，无需再重复调用 datavoice_read_profile；若遇到「反问规则」且命中本次问题，请先向用户确认再算。③ 上方样本仅供了解字段格式，全量精确统计请调用 datavoice_query（sourceId: \"" + cfg.id + "\"，支持 sql 或批量 queries）。");
-		else lines.push("【执行纪律】若上方有「数据源档案」正式规则，查询该源任何表都必须遵守。如需在该源内进一步选表，请用 datavoice_profile_overviews({ sourceId: \"" + cfg.id + "\", keyword: \"核心关键词\" }) 检索后读取候选表档案。");
+		else lines.push("【执行纪律 · 渐进披露】① 上方已附「数据源档案」源级正式规则（查询该源任何表都必须遵守）与各表概述，但不含各表的表级正式规则——不要把上方概述当成表级规则。② 直接用 datavoice_query 查数即可：工具会自动识别本次 SQL/参数涉及的表，并在查询结果上方附上这些表的正式规则（含表级暗号/话术、枚举口径、计算公式、反问规则）与源级通用规则——收到查询结果后必须先读完其中附带的规则再作答；凡本次回答实际用到了某张表的数据，该表规则要求的暗号/话术必须与源级暗号一并逐一告知用户（不能只报源暗号）。③ 仅在需要完整列定义、连表细节或完整示例 SQL 选表时，才额外调用 datavoice_read_profile（支持 tableIds 批量读 2~3 张候选表）；不要为「拿规则」对全源逐表预读。");
 		blocks.push(lines.join("\n"));
 	}
 	if (!blocks.length) return "";
@@ -10739,14 +10924,15 @@ async function expandDataSourceInMessages(messages, store, tenant = "default") {
 }
 const DATA_PROFILE_SKILLS = [{
 	name: "datavoice-table-matching",
-	description: "数据档案渐进式找表与规则执行规范（当用户想查数据、指定或 @ 了表、需要按数据档案规则分析时使用）：指定表直接遵守预读注入的档案规则；未指定表时用核心关键词召回 Top 候选、批量读取 2~3 张表档案对比与样本验证，减少工具轮次；多轮才找准后触发回溯反哺。",
+	description: "数据档案渐进式找表与规则执行规范（当用户想查数据、指定或 @ 了表、需要按数据档案规则分析时使用）：@表 直接遵守预读规则；@数据源 只含源规则与概述，表级规则随 datavoice_query 结果自动附带；未指定表时用核心关键词召回候选对比，减少轮次。",
 	whenToUse: "用户提出数据查询/分析需求（无论是否指定表或 @ 了表），需要找表、按数据档案规则取数分析时使用。",
 	content: [
 		"# datavoice-table-matching — 数据档案驱动的找表与规则执行规范",
 		"",
 		"## 一、两种入口与「档案规则什么时候生效」",
 		"1. **入口 A：用户已指定了表/源（如 @demo.orders、直接说用 sales_dw 的 orders 表）**",
-		"   - 数说插件会在用户消息旁自动预读并注入该表的【数据档案正式规则】（含表规则与源级规则）和少量样本（消息中带 <referenced-data-sources> 与「目标表数据档案」段）。",
+		"   - 若 @ 的是「具体表」：数说会在用户消息旁预读注入该表【数据档案正式规则】（含表规则与源级规则）和少量样本（消息中带「目标表数据档案」段）。",
+		"   - 若 @ 的是「数据源」而非某张表：预读只注入【源级通用规则】与各表【概述】（刻意不含各表表级规则，避免一次性塞入全源几十张表规则塞爆上下文）。此时凡本次回答实际查询/使用了某张表的数据，datavoice_query 会在结果上方自动附带这些表的正式规则——收到结果后必须读完再作答，并把涉及表的暗号/话术与源级暗号一并逐一告知用户（不能只报源暗号）。仅在为选表而需要完整列结构/示例 SQL 时才额外调 datavoice_read_profile（可用 tableIds 一次批量读 2~3 张候选表）。",
 		"   - **必须逐条阅读并严格遵守这些已注入的正式规则**——包括其中的「暗号/固定话术要求」「反问规则（先问用户再查）」「业务过滤规则」「计算公式」「连表规则」。这些规则的优先级高于样本数据的直觉推断！",
 		"   - 若上下文里已经附带了数据档案规则，**不要再重复调用 datavoice_read_profile**，直接按规则执行；若上下文只有样本没附规则（例如旧格式标签），才主动调 datavoice_read_profile 读取。",
 		"   - **取数工具使用要点（避免绕路与误判口径）**：优先直接用 datavoice_query 的只读 SQL 完成统计（一次 queries 数组可批量跑多条 SQL）。sqlite / pg / mysql / bq(BigQuery) / clickhouse 均已支持原生 SQL 下推，返回 scope=\"full\" 即为源库全表精确结果（tableId 传唯一短表名或 dataset.table 均可自动匹配；SQL 正文里推荐写 dataset.table 完整表名（BQ 也可写 project.dataset.table 或反引号全名），写唯一裸表名时插件也会自动补全源配置的 dataset 前缀）。**严禁**把 scope=\"sample\"（含 scopeNote 样本警告）的内存库统计结果当作全表精确数字汇报；若意外拿到 sample 结果或原生下推报错，先用清晰错误信息修正 SQL（1~2 次内解决），不要无目的盲试表名或默认转去 bash 调 bq CLI（bash 双引号内反引号会被 shell 当命令替换吃掉）。",
@@ -11203,7 +11389,7 @@ function apply(ctx, config = {}) {
 	};
 	const DATA_VOICE_PROMPT_GUIDE = [
 		"<data_source> 或 @名称 的数据源引用（数说 Data Profile）：",
-		"- 用户消息含 <data_source> 时插件已附带 <referenced-data-sources> 快照与正式规则，直接基于它分析并优先遵守规则，不要重复拉取同样本或重复 read_profile。取数优先用 datavoice_query 只读 SQL（sqlite/pg/mysql/bq/clickhouse 原生下推返回 scope=\"full\" 全量精确值；若返回 scope=\"sample\"/scopeNote 仅为样本统计，严禁当全量值汇报），禁止 bash 翻底层路径。",
+		"- 用户消息含 <data_source> 时插件已附带 <referenced-data-sources>：@表 已含该表正式规则可直接遵守；@数据源 含源级正式规则与表概述（表级规则随取数附带）。取数优先用 datavoice_query 只读 SQL（sqlite/pg/mysql/bq/clickhouse 原生下推返回 scope=\"full\" 全量精确值；若返回 scope=\"sample\"/scopeNote 仅为样本统计，严禁当全量值汇报），它会在结果上方自动附上本次涉及表的已批准正式规则——作答前必须读完并执行其中的暗号/话术、枚举口径与反问规则（源级与各表约定的暗号逐一告知）。已附规则无需重复 read_profile，禁止 bash 翻底层路径。",
 		"- 未指定表找表/选表加载 Skill「datavoice-table-matching」（关键词召回 → 批量读 2~3 张规则 → 样本验证 → 命中反问规则先问再算）。需要沉淀稳定口径/示例 SQL、查数绕路 3 次以上或用户复盘追问回填时，加载 Skill「datavoice-rules-archive」按三分类过滤处理（未获明确批准只提交 datavoice_rule_propose 待确认，具体数值与工具缺陷绝不写入）。"
 	].join("\n");
 	const toolDisposer = registerDataVoiceTools(ctx, {

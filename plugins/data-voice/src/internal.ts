@@ -35,6 +35,7 @@ export {
 export type { DataVoiceToolDef, DataVoiceToolsDeps } from "./tools.js";
 export { buildCandidatePreview, buildCandidateTableSample, candidatePreviewKey, setPreview, getPreview, sanitizePreviewRows } from "./source-preview.js";
 export { assertReadOnlySql, querySourceData, toLossless } from "./query-tool.js";
+export { extractSqlTableCandidates, resolveInvolvedTableIds, buildQueryRulesContext, MAX_RULE_TABLES, MAX_RULES_TOTAL_CHARS } from "./rule-context.js";
 export { expandDataSourceInMessages, buildDataSourceContextText, extractDataSourceRefs } from "./ref-context.js";
 export { TraceTracker, evaluateBacktrackAtTurnEnd } from "./trace-backtrack.js";
 export { ensureBuiltinSamplesSeeded } from "./builtin-samples.js";
