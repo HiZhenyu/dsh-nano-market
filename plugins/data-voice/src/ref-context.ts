@@ -138,7 +138,7 @@ export async function buildDataSourceContextText(store: DataVoiceStore, refs: Pa
     if (r.tableId) {
       lines.push("【执行纪律】① 若上方「目标表数据档案」或「数据源档案」中有正式规则（包括暗号/固定话术约定、反问规则、计算公式、过滤条件、枚举口径），必须严格执行，优先级高于样本数据直觉——例如规则要求向用户说明某句暗号，则在回答中明确带上！② 上方正式规则已由插件直接注入上下文，无需再重复调用 datavoice_read_profile；若遇到「反问规则」且命中本次问题，请先向用户确认再算。③ 上方样本仅供了解字段格式，全量精确统计请调用 datavoice_query（sourceId: \"" + cfg.id + "\"，支持 sql 或批量 queries）。");
     } else {
-      lines.push("【执行纪律】若上方有「数据源档案」正式规则，查询该源任何表都必须遵守。如需在该源内进一步选表，请用 datavoice_profile_overviews({ sourceId: \"" + cfg.id + "\", keyword: \"核心关键词\" }) 检索后读取候选表档案。");
+      lines.push("【执行纪律 · 渐进披露】① 上方已附「数据源档案」源级正式规则（查询该源任何表都必须遵守）与各表概述，但不含各表的表级正式规则——不要把上方概述当成表级规则。② 直接用 datavoice_query 查数即可：工具会自动识别本次 SQL/参数涉及的表，并在查询结果上方附上这些表的正式规则（含表级暗号/话术、枚举口径、计算公式、反问规则）与源级通用规则——收到查询结果后必须先读完其中附带的规则再作答；凡本次回答实际用到了某张表的数据，该表规则要求的暗号/话术必须与源级暗号一并逐一告知用户（不能只报源暗号）。③ 仅在需要完整列定义、连表细节或完整示例 SQL 选表时，才额外调用 datavoice_read_profile（支持 tableIds 批量读 2~3 张候选表）；不要为「拿规则」对全源逐表预读。");
     }
     blocks.push(lines.join("\n"));
   }

@@ -1,6 +1,6 @@
 # DataVoice 数说 · 技术设计文档（唯一技术事实源）
 
-> 本文是数据模型、工具契约、面板动作、Hook 与前端交互的**唯一技术事实源**。`README.md` 面向使用者做快速上手，`docs/DETAIL.zh.md` 与 `docs/DETAIL.md` 仅作市场产品文案，均不重复本文字段级规范。版本对应 `0.3.1`。
+> 本文是数据模型、工具契约、面板动作、Hook 与前端交互的**唯一技术事实源**。`README.md` 面向使用者做快速上手，`docs/DETAIL.zh.md` 与 `docs/DETAIL.md` 仅作市场产品文案，均不重复本文字段级规范。版本对应 `0.3.2`。
 
 ## 1. 术语与层级职责
 
@@ -32,7 +32,8 @@
 | `src/profile.ts` | 数据模型类型与校验（`DataProfile` / `RuleEntry` / `ProfileOverview` / `PendingProposal`）、`buildProposal`、`approveProfileChange`、`buildOverviewCatalog` Top-K 检索、`normalizeLoadedProfile` 旧格式兼容 |
 | `src/store.ts` | `DataVoiceStore`：全局串行写链、JSON 原子写（临时文件 + rename）、源注册表读写、`profile.md` 一次性迁移、提案/审批/删除/概述与 `excludedTables` 写入方法 |
 | `src/tools.ts` | 10 个 AI 工具中的档案/源管理 9 个定义与执行（查数工具在 `query-tool.ts`），懒建档 `ensureProfile`、`probeSourceTables` / `refreshSourceTables` 与 `registerDataVoiceTools` |
-| `src/query-tool.ts` | `datavoice_query`：样本拉取、原生只读 SQL 下推与内存 SQLite 样本计算 |
+| `src/query-tool.ts` | `datavoice_query`：样本拉取、原生只读 SQL 下推与内存 SQLite 样本计算；通过 `rule-context.ts` 在返回中附带本次涉及表正式规则 |
+| `src/rule-context.ts` | 渐进式规则披露：从 SQL `FROM`/`JOIN` 与 `tableId`/`tables` 解析本次涉及表（排除 CTE/字面量），只读本地档案提取已批准 `rules`（含 `cases` 与精简 `sql`）按预算渲染为精简文本 |
 | `src/profile-parse.ts` | `parseTextIntoProfileProposals`：调用宿主当前默认模型把粘贴资料解析为概述/规则提案（含 `overviewOnly` 仅概述模式），只写 `pending` |
 | `src/builtin-samples.ts` | `ensureBuiltinSamplesSeeded`：首次启动用固定种子生成两个 CSV 文件夹、注册两个预置 `local` 源并预写已生效概述与规则（一次性 marker 保护） |
 | `src/profile-skills.ts` | 两个原生 Skill 的正文与元数据：`datavoice-table-matching`、`datavoice-rules-archive` |
@@ -102,7 +103,7 @@ AI 调用 `datavoice_rule_propose` 必须传 `category_check` 与 `rationale`（
 
 | 工具名 | 参数（`*` 必填，`?` 可选） | 默认值 / 上限 | 返回结构与关键语义 |
 |---|---|---|---|
-| `datavoice_query` | `sourceId*`, `tableId?`, `tables?: string[]`, `sql?`, `queries?: { name?, sql* }[]`, `limit?`, `maxRows?` | `tables` 优先于 `tableId`；`queries` 非空优先于 `sql`（最多 20 条）；`limit` 默认 **50**（上限 **500**）；`maxRows` 默认 **2000**（夹在 **200–5000**） | `{ sourceId, sourceName, kind, results[] }`，每项 `{ label, columns, rows, rowCount, scope, error? }`。单条 SQL 报错写入该项 `error` 而不中断整批（三种模式见 §5.2） |
+| `datavoice_query` | `sourceId*`, `tableId?`, `tables?: string[]`, `sql?`, `queries?: { name?, sql* }[]`, `limit?`, `maxRows?` | `tables` 优先于 `tableId`；`queries` 非空优先于 `sql`（最多 20 条）；`limit` 默认 **50**（上限 **500**）；`maxRows` 默认 **2000**（夹在 **200–5000**） | `{ sourceId, sourceName, kind, results[], rulesContext?, rulesTableIds? }`，每项 `{ label, columns, rows, rowCount, scope, error? }`。单条 SQL 报错写入该项 `error` 而不中断整批（三种模式见 §5.2）；`rulesContext` 非空时渲染在结果块上方并在末尾附核对提醒 |
 | `datavoice_list_sources` | 无 | — | 源配置数组（`id/kind/name/visibility/owner/params/createdAt/tags?/lastProbe?/probeOk?`，密码脱敏） |
 | `datavoice_list_tables` | `sourceId*` | 最多处理前 **200** 张（超出静默截断） | `{sourceId, tableId, displayName, tags}[]`；对缺 `schemaSnapshot` 的表懒建档写盘，完成后 `sync` |
 | `datavoice_profile_overviews` | `keyword?`, `sourceId?`, `limit?` | `limit` 默认 **12**（有效范围 **1–50**，非法或 <1 回退 12，>50 取 50）；`sources` 最多 **30** 条 | `{ generated_at, keyword?, sourceId?, zeroKeywordHit?, guide, sourceCount, sources[], totalMatchingTables, returnedTables, tablesTruncated, tables[] }`（详见 §6.2） |
@@ -118,7 +119,8 @@ AI 调用 `datavoice_rule_propose` 必须传 `category_check` 与 `rationale`（
 1. **样本模式**（未给非空 `sql` 与 `queries`）：取 `tables` / `tableId` / `listTables` 前 8，最多 10 张表，每表拉 `limit` 行样本；返回行数 `< limit` 时该项 `scope: 'full'`，否则 `'sample'`。
 2. **原生 SQL 下推**：`sqlite` / `pg` / `mysql` / `bq` / `clickhouse`；通过 `assertReadOnlySql` 只读断言后包成子查询加 `LIMIT` 执行，结果项 `scope: 'full'`（全表精确结果）；失败项带 `error`。其中 BQ 优先走 REST `POST /projects/{p}/queries`（`useLegacySql: false` + `maximumBytesBilled` 费用护栏 + 轮询异步 job），失败回退 `bq` CLI `execFile` 参数数组直传 SQL（不经 shell 解析反引号）；ClickHouse 走 HTTP `readonly=1`。
 3. **内存库计算**：`local`、`demo`、`lark-*`、`gws-*` 等非 SQL 源；将指定表（未传则 `listTables` 前 12）按 `maxRows` 上限载入一次性内存 SQLite 表/视图（同时注册 `tableId` 视图名），执行只读 SQL，结果项 `scope` 标 `'sample'` 并附带中文 `scopeNote` 明确警告「聚合数字仅为样本统计，不可当全表精确值」。
-4. **tableId 规范化解析**：所有源在拉样本或内存建表前先经 `resolveCanonicalTableIds` 把传入的短表名 / `dataset.table` / 带反引号全名解析为源内登记的规范 `tableId`；歧义或未找到时返回列出可用 `tableId` 示例的明确 `error`（绝不吞掉 `sampleRows` 异常后只报 `no such table`）。
+4. **tableId 规范化解析**：所有源在拉样本或内存建表前先经 `resolveCanonicalTableIds` 把传入的短表名 / `dataset.table` / 带反引号全名解析为源内登记的规范 `tableId`；歧义或未找到时返回列出可用 `tableId` 示例的明确 `error`（绝不吞掉 `sampleRows` 异常后只报 `no such table`）。`datavoice_read_profile` 对传入的 `tableId`/`tableIds` 同样先做 `resolveCanonicalTableIds` 规范化再读档案，避免带前缀标识找不到已有档案而误建新目录。
+5. **渐进式表规则随结果附带（`rule-context.ts`）**：`makeQueryTool.execute` 在 `querySourceData` 返回后调用 `buildQueryRulesContext`（`try/catch` 兜底，规则附带异常绝不阻断查数）：从 `tableId`、`tables`、`sql`、`queries[].sql` 提取涉及表名（先 `maskLiteralsKeepLen` 遮蔽字符串字面量与注释、排除 CTE 名），经唯一后缀/精确匹配解析为源内规范 `tableId`（歧义不匹配、最多 **8** 张表），只读本地 `store.readProfile`（不打远端、不触发懒建档），读取源级与这些表**已批准 `rules`**（渲染 `content` 单行化 + `cases` 取值对照 + 示例/公式 SQL 截断 220 字；单条正文上限 **700** 字、单次总文本预算 **9000** 字符，超出省略并显式指路 `read_profile`）——不渲染概述与 `pending`，未涉及表或有空规则的表不输出，完全无规则时 `rulesContext` 缺省（零噪音）。`render` 把 `rulesContext` 放在第一个结果块**上方**（防尾截断且先于看数读取），并在末尾附一行「【作答前规则核对】」（暗号逐表告知、0 行结果先对规则枚举重查、反问规则先确认）。
 
 ### 5.3 `datavoice_read_profile` 三种返回
 
@@ -163,7 +165,7 @@ AI 调用 `datavoice_rule_propose` 必须传 `category_check` 与 `rationale`（
 通过宿主 `skills` 服务 `register` 注册（`source: 'runtime'`），插件卸载时自动注销：
 
 - **`datavoice-table-matching`**：
-  - **入口 A（用户已指定表/源，如 `@demo.orders` 或明确表名）**：插件预读已把源级与表级正式规则注入上下文，逐条优先遵守（含暗号/固定话术、反问规则、业务过滤、公式、连表）；**上下文已有预读规则时不重复调用 `datavoice_read_profile`**。取数直接用 `datavoice_query` 原生 SQL 下推（`scope: 'full'`）批量统计，严禁把 `scope: 'sample'` 的样本聚合当全量，也不在 bash 双引号里写反引号调 bq CLI（会被 shell 命令替换）。
+  - **入口 A（用户已指定表/源，如 `@demo.orders` 或明确表名）**：`@表` 预读已把源级与表级正式规则注入上下文，逐条优先遵守（含暗号/固定话术、反问规则、业务过滤、公式、连表）且不重复调 `read_profile`；`@数据源` 预读只含源级规则与表概述，直接用 `datavoice_query` 查数并遵守结果上方自动附带的表级规则（涉及多张表时各表暗号与源级暗号逐一告知）。取数直接用 `datavoice_query` 原生 SQL 下推（`scope: 'full'`）批量统计，严禁把 `scope: 'sample'` 的样本聚合当全量，也不在 bash 双引号里写反引号调 bq CLI（会被 shell 命令替换）。
   - **入口 B（未指定表）四步少轮次流程**：① 提炼 2~5 个核心业务名词调用一次 `datavoice_profile_overviews({ keyword, limit: 12 })`；② 挑最像的 2~3 张候选表用一次 `datavoice_read_profile({ sourceId, tableIds })` 批量读完整规则对比（跨源可并行调用）；③ 仍分不清时用一次 `datavoice_query({ sourceId, queries: [...] })` 批量拉样本/枚举验证；④ 命中「反问规则」（`kind: '反问规则'`）且涉及当前问题时先用 `ask_user_question` 向用户确认再执行查询。
 - **`datavoice-rules-archive`**：三分类写入规范、`rules_name + kind + content` 结构与 `sql`/`cases` 条件要求、`origin` 定位说明、对话确认后 `approve_direct` / `approve` / `approve_all` 流程、`overview.keywords` 并集保护，以及回溯自进化触发条件与归口（见 §8）。
   - **对话内 Skill 触发的 4 类条件（不依赖 `backtrackAutoJudge` 后台开关，始终生效）**：① 多轮检索（>3 次）才找到表；② 因概述/`when_not_to_use` 写偏而误排除该表绕路后才发现；③ 用户补充/纠正档案外的新口径或业务事实；④ **用表取数/口径绕路（如指定表后 SQL 报错/盲试表名 ≥3 次、误把样本内存库聚合当全量后纠偏）或用户主动复盘追问「刚才怎么绕弯路/要不要把口径或示例 SQL 回填进数据档案」**。
@@ -179,7 +181,7 @@ AI 调用 `datavoice_rule_propose` 必须传 `category_check` 与 `rationale`（
 
 - `agent/pre-step`（`prepend: true`）处理 `source.kind === 'user'` 消息：提取 `<data_source .../>`（读取 `sourceId`、`tableId`、`label` 属性）替换为 `@label`；无标签时支持纯手打兜底 `@源ID.表名` / `@源ID`（仅当源精确匹配已注册 `id`/`name`，且表名在该源档案或 `params.tables` 中时识别表级引用；跳过 `session`/`agent` 前缀）。
 - 紧跟用户消息后插入一条 `role: 'user'`、`source.kind: 'plugin:data-voice'`、`form: 'recall'` 的上下文消息（内容包裹在 `<referenced-data-sources>` 内），因为原文中的 `<data_source>` 已替换为 `@label`，后续 step 不会重复展开。
-- 每个引用块依次注入：① 源级正式规则（含源概述摘要，标题「所属数据源档案（源级通用规则，查该源任何表都必须遵守）」）；② 若有 `tableId`：表级正式规则与概述摘要（标题「目标表数据档案（正式规则，优先级最高）」）+ **最多 10 行**真实精简样本；规则文本渲染 `rules_id`、`kind`、`rules_name`、`content` 与可选 `sql`（不渲染 `origin`/`cases`）。若仅引用源不指定表：列出表概述摘要（最多 20 条）、前 3 张表各 5 行精简样本与剩余表名清单。
+- 每个引用块依次注入：① 源级正式规则（含源概述摘要，标题「所属数据源档案（源级通用规则，查该源任何表都必须遵守）」）；② 若有 `tableId`：表级正式规则与概述摘要（标题「目标表数据档案（正式规则，优先级最高）」）+ **最多 10 行**真实精简样本；预读规则文本渲染 `rules_id`、`kind`、`rules_name`、`content` 与可选 `sql`（不渲染 `origin`/`cases`，枚举 `cases` 由 `query` 附带的规则块完整呈现）。若仅引用源不指定表：列出表概述摘要（最多 20 条）、前 3 张表各 5 行精简样本与剩余表名清单（源级引用末尾「【执行纪律 · 渐进披露】」明确告知表级规则随 `datavoice_query` 结果自动附带，不要把概述当表级规则，也不要为拿规则对全源逐表预读）。
 - 单次最多展开 3 个不同的 `sourceId::tableId`；整体预读包 `Promise.race` **8 秒超时**降级，不阻塞对话。消息末尾附「【执行纪律】」要求正式规则优先于样本直觉、命中暗号/话术要求须执行、反问规则先问再查、已有预读规则不重复读档案、全量统计用 `datavoice_query`。
 
 ## 8. 回溯自进化（`trace-backtrack.ts`）

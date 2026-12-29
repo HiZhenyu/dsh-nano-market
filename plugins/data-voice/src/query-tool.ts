@@ -16,6 +16,7 @@ import { runPsql, pgConnOf, parseCsv } from "./adapters/pg.js";
 import { runBqReadOnlyQuery } from "./adapters/bq.js";
 import { runClickhouseReadOnlyQuery } from "./adapters/clickhouse.js";
 import { assertReadOnlySql, toLossless, quoteIdent, renderMarkdownTable, clampLimit, maskLiteralsKeepLen, wrapSqlWithLimit } from "./sql-util.js";
+import { buildQueryRulesContext } from "./rule-context.js";
 
 export { assertReadOnlySql, toLossless };
 
@@ -54,6 +55,10 @@ export interface UnifiedQueryResult {
   sourceName: string;
   kind: string;
   results: ResultSetItem[];
+  /** 本次查询涉及表与源级的已批准正式规则精简文本（渐进披露：未涉及表的规则不带入） */
+  rulesContext?: string;
+  /** 本次 SQL/参数解析出的涉及表规范 tableId 列表 */
+  rulesTableIds?: string[];
 }
 
 const SAMPLE_SCOPE_NOTE = "注意：本次统计在样本内存库上执行（scope=sample，非全量数据），COUNT/SUM/GROUP BY 等数字仅代表已载入样本，不可当作全表精确结果汇报！";
@@ -298,7 +303,7 @@ export async function querySourceData(deps: { store: DataVoiceStore; tenant?: st
 export function makeQueryTool(deps: { store: DataVoiceStore; tenant: string }) {
   return {
     name: "datavoice_query",
-    description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计。返回 results 数组，每项含 { label, table?, columns, rows, rowCount, scope, scopeNote?, error? }。tableId 支持完整标识（如 dataset.table）或唯一裸表名（自动匹配）。SQL 模式：sqlite/pg/mysql/bq(BigQuery)/clickhouse 全部走原生数据库只读 SQL 下推，返回 scope=full（全表精确结果）；仅飞书/Google 表格、CSV/Excel 等非 SQL 源在隔离内存库计算并返回 scope=sample（此时聚合数字仅为样本统计，详见 scopeNote 警告，不可当作全表精确数字汇报）。原生 SQL 下推时请直接使用该源的原生 SQL 语法（如 BigQuery 可用反引号全名 `project.dataset.table` 或 `dataset.table`），一次批量 queries 传入多条统计即可，无需再用 bash 调用 bq/psql CLI。",
+    description: "按需读取 data-voice 数据源的真实数据行或执行只读 SQL 统计。返回 results 数组，每项含 { label, table?, columns, rows, rowCount, scope, scopeNote?, error? }；并会在结果上方自动附上本次查询实际涉及的表与源级的已批准正式规则（rulesContext，仅含规则不含概述，未涉及表的规则不带入）——回答时必须同时遵守其中的暗号/话术约定、过滤枚举口径与反问规则。SQL 模式：sqlite/pg/mysql/bq(BigQuery)/clickhouse 全部走原生数据库只读 SQL 下推，返回 scope=full（全表精确结果）；仅飞书/Google 表格、CSV/Excel 等非 SQL 源在隔离内存库计算并返回 scope=sample（此时聚合数字仅为样本统计，详见 scopeNote 警告，不可当作全表精确数字汇报）。原生 SQL 下推时请直接使用该源的原生 SQL 语法（如 BigQuery 可用反引号全名 `project.dataset.table` 或 `dataset.table`），一次批量 queries 传入多条统计即可，无需再用 bash 调用 bq/psql CLI。",
     parameters: {
       type: "object",
       properties: {
@@ -323,6 +328,8 @@ export function makeQueryTool(deps: { store: DataVoiceStore; tenant: string }) {
         properties: {
           sourceId: { type: "string" }, sourceName: { type: "string" }, kind: { type: "string" },
           results: { type: "array" },
+          rulesContext: { type: "string" },
+          rulesTableIds: { type: "array", items: { type: "string" } },
         },
         required: ["sourceId", "sourceName", "kind", "results"],
       },
@@ -331,17 +338,32 @@ export function makeQueryTool(deps: { store: DataVoiceStore; tenant: string }) {
         const lines: string[] = ["数据源: " + v.sourceName + "（id=" + v.sourceId + "，类型=" + v.kind + "）"];
         const list = Array.isArray(v.results) ? v.results : [];
         lines.push("共 " + list.length + " 个结果块（结构：results[] 数组，每项含 label / columns / rows / rowCount / error）：");
+        if (v.rulesContext) {
+          lines.push("", v.rulesContext);
+        }
         for (const item of list) {
           lines.push("");
           lines.push("### " + item.label + (item.error ? "（执行失败: " + item.error + "）" : "（返回 " + item.rowCount + " 行 · " + (item.scope === "full" ? "scope=full 源库全量执行/全量结果" : "scope=sample 抽样或限量结果") + "）"));
           if (item.scopeNote && !item.error) lines.push("> " + item.scopeNote);
           if (!item.error) lines.push(renderMarkdownTable(item.rows || [], item.columns));
         }
+        if (v.rulesContext) {
+          lines.push("", "【作答前规则核对】上方已附本次涉及表的已批准正式规则与源级通用规则（优先级高于直觉）：① 凡规则约定暗号/固定话术（源级或表级），本次回答实际用到了哪张表的数据，对应暗号/话术就要逐一写进回复告知用户（不能只报源暗号）；② 若某个结果块返回 0 行或数值异常小，先对照上方枚举值与过滤口径检查本次 SQL 条件（上面已附规则，无需仅为拿规则再调 read_profile），修正后重查；③ 命中反问规则且用户尚未确认时，先简要提问确认再下最终结论。");
+        }
         return [{ type: "text" as const, text: lines.join("\n") }];
       },
     },
     async execute(args: any) {
-      const r = await querySourceData({ store: deps.store, tenant: deps.tenant }, args || {});
+      const safeArgs = (args || {}) as Record<string, unknown>;
+      const r = await querySourceData({ store: deps.store, tenant: deps.tenant }, safeArgs);
+      try {
+        const cfg = await resolveSource(deps.store, String(safeArgs.sourceId || ""));
+        const rc = await buildQueryRulesContext(deps.store, deps.tenant, cfg, safeArgs);
+        if (rc.text) {
+          r.rulesContext = rc.text;
+          r.rulesTableIds = rc.tableIds;
+        }
+      } catch { /* 规则附带失败绝不阻断已查到的数据结果 */ }
       return toLossless(r) as UnifiedQueryResult;
     },
   };
