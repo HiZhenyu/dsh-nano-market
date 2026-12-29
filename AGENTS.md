@@ -57,6 +57,7 @@ npm test               # 市场生成器断言测试（node --test test/**/*.tes
 npm run pin            # 新增条目后：解析 ref → 回填 pinnedCommit（首次登记），再提交
 DRY_RUN=1 npm run build  # 离线冒烟：git 条目不真实解析（占位 commit），仅验证管线
 插件测试 = 插件自己的 `npm test`（在 plugins/<名>/ 下跑），不进根 npm test——根测试只覆盖市场管线。
+内嵌离线快照 `plugins/nano-market/src/market-snapshot.json` 不在 CI 的默认 `build` 里实时重生成（否则 npm 一发新版，所有未改它的 PR 都会因 `lib/` 判脏假红）：`build` 只由仓库内已提交文件确定性构建；需要刷新离线首屏快照时，先根 `npm run build` 再显式跑 `npm --prefix plugins/nano-market run gen-snapshot && npm --prefix plugins/nano-market run build` 并提交产物（通常随 nano-market 自身发版刷新）。
 CI 的插件守卫遍历所有 plugins/*/ 自动纳入（有 lockfile 才 `npm ci` → 有 build 脚本才构建 → 有 test 脚本才跑插件测试 → `git status --porcelain -- <plugin>/lib` 判脏/未跟踪）。
 **不要用 `git diff --exit-code`**——它漏掉未跟踪文件，忘提交 lib/ 会假绿。
 **lib/ 必须存在**——市场装的就是 lib/，构建后没产出 lib/ 视为失败。
