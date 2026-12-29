@@ -17,8 +17,10 @@ export {
   configureCredentials, getHiddenCredDir, discoverCredentials, readShellEnv,
   parseDotenvText, extractByKeyPath, maskSecret, extractFeishuFromObj, extractGoogleFromObj,
   getGoogleAccessToken, resolveGoogleAuth, upsertGoogleCredentialByEmail, MAIN_GOOGLE_ID,
+  findGcloudBin, googleScopeForPurpose, buildServiceAccountJwt, readLocalGcloudCredential, parseOAuthCallbackInput, clearTokenCaches,
 } from "./credentials.js";
 export { createCredentialController } from "./credential-controller.js";
+export { inspectBqAccess, listBqDatasets } from "./adapters/bq.js";
 export type { CredentialSnapshot } from "./credential-controller.js";
 export type { FeishuSetupState } from "./feishu-setup.js";
 export {
