@@ -5,7 +5,7 @@ window.__ModuleLoader__.load({
 		var exports = module.exports;
 		Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
 		const React = require("react");
-		const MARKET_SNAPSHOT = {"entries":[{"name":"@oh-summy/dsh-remote","title":{"en":"dsh-remote","zh":"dsh-remote 远程访问"},"description":{"en":"Secure remote access to local DSH via a Cloudflare quick tunnel or a fixed-domain named tunnel, behind a password gate; URL and state changes are pushed to Feishu (group/DM), with permission checks, env self-checks, and one-click component install.","zh":"通过 Cloudflare 临时隧道或固定域名隧道 + 密码门远程访问本机 DSH；地址与状态变化自动推送到飞书（群聊/私聊），内置权限体检、环境自检与缺失组件一键安装。"},"icon":"https://oh-summy.github.io/dsh-nano-market/icons/dsh-remote.svg","versions":[{"version":"0.7.0","engines":{"dsh":">=0.2.1-rc.4 || >=0.2.2-0"},"install":{"spec":"@oh-summy/dsh-remote@0.7.0"}},{"version":"0.7.1","engines":{"dsh":">=0.2.1-rc.4 || >=0.2.2-0"},"install":{"spec":"@oh-summy/dsh-remote@0.7.1"}}],"defaultVersion":"0.7.1"},{"name":"@oh-summy/nano-market","title":{"en":"Nano Market","zh":"Nano Market"},"description":{"en":"The management page for this plugin market: lists every registered plugin in the Plugins page with an enable toggle per row and an in-place update button when a new version ships. Installing it installs all of its plugins.","zh":"本插件市场的管理页：在插件页列出全部已注册插件，每行一个启用开关，市场发新版本时行内直接更新。安装它即安装本市场全部插件。"},"icon":"https://oh-summy.github.io/dsh-nano-market/icons/nano-market.svg","versions":[{"version":"0.2.1","engines":{"dsh":">=0.2.1-rc.4 || >=0.2.2-0"},"install":{"spec":"@oh-summy/nano-market@0.2.1"}}],"defaultVersion":"0.2.1"},{"name":"@oh-summy/connect-lark","title":{"en":"connect-lark","zh":"connect-lark 飞书桥接"},"description":{"en":"Feishu/Lark long-connection bridge for DSH: forwards messages to local DSH agents with streaming rich cards, image support, and workspace-aware replies.","zh":"飞书/Lark 长连接桥接 DSH：把飞书消息接到本地 DSH agent，流式富卡片回复，支持图片和工作区。"},"icon":"https://oh-summy.github.io/dsh-nano-market/icons/connect-lark.svg","versions":[{"version":"0.3.0","engines":{"dsh":">=0.2.1-rc.4 || >=0.2.2-0"},"install":{"spec":"@oh-summy/connect-lark@0.3.0"}},{"version":"0.3.1","engines":{"dsh":">=0.2.1-rc.4 || >=0.2.2-0"},"install":{"spec":"@oh-summy/connect-lark@0.3.1"}}],"defaultVersion":"0.3.1"},{"name":"@oh-summy/data-voice","title":{"en":"DataVoice 数说","zh":"DataVoice 数说"},"description":{"zh":"数说 · 数据分析工作台：多源接入 + 数据档案（Data Profile）沉淀业务口径与规则，AI 渐进式找表、样本反查与按需反问，使用经验经审批持续进化。","en":"DataVoice — data-analysis workspace with Data Profiles (business rules & usage guides), progressive table matching, sample verification and approved experience feedback."},"icon":"https://oh-summy.github.io/dsh-nano-market/icons/data-voice.svg","versions":[{"version":"0.1.0","engines":{"dsh":">=0.2.1-rc.4 || >=0.2.2-0"},"install":{"spec":"@oh-summy/data-voice@0.1.0"}},{"version":"0.2.0","engines":{"dsh":">=0.2.1-rc.4 || >=0.2.2-0"},"install":{"spec":"@oh-summy/data-voice@0.2.0"}},{"version":"0.3.0","engines":{"dsh":">=0.2.1-rc.4 || >=0.2.2-0"},"install":{"spec":"@oh-summy/data-voice@0.3.0"}}],"defaultVersion":"0.3.0"}]};
+		const MARKET_SNAPSHOT = {"entries":[{"name":"@oh-summy/dsh-remote","title":{"en":"dsh-remote","zh":"dsh-remote 远程访问"},"description":{"en":"Secure remote access to local DSH via a Cloudflare quick tunnel or a fixed-domain named tunnel, behind a password gate; URL and state changes are pushed to Feishu (group/DM), with permission checks, env self-checks, and one-click component install.","zh":"通过 Cloudflare 临时隧道或固定域名隧道 + 密码门远程访问本机 DSH；地址与状态变化自动推送到飞书（群聊/私聊），内置权限体检、环境自检与缺失组件一键安装。"},"icon":"https://oh-summy.github.io/dsh-nano-market/icons/dsh-remote.svg","versions":[{"version":"0.7.0","engines":{"dsh":">=0.2.1-rc.4 || >=0.2.2-0"},"install":{"spec":"@oh-summy/dsh-remote@0.7.0"}},{"version":"0.7.1","engines":{"dsh":">=0.2.1-rc.4 || >=0.2.2-0"},"install":{"spec":"@oh-summy/dsh-remote@0.7.1"}}],"defaultVersion":"0.7.1"},{"name":"@oh-summy/connect-lark","title":{"en":"connect-lark","zh":"connect-lark 飞书桥接"},"description":{"en":"Feishu/Lark long-connection bridge for DSH: forwards messages to local DSH agents with streaming rich cards, image support, and workspace-aware replies.","zh":"飞书/Lark 长连接桥接 DSH：把飞书消息接到本地 DSH agent，流式富卡片回复，支持图片和工作区。"},"icon":"https://oh-summy.github.io/dsh-nano-market/icons/connect-lark.svg","versions":[{"version":"0.3.0","engines":{"dsh":">=0.2.1-rc.4 || >=0.2.2-0"},"install":{"spec":"@oh-summy/connect-lark@0.3.0"}},{"version":"0.3.1","engines":{"dsh":">=0.2.1-rc.4 || >=0.2.2-0"},"install":{"spec":"@oh-summy/connect-lark@0.3.1"}}],"defaultVersion":"0.3.1"},{"name":"@oh-summy/data-voice","title":{"en":"DataVoice 数说","zh":"DataVoice 数说"},"description":{"zh":"数说 · 数据分析工作台：多源接入 + 数据档案（Data Profile）沉淀业务口径与规则，AI 渐进式找表、样本反查与按需反问，使用经验经审批持续进化。","en":"DataVoice — data-analysis workspace with Data Profiles (business rules & usage guides), progressive table matching, sample verification and approved experience feedback."},"icon":"https://oh-summy.github.io/dsh-nano-market/icons/data-voice.svg","versions":[{"version":"0.1.0","engines":{"dsh":">=0.2.1-rc.4 || >=0.2.2-0"},"install":{"spec":"@oh-summy/data-voice@0.1.0"}},{"version":"0.2.0","engines":{"dsh":">=0.2.1-rc.4 || >=0.2.2-0"},"install":{"spec":"@oh-summy/data-voice@0.2.0"}},{"version":"0.3.0","engines":{"dsh":">=0.2.1-rc.4 || >=0.2.2-0"},"install":{"spec":"@oh-summy/data-voice@0.3.0"}},{"version":"0.3.1","engines":{"dsh":">=0.2.1-rc.4 || >=0.2.2-0"},"install":{"spec":"@oh-summy/data-voice@0.3.1"}}],"defaultVersion":"0.3.1"}]};
 		// Nano Market 标签页的纯逻辑（无 React / 无宿主依赖）——
 // 单独成文件让测试可以 import 后行为级验证（归一化 → 更新目标选择 → 更新载荷），
 // 构建时 build-client.mjs 会剥掉 export 关键字、拼接进客户端包体（client.js 在工厂作用域内直接可见）。
@@ -104,6 +104,125 @@ function switchLockedOut({ working, locked, status, readFailed, fresh }) {
   return Boolean(working || locked || readFailed || !fresh || status === "provided" || status === "not-installed");
 }
 
+// ---------- Format-1 索引直读转换与更新能力判定（纯函数，无宿主依赖） ----------
+
+// 与 scripts/install-target.mjs 同规则：npm 源 -> name@version（带 registry）；git 源 -> git+<url>.git#<commit>[&path:/...]
+function specForVersion(name, version) {
+  const from = version?.source || {};
+  if (from.type === "npm") {
+    return {
+      spec: `${name}@${version.version}`,
+      ...(from.registry === undefined ? {} : { registry: from.registry }),
+    };
+  }
+  const url = String(from.url || "");
+  const path = from.path === undefined ? "" : `&path:/${from.path}`;
+  return { spec: `git+${url.endsWith(".git") ? url : url + ".git"}#${from.commit || ""}${path}` };
+}
+
+function semverTuple(version) {
+  const [core, ...pre] = String(version).split("-");
+  const nums = core.split(".").map((part) => (Number.isFinite(+part) ? +part : 0));
+  return { nums, pre: pre.join("-") };
+}
+function compareVersions(a, b) {
+  const x = semverTuple(a);
+  const y = semverTuple(b);
+  for (let i = 0; i < 3; i++) {
+    if ((x.nums[i] ?? 0) !== (y.nums[i] ?? 0)) return (x.nums[i] ?? 0) - (y.nums[i] ?? 0);
+  }
+  if (!x.pre && y.pre) return 1;
+  if (x.pre && !y.pre) return -1;
+  return (x.pre > y.pre) - (x.pre < y.pre);
+}
+function highestOf(names) {
+  return names.reduce((best, name) => (best === undefined || compareVersions(name, best) > 0 ? name : best), undefined);
+}
+function defaultVersionOf(versions) {
+  const names = (versions || []).map((item) => item.version);
+  const stable = names.filter((name) => !/-/.test(name));
+  return highestOf(stable.length ? stable : names);
+}
+
+// 把公网 Format-1 index.json 直接转成快照同构的条目（过滤市场自身；规格换算与快照脚本完全一致）。
+function indexToSnapshotEntries(indexJson) {
+  const plugins = Array.isArray(indexJson?.plugins) ? indexJson.plugins : [];
+  return plugins
+    .filter((plugin) => plugin && plugin.name && plugin.name !== SELF_PACKAGE)
+    .map((plugin) => ({
+      name: plugin.name,
+      title: plugin.title,
+      description: plugin.description,
+      icon: plugin.icon,
+      versions: (plugin.versions || []).map((version) => ({
+        version: version.version,
+        engines: version.engines,
+        install: specForVersion(plugin.name, version),
+      })),
+      defaultVersion: defaultVersionOf(plugin.versions || []),
+    }));
+}
+
+function isNewerVersion(installed, candidate) {
+  if (!installed || !candidate) return false;
+  return compareVersions(String(candidate), String(installed)) > 0;
+}
+
+function isRegistrySpec(spec) {
+  return /^(?:@[^/\s]+\/)?[^@\s/]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(String(spec || ""));
+}
+
+function isPinnedGitSpec(spec) {
+  return /^git\+https:\/\/[^#]+#[0-9a-f]{40}(?:&path:\/.+)?$/.test(String(spec || ""));
+}
+
+// npm/registry 更新资格判定：只有本轮市场索引已确认（marketFresh）、本机清单确认已安装、
+// 宿主声明该包为 registry 更新方式（bundle.update === "registry"，排除 link:/readOnly/跨源安装）
+// 且市场目标版本严格高于本机版本时才开放——绝不拿陈旧快照触发更新。
+function canRegistryUpdate(entry, bundle, marketFresh) {
+  if (!marketFresh || !bundle || !bundle.installed) return null;
+  if (bundle.update !== "registry") return null;
+  if (bundle.readOnlyReason !== undefined) return null;
+  const target = presentedVersion(entry);
+  if (!target || !target.version || !isNewerVersion(bundle.version, target.version)) return null;
+  if (!target.install || !isRegistrySpec(target.install.spec)) return null;
+  return { version: target.version, ...(target.install.registry !== undefined ? { registry: target.install.registry } : {}) };
+}
+
+// 页签内详情页 key（宿主 props.openPage / props.page 受控契约）
+function detailPageKey(name) {
+  return "pkg:" + encodeURIComponent(String(name || ""));
+}
+function detailNameFromPage(page) {
+  if (typeof page !== "string" || !page.startsWith("pkg:")) return null;
+  try {
+    const name = decodeURIComponent(page.slice(4));
+    return name || null;
+  } catch {
+    return null;
+  }
+}
+
+// 刷新失败或不在线时的市场索引拉取结果判定（纯函数便于测试）
+function fetchMarketJson(fetchImpl, url, timeoutMs = 12000) {
+  const fn = typeof fetchImpl === "function" ? fetchImpl : globalThis.fetch;
+  if (typeof fn !== "function") return Promise.reject(new Error("fetch unavailable"));
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (ctrl) { try { ctrl.abort(); } catch {} }
+      reject(new Error("market index fetch timeout"));
+    }, timeoutMs);
+    Promise.resolve()
+      .then(() => fn(url, { cache: "no-store", ...(ctrl ? { signal: ctrl.signal } : {}) }))
+      .then(async (resp) => {
+        if (!resp || resp.ok === false || typeof resp.json !== "function") throw new Error("HTTP " + (resp ? (resp.status ?? "error") : "error"));
+        return await resp.json();
+      })
+      .then((json) => { clearTimeout(timer); resolve(json); }, (err) => { clearTimeout(timer); reject(err); });
+  });
+}
+
 // Nano Market — Plugins 页的专属页签（plugins.tab，与官方 Discover 同机制）。
 //
 // 生命周期模型（负责人 2026-11-23 拍板）：安装 Nano Market = 本市场全部插件随即就位；
@@ -152,6 +271,16 @@ const zh = {
   readOnlyManagement: "这个插件由宿主管理，不能从这里启停。",
   readOnlyUnaddressable: "这个插件读取不到，不能从这里启停。",
   overridden: "变更已保存；运行中的实例由其他机制接管，重启 DSH 后按配置生效。",
+  updating: "更新中…",
+  updateFailed: "更新失败",
+  detailBack: "返回市场列表",
+  detailMissing: "该插件不在当前市场条目列表中。",
+  installedVersionLabel: "本机已安装",
+  marketVersionLabel: "市场最新版本",
+  dshEngineLabel: "DSH 版本要求",
+  specLabel: "安装规格",
+  goHostManage: "前往「我的」页管理详情（配置 / 卸载）",
+  manageOnlyHint: "该插件的更新或详细配置请前往「我的」页处理。",
   reasonManagementRequired: "这个插件由宿主管理，不能这样启停。",
   reasonUnaddressable: "读不到这个插件，无法启停。",
   reasonUnknownPlugin: "DSH 不认识这个插件，它可能已被卸载。",
@@ -188,6 +317,16 @@ const en = {
   readOnlyManagement: "The Host manages this plugin; it cannot be toggled here.",
   readOnlyUnaddressable: "This plugin cannot be read, so it cannot be toggled here.",
   overridden: "Saved. The running instance is managed elsewhere; it takes effect after DSH restarts.",
+  updating: "Updating…",
+  updateFailed: "Update failed",
+  detailBack: "Back to market list",
+  detailMissing: "This plugin is not in the current market entries.",
+  installedVersionLabel: "Installed version",
+  marketVersionLabel: "Latest in market",
+  dshEngineLabel: "Required DSH",
+  specLabel: "Install spec",
+  goHostManage: "Manage in Installed page (config / uninstall)",
+  manageOnlyHint: "For updates or detailed settings, please open it in the Installed page.",
   reasonManagementRequired: "The Host manages this plugin; it cannot be toggled here.",
   reasonUnaddressable: "This plugin cannot be read, so it cannot be toggled.",
   reasonUnknownPlugin: "DSH does not know this plugin; it may have been uninstalled.",
@@ -236,6 +375,18 @@ const CSS = `
 .nmk-retry:disabled{opacity:.5;cursor:default}
 .nmk-retry:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:1px}
 .nmk-empty{color:var(--dsw-alias-label-tertiary);font-size:13px;line-height:20px;padding:12px 0}
+.nmk-detail{display:flex;flex-direction:column;gap:16px}
+.nmk-detailBar{display:flex;align-items:center;gap:10px}
+.nmk-detailCard{border:.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-xl);padding:20px;display:flex;flex-direction:column;gap:16px}
+.nmk-detailHero{display:flex;align-items:flex-start;gap:14px}
+.nmk-detailTitle{font-size:18px;font-weight:600;line-height:26px;color:var(--dsw-alias-label-primary);margin:0}
+.nmk-detailDesc{font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary);margin:0}
+.nmk-kv{display:flex;flex-direction:column;gap:8px;border-top:.5px solid var(--dsw-alias-border-l3);padding-top:14px}
+.nmk-kvRow{display:flex;gap:12px;font-size:12.5px;line-height:20px}
+.nmk-kvKey{width:104px;flex:none;color:var(--dsw-alias-label-tertiary)}
+.nmk-kvVal{flex:1;min-width:0;color:var(--dsw-alias-label-primary);word-break:break-all}
+.nmk-actions{display:flex;flex-wrap:wrap;align-items:center;gap:12px;border-top:.5px solid var(--dsw-alias-border-l3);padding-top:14px}
+.nmk-linkBtn{background:none;border:0;padding:2px 0;color:var(--dsw-alias-state-business-primary);font:inherit;font-size:13px;cursor:pointer}
 `;
 
 // 市场条目的标题/描述是双语的：优先用宿主的本地化解析，退回自己按语言取。
@@ -286,7 +437,7 @@ function CardIcon({ src }) {
 }
 
 /** 一张市场卡片：与宿主「已安装」页签的卡片同构。 */
-function MarketCard({ entry, bundle, t, resolve, busy, stateKnown, readFailed, bundlesFresh, marketFresh, onToggle, onOpen, update }) {
+function MarketCard({ entry, bundle, t, resolve, busy, stateKnown, readFailed, bundlesFresh, marketFresh, onToggle, onOpen, onUpdateNpm, update }) {
   const working = busy === entry.name;
   const title = resolve(entry.title) || entry.name || "";
   const version = entry.versions?.find((item) => item.version === entry.defaultVersion) || entry.versions?.[0];
@@ -301,15 +452,14 @@ function MarketCard({ entry, bundle, t, resolve, busy, stateKnown, readFailed, b
   const locked = bundle?.readOnlyReason !== undefined || (bundle?.error !== undefined && status !== "enabled");
   // 更新资格单一事实源：updatePayload 非空 ⇔ 徽章出现 ⇔ 按钮可渲染（审查 P2：不再两处各判一遍）。
   const updateTargetPayload = canUpdate && installed ? updatePayloadOf(entry) : null;
-  const updateBadge = updateTargetPayload ? jsx(P.Tag, { tone: "info", className: "nmk-statusTag", children: t("stateUpdate") }) : null;
+  const npmPlan = canRegistryUpdate(entry, bundle, marketFresh);
+  const updateBadge = (updateTargetPayload || npmPlan) ? jsx(P.Tag, { tone: "info", className: "nmk-statusTag", children: t("stateUpdate") }) : null;
   // 图标优先用本机已安装插件的 manifest 图标（宿主读出来的 data:URL），
   // 其次用市场条目里的图标，都没有（或加载失败）就用宿主的默认插件图形。
   const iconSource = bundle?.meta?.icon || entry.icon;
   const artwork = jsx(CardIcon, { src: iconSource });
   const titleRow = jsxs("div", { className: "nmk-titleRow", children: [
-    installed
-      ? jsx("button", { type: "button", className: "nmk-cardOpen nmk-cardTitle", onClick: onOpen, children: title })
-      : jsx("span", { className: "nmk-cardTitle", children: title }),
+    jsx("button", { type: "button", className: "nmk-cardOpen nmk-cardTitle", onClick: onOpen, children: title }),
     (bundle?.version || version?.version) ? jsx("span", { className: "nmk-versionTag", children: bundle?.version || version?.version }) : null,
     // 唯一的状态徽章：「未启用」——解释开关为什么不起作用。打开态与加载态不显示任何徽章。
     status === "installed-off" ? jsx(P.Tag, { tone: "warning", className: "nmk-statusTag", children: t("stateInstalledOff") }) : null,
@@ -337,12 +487,21 @@ function MarketCard({ entry, bundle, t, resolve, busy, stateKnown, readFailed, b
     ? jsx(P.Button, {
         variant: "outline",
         size: "sm",
-        disabled: working || !marketFresh, // 更新等本轮 search 确认（审查 P1-3：缓存只管视觉）
+        disabled: working || !marketFresh, // 更新等本轮实时索引确认（审查 P1-3：缓存只管视觉）
         "aria-label": t("updateTitle", { name: title, version: updateTargetPayload.version }),
         onClick: () => update(updateTargetPayload),
         children: t("update"),
       })
-    : null;
+    : npmPlan
+      ? jsx(P.Button, {
+          variant: "outline",
+          size: "sm",
+          disabled: working || busy !== "",
+          "aria-label": t("updateTitle", { name: title, version: npmPlan.version }),
+          onClick: () => onUpdateNpm(entry),
+          children: working ? t("updating") : t("update"),
+        })
+      : null;
   // 更新按钮在开关左侧同一行（负责人指定的版式）。
   const end = updateButton ? [updateButton, switchEl] : switchEl;
   const head = jsx("div", { className: "nmk-cardHead", children: [
@@ -467,44 +626,52 @@ function NanoMarketTab(props) {
     }
   }, [ctx]);
 
-  // 市场索引（网络）：只有宿主那边配了本市场的索引源才搜；没配就用快照，不报错。
+  // 市场索引（网络）：优先直读本市场公开的 GitHub Pages index.json（CORS 开放、无需用户在宿主里预先手工配置索引源，
+  // 根治「服务器没配 pluginMarket 索引源 → 永远停在旧离线快照 → 缺新上架插件」）；
+  // 直读失败（断网/CSP）再回退宿主 pluginMarket.search（若已配置索引源），仍失败则用构建期离线快照兜底。
   const refreshMarket = useCallback(async () => {
     const gen = ++marketGen.current;
     setMarketFresh(false); // 每轮开始先清：等待/失败期间更新按钮不按缓存操作（审查三轮 P1-1）
-    try {
-      const indexes = await ctx.remote.pluginMarket.listIndexes();
-      const sources = indexes?.value ?? [];
-      const configured = Array.isArray(sources)
-        ? sources.some((item) => item?.url === MARKET_INDEX)
-        : false;
-      if (!configured) { setMarketFresh(false); return null; } // 未配置索引：回退快照且更新不可用（审查三轮 P1-1）
-      const answer = await ctx.remote.pluginMarket.search(MARKET_INDEX, { sort: { kind: "index" }, offset: 0, limit: 100 });
-      if (gen !== marketGen.current || !mountedRef.current) return null;
-      if (!answer || answer.ok === false) throw new Error(answer?.error?.message || "market search failed");
-      const fresh = normalizeEntries(answer.value?.entries || []);
-      if (gen !== marketGen.current || !mountedRef.current) return null;
-      if (fresh.length) {
-        setEntries(fresh);
-        setMarketFresh(true);
-        writeEntriesCache(fresh);
-      } else {
-        // 空结果：只清 entries 缓存并回退构建期快照；绝不动 bundles 缓存（审查二轮 P1-5）。
-        setEntries(normalizeEntries(SNAPSHOT.entries));
-        setMarketFresh(false);
-        clearEntriesCache();
-      }
-      if (gen !== marketGen.current || !mountedRef.current) return null;
+    const applyLive = (rawList) => {
+      if (gen !== marketGen.current || !mountedRef.current) return false;
+      const fresh = normalizeEntries(rawList);
+      if (!fresh.length) return false;
+      setEntries(fresh);
+      setMarketFresh(true);
+      writeEntriesCache(fresh);
       setMarketError("");
-      return fresh;
-    } catch (error) {
+      return true;
+    };
+    try {
+      const json = await fetchMarketJson(typeof fetch === "function" ? fetch : undefined, MARKET_INDEX, 12000);
+      if (applyLive(indexToSnapshotEntries(json))) return true;
+      throw new Error("market index contains no other plugins");
+    } catch (directError) {
+      try {
+        const indexes = await ctx.remote.pluginMarket.listIndexes();
+        const sources = indexes?.value ?? [];
+        const configured = Array.isArray(sources) && sources.some((item) => item?.url === MARKET_INDEX);
+        if (configured) {
+          const answer = await ctx.remote.pluginMarket.search(MARKET_INDEX, { sort: { kind: "index" }, offset: 0, limit: 100 });
+          if (gen !== marketGen.current || !mountedRef.current) return null;
+          if (answer && answer.ok !== false && Array.isArray(answer.value?.entries)) {
+            const list = answer.value.entries;
+            if (applyLive(list)) return list;
+            if (gen !== marketGen.current || !mountedRef.current) return null;
+            setEntries(normalizeEntries(SNAPSHOT.entries));
+            setMarketFresh(false);
+            clearEntriesCache();
+            setMarketError("");
+            return list;
+          }
+        }
+      } catch { /* 回退离线快照 */ }
       if (gen !== marketGen.current || !mountedRef.current) return null;
       setMarketFresh(false); // 失败：更新按钮不可用（审查三轮 P1-1）
-      // 没有网络也不影响浏览：快照已经画在屏幕上了。
-      setMarketError(t("marketRefreshFailed") + (error?.message || String(error)));
+      setMarketError(t("marketRefreshFailed") + String(directError?.message || directError || ""));
       return null;
     }
   }, [ctx]);
-
   useEffect(() => {
     void refreshBundles();
     void refreshMarket();
@@ -578,6 +745,153 @@ function NanoMarketTab(props) {
     void run(entry.name, () => ctx.remote.pluginManager.setBundleEnabled(entry.name, next), next ? "enableFailed" : "disableFailed");
   };
 
+  // npm（registry 源）更新：走宿主官方 pluginManager.updateBundle RPC（先查 engines.dsh 兼容性、失败自动回滚装回），
+  // 仅当本轮实时索引确认（marketFresh）且本机 bundle.update === "registry" 且市场版本更高时执行。
+  async function runNpmUpdate(entry) {
+    const plan = canRegistryUpdate(entry, bundles[entry.name], marketFresh);
+    if (!plan) return;
+    setBusy(entry.name);
+    setMessage(null);
+    try {
+      const opts = plan.registry !== undefined ? { registry: plan.registry } : {};
+      const res = await ctx.remote.pluginManager.updateBundle(entry.name, plan.version, opts);
+      if (!res || res.ok === false) {
+        setMessage({ text: t("updateFailed") + "：" + (res?.error?.message || t("errorUnknown")), tone: "error" });
+        return;
+      }
+      const val = res.value !== undefined ? res.value : res;
+      const outcome = val?.result?.application;
+      const errObj = val?.result?.error;
+      if (outcome === "failed") {
+        setMessage({ text: t("updateFailed") + "：" + (errObj ? managementText(errObj, t) : t("errorUnknown")), tone: "error" });
+      } else if (outcome === "restart-required") {
+        setMessage({ text: t("restartRequired"), tone: "info" });
+      } else if (outcome === "overridden") {
+        setMessage({ text: t("overridden"), tone: "info" });
+      } else if (outcome === "cancelled") {
+        setMessage({ text: t("cancelled"), tone: "info" });
+      } else {
+        setMessage({ text: t("done"), tone: "info" });
+      }
+    } catch (error) {
+      setMessage({ text: t("updateFailed") + "：" + (error?.message || String(error)), tone: "error" });
+    } finally {
+      setBusy("");
+      await refreshBundles();
+      await refreshMarket();
+    }
+  }
+
+  // 页签内详情导航：宿主提供 openPage/page/closePage（DSH 0.3.0+）时走受控 page，
+  // 宿主顶部自动显示「‹ Nano Market」面包屑留在本页签，不跳到「我的」页签；老宿主无 openPage 时回退 openPackage。
+  const openDetail = (entryName) => {
+    if (typeof props.openPage === "function") props.openPage(detailPageKey(entryName));
+    else if (typeof props.openPackage === "function") props.openPackage(entryName);
+  };
+  const detailName = typeof props.openPage === "function" ? detailNameFromPage(props.page) : null;
+
+  const statusBlocks = [
+    bundleError ? jsx("div", { key: "bErr", className: "nmk-notice", children: [
+      jsx("span", { children: t("unknownState") + "（" + (bundleError || "") + "）" }),
+      jsx("button", { type: "button", className: "nmk-retry", disabled: refreshing, onClick: () => void retryReads(), children: refreshing ? t("retrying") : t("retry") }),
+    ] }) : null,
+    marketError ? jsx("div", { key: "mErr", className: "nmk-notice", children: [
+      jsx("span", { children: marketError }),
+      jsx("button", { type: "button", className: "nmk-retry", disabled: refreshing, onClick: () => void retryReads(), children: refreshing ? t("retrying") : t("retry") }),
+    ] }) : null,
+    message ? jsx("div", { key: "msg", className: "nmk-msg" + (message.tone === "error" ? " err" : ""), children: message.text }) : null,
+  ];
+
+  if (detailName !== null) {
+    const entry = entries.find((item) => item.name === detailName);
+    const closeDetail = () => {
+      if (typeof props.closePage === "function") props.closePage();
+    };
+    const kvRow = (label, value) => jsxs("div", { key: label, className: "nmk-kvRow", children: [
+      jsx("span", { className: "nmk-kvKey", children: label }),
+      jsx("span", { className: "nmk-kvVal", children: value || "-" }),
+    ] });
+
+    if (!entry) {
+      return jsxs("div", { className: "nmk-panel", children: [
+        jsx("style", { children: CSS }),
+        jsx("button", { type: "button", className: "nmk-linkBtn", onClick: closeDetail, children: "‹ " + t("detailBack") }),
+        jsx("div", { className: "nmk-notice", children: t("detailMissing") }),
+      ] });
+    }
+
+    const bundle = bundles[entry.name];
+    const working = busy === entry.name;
+    const title = resolve(entry.title) || entry.name;
+    const version = presentedVersion(entry);
+    const stateKnownDetail = bundlesLoaded && !bundleError;
+    const status = stateKnownDetail
+      ? bundle?.installed
+        ? (bundle.enabled ? "enabled" : "installed-off")
+        : (bundle?.availability === "installation" ? "provided" : "not-installed")
+      : "unknown";
+    const installed = status === "enabled" || status === "installed-off";
+    const locked = bundle?.readOnlyReason !== undefined || (bundle?.error !== undefined && status !== "enabled");
+    const npmPlan = canRegistryUpdate(entry, bundle, marketFresh);
+    const gitPayload = installed && entry.installation?.status === "update-available" ? updatePayloadOf(entry) : null;
+    const gitTarget = !gitPayload && installed && bundle?.update === "git" && isPinnedGitSpec(version?.install?.spec) ? { packageName: entry.name, version: version.version, spec: version.install.spec } : null;
+    const hostGitTarget = gitPayload || gitTarget;
+    const switchEl = jsx(P.Switch, {
+      checked: status === "enabled",
+      label: t("switchAria", { name: title }),
+      disabled: switchLockedOut({ working, locked, status, readFailed: Boolean(bundleError), fresh: bundlesFresh }),
+      onChange: (next) => toggle(entry, next),
+    });
+    const detailUpdateBtn = (npmPlan
+      ? jsx(P.Button, { variant: "primary", size: "sm", disabled: working || busy !== "", onClick: () => void runNpmUpdate(entry), children: working ? t("updating") : (t("update") + " " + npmPlan.version) })
+      : null);
+    const hostGitBtn = (!npmPlan && typeof props.update === "function" && hostGitTarget)
+      ? jsx(P.Button, { variant: "outline", size: "sm", disabled: working, onClick: () => props.update(hostGitTarget), children: t("update") })
+      : null;
+
+    return jsxs("div", { className: "nmk-panel", children: [
+      jsx("style", { children: CSS }),
+      jsxs("div", { className: "nmk-detailBar", children: [
+        jsx("button", { type: "button", className: "nmk-linkBtn", onClick: closeDetail, children: "‹ " + t("detailBack") }),
+        jsx("span", { className: "nmk-versionTag", children: t("title") }),
+      ] }),
+      jsxs("section", { className: "nmk-detailCard", "data-plugin-package": entry.name, "data-detail-view": "1", children: [
+        jsxs("div", { className: "nmk-detailHero", children: [
+          jsx("span", { className: "nmk-cardIcon", children: jsx(CardIcon, { src: bundle?.meta?.icon || entry.icon }) }),
+          jsxs("div", { className: "nmk-cardMain", children: [
+            jsxs("div", { className: "nmk-titleRow", children: [
+              jsx("h3", { className: "nmk-detailTitle", children: title }),
+              (bundle?.version || version?.version) ? jsx("span", { className: "nmk-versionTag", children: bundle?.version || version?.version }) : null,
+              status === "installed-off" ? jsx(P.Tag, { tone: "warning", className: "nmk-statusTag", children: t("stateInstalledOff") }) : null,
+              (npmPlan || hostGitTarget) ? jsx(P.Tag, { tone: "info", className: "nmk-statusTag", children: t("stateUpdate") }) : null,
+            ] }),
+            jsx("p", { className: "nmk-detailDesc", children: resolve(entry.description) }),
+          ] }),
+        ] }),
+        jsxs("div", { className: "nmk-kv", children: [
+          kvRow(t("installedVersionLabel"), bundle?.installed ? (bundle.version || "-") : "-"),
+          kvRow(t("marketVersionLabel"), version?.version || "-"),
+          kvRow(t("dshEngineLabel"), version?.engines?.dsh || "-"),
+          kvRow(t("specLabel"), version?.install?.spec || "-"),
+        ] }),
+        jsxs("div", { className: "nmk-actions", children: [
+          switchEl,
+          detailUpdateBtn,
+          hostGitBtn,
+          (!detailUpdateBtn && !hostGitBtn && installed && !switchLockedOut({ working, locked, status, readFailed: Boolean(bundleError), fresh: bundlesFresh }) && version?.version)
+            ? jsx("span", { className: "nmk-versionTag", children: bundle?.version && isNewerVersion(bundle.version, version.version) === false ? "✓ " + bundle.version : "" })
+            : null,
+        ] }),
+        jsx("div", { className: "nmk-kv", children: [
+          typeof props.openPackage === "function"
+            ? jsx("button", { type: "button", className: "nmk-linkBtn", onClick: () => props.openPackage(entry.name), children: t("goHostManage") })
+            : jsx("span", { className: "nmk-versionTag", children: t("manageOnlyHint") }),
+        ] }),
+      ] }),
+      ...statusBlocks,
+    ] });
+  }
+
   return jsxs("div", { className: "nmk-panel", children: [
     jsx("style", { children: CSS }),
     jsxs("section", { className: "nmk-group", children: [
@@ -598,22 +912,14 @@ function NanoMarketTab(props) {
             marketFresh,
             key: entry.name,
             onToggle: (next) => toggle(entry, next),
-            onOpen: () => props.openPackage(entry.name),
+            onOpen: () => openDetail(entry.name),
+            onUpdateNpm: (targetEntry) => void runNpmUpdate(targetEntry),
             update: typeof props.update === "function" ? (target) => props.update(target) : undefined,
           })) }),
     ] }),
-    bundleError ? jsxs("div", { className: "nmk-notice", children: [
-      jsx("span", { children: t("unknownState") + "（" + (bundleError || "") + "）" }),
-      jsx("button", { type: "button", className: "nmk-retry", disabled: refreshing, onClick: () => void retryReads(), children: refreshing ? t("retrying") : t("retry") }),
-    ] }) : null,
-    marketError ? jsxs("div", { className: "nmk-notice", children: [
-      jsx("span", { children: marketError }),
-      jsx("button", { type: "button", className: "nmk-retry", disabled: refreshing, onClick: () => void retryReads(), children: refreshing ? t("retrying") : t("retry") }),
-    ] }) : null,
-    message ? jsx("div", { className: "nmk-msg" + (message.tone === "error" ? " err" : ""), children: message.text }) : null,
+    ...statusBlocks,
   ] });
 }
-
 const inject = ["slots", "locale", "remote", "remote.pluginMarket", "remote.pluginManager"];
 
 function apply(ctx) {

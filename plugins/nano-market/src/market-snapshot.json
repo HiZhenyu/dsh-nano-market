@@ -34,30 +34,6 @@
       "defaultVersion": "0.7.1"
     },
     {
-      "name": "@oh-summy/nano-market",
-      "title": {
-        "en": "Nano Market",
-        "zh": "Nano Market"
-      },
-      "description": {
-        "en": "The management page for this plugin market: lists every registered plugin in the Plugins page with an enable toggle per row and an in-place update button when a new version ships. Installing it installs all of its plugins.",
-        "zh": "本插件市场的管理页：在插件页列出全部已注册插件，每行一个启用开关，市场发新版本时行内直接更新。安装它即安装本市场全部插件。"
-      },
-      "icon": "https://oh-summy.github.io/dsh-nano-market/icons/nano-market.svg",
-      "versions": [
-        {
-          "version": "0.2.1",
-          "engines": {
-            "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
-          },
-          "install": {
-            "spec": "@oh-summy/nano-market@0.2.1"
-          }
-        }
-      ],
-      "defaultVersion": "0.2.1"
-    },
-    {
       "name": "@oh-summy/connect-lark",
       "title": {
         "en": "connect-lark",
@@ -128,9 +104,18 @@
           "install": {
             "spec": "@oh-summy/data-voice@0.3.0"
           }
+        },
+        {
+          "version": "0.3.1",
+          "engines": {
+            "dsh": ">=0.2.1-rc.4 || >=0.2.2-0"
+          },
+          "install": {
+            "spec": "@oh-summy/data-voice@0.3.1"
+          }
         }
       ],
-      "defaultVersion": "0.3.0"
+      "defaultVersion": "0.3.1"
     }
   ]
 }
