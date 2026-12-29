@@ -99,7 +99,6 @@ test("插件打包清单：每个插件 files 必须覆盖 main 入口、bundle.
   }
 });
 
-<<<<<<< HEAD
 test("release-plugin.yml：npm 回读预算充足且确认上架后才触发索引刷新（杜绝包已发出却假红且不刷索引）", () => {
   const yml = readWf("release-plugin.yml");
   const verifyIdx = yml.indexOf("- name: Verify npm serves the released version");
@@ -112,10 +111,10 @@ test("release-plugin.yml：npm 回读预算充足且确认上架后才触发索�
   const refreshSeg = yml.slice(refreshIdx);
   assert.ok(refreshSeg.includes("steps.verify.outputs.served"), "索引刷新必须显式检查 verify 的 served 输出");
   assert.ok(refreshSeg.includes("gh workflow run publish.yml --ref main --repo"), "触发 publish.yml 必须带 --repo 防止 remote 解析失败");
-=======
+});
+
 test("nano-market 默认 build 脚本绝不在 CI 重生成离线快照（防外部 npm 发版把无关 PR 判脏打红）", () => {
   const pkg = JSON.parse(readFileSync(path.join(root, "plugins", "nano-market", "package.json"), "utf8"));
   assert.ok(!pkg.scripts.build.includes("gen-snapshot.mjs"), "nano-market scripts.build 不得调用 gen-snapshot.mjs（它会拉取实时 npm 数据改写源码快照导致 git status 变脏）");
   assert.ok(pkg.scripts["gen-snapshot"] && pkg.scripts["gen-snapshot"].includes("gen-snapshot.mjs"), "必须保留显式 scripts[\"gen-snapshot\"] 供发版前手动刷新离线快照");
->>>>>>> origin/fix/nano-market-deterministic-build
 });
