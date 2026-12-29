@@ -11,6 +11,7 @@ const DRY = process.env.DRY_RUN === "1";
 const CATALOG = process.env.CATALOG_PATH || join(root, "catalog/entries.jsonl");
 const OUT = process.env.OUT_PATH || join(root, "dist");
 const UA = { "User-Agent": "dsh-nano-market-build", "Accept": "application/vnd.github+json" };
+const NPM_REGISTRY_BASE = process.env.NPM_REGISTRY_BASE || "https://registry.npmjs.org";
 
 function ghJson(url) {
   // CI 注入 GITHUB_TOKEN（认证 5000/h）而非匿名 60/h——共享 runner IP 上匿名
@@ -57,7 +58,19 @@ async function buildEntry(entry, lineNo) {
     return gitPluginFromManifest(await mr.json(), entry, commit, ts);
   }
   if (entry.kind === "npm") {
-    const r = await fetch("https://registry.npmjs.org/" + encodeURIComponent(entry.name), { headers: UA });
+    const base = String(entry.registry || NPM_REGISTRY_BASE).replace(/\/+$/, "");
+    let r;
+    try {
+      r = await fetch(base + "/" + encodeURIComponent(entry.name), { headers: UA });
+    } catch (e) {
+      throw new Error("npm registry request failed for " + entry.name + ": " + (e && e.message ? e.message : String(e)));
+    }
+    // 未首发 npm 包（registry 404）：只跳过该条目并告警，绝不让一个尚未上架的插件把全市场索引打崩（2026-12-26 #147 实证）。
+    // 安全边界：仅对 404 跳过；5xx/超时/网络错误一律抛错失败，防止注册表抖动时把已上架插件静默从索引漏掉。
+    if (r.status === 404) {
+      console.warn("warn: " + where(entry, lineNo) + " npm registry 404 for " + entry.name + " — package not published yet, entry omitted (其它条目照常构建)");
+      return null;
+    }
     if (!r.ok) throw new Error("npm registry " + r.status + " for " + entry.name);
     return npmPluginFromPackument(await r.json(), entry);
   }

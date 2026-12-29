@@ -14,6 +14,7 @@
 3. **索引正确性**（Format-1 生成器义务，build/generate.mjs 强制执行）：
    - 每个版本的 name/version 必须等于安装源 manifest 的值（git 源读该 commit 的 package.json，读不到 → 构建失败，不静默跳过）；
    - engines.dsh 原样拷贝 manifest 声明；缺失 → 报错（git 源）或省略该版本（npm 源）；
+   - npm 尚未首发（registry 404）的条目仅跳过该条目并输出 warning（不拖垮全市场索引）；5xx/超时/网络错误仍构建失败（防止注册表抖动静默漏掉已上架插件）；
    - 每个列出版本必须声明 dsh.bundle；
    - git 源：规范 https URL（无尾斜杠/凭据/查询）+ 40-hex 小写 commit 固定 + 可选 ASCII path；
    - publishTimestamp：npm=注册表发布时间，git=commit 的 committer time（Unix 秒）。
