@@ -119,7 +119,7 @@ export function assertFeishuSendOk(sendJson: unknown): void {
   const msg = String(j.msg || "unknown");
   const logId = extractFeishuLogId(j);
   const permanent = code === 99991672 || code === 99991661 || code === 99992361 || code === 230002 || code === 230013 || code === 230018
-    || /scope|权限|not found|invalid receive_id/i.test(msg);
+    || /scope|权限|permission|not found|invalid receive_id/i.test(msg);
   const suffix = !permanent ? "（若为权限问题，请确认应用已开通 im:message 发消息权限；凭据有效不代表接收人可达）" : "";
   const err = new Error(explainFeishuError(code, msg, logId) + suffix) as FeishuSendError;
   err.permanent = permanent;
@@ -805,6 +805,39 @@ function cardFor(title: string, color: string, lines: string[], note: string) {
   return { header: { title: { tag: "plain_text", content: title }, template: color }, elements };
 }
 
+/**
+ * 校验群自定义机器人 webhook 响应（纯函数，便于单测）。
+ * 飞书 webhook 业务失败也常返回 HTTP 200，真实结果在 JSON body（新版 {code,msg} / 旧版 {StatusCode,StatusMessage}）——
+ * 只查 HTTP status 会把「token 无效 / 签名校验失败 / IP 白名单拦截」误判成发送成功！
+ * - 永久错误（token/签名/IP 白名单/非 JSON 响应）标记 permanent=true，不再空转 30s 重试；
+ * - 频控（190223 / 11232）与 5xx 视为瞬时错误，允许有限重试。
+ */
+export function assertWebhookOk(r: { status: number; text: string }): void {
+  const mk = (msg: string, permanent: boolean) => {
+    const err = new Error(msg) as FeishuSendError;
+    err.permanent = permanent;
+    throw err;
+  };
+  if (r.status < 200 || r.status >= 300) {
+    const perm = r.status >= 400 && r.status < 500 && r.status !== 429;
+    return mk("webhook HTTP " + r.status + (perm ? "（webhook 地址无效或已被禁用）" : "（稍后重试）"), perm);
+  }
+  let j: Record<string, unknown>;
+  try { j = JSON.parse(r.text || "{}") as Record<string, unknown>; }
+  catch { return mk("webhook 返回非 JSON 内容（HTTP 200）：" + String(r.text || "").slice(0, 80) + "——请检查地址是否为飞书群机器人 webhook", true); }
+  const code = j.code !== undefined ? Number(j.code) : (j.StatusCode !== undefined ? Number(j.StatusCode) : NaN);
+  if (code === 0) return;
+  const msg = String(j.msg ?? j.StatusMessage ?? "unknown");
+  const codeText = Number.isFinite(code) ? String(code) : "unknown";
+  const hint = code === 190221 ? "签名校验失败，请检查签名密钥或关闭签名校验"
+    : (code === 190224 || code === 190225) ? "出口 IP 不在机器人白名单内，请配置公网 IP 白名单或关闭 IP 限制"
+    : (code === 190211 || code === 190213) ? "webhook token 无效或机器人已被移除，请重新添加自定义机器人并复制新地址"
+    : (code === 190223 || code === 11232) ? "触发频率限制，稍后重试" : "";
+  const perm = code === 190211 || code === 190213 || code === 190221 || code === 190224 || code === 190225 || code === 190244
+    || (!Number.isFinite(code)) || (/token|signature|sign|permission/i.test(msg) && !/rate|limit|频率/i.test(msg));
+  return mk("webhook 投递失败 code " + codeText + "：" + msg + (hint ? "（建议：" + hint + "）" : ""), perm);
+}
+
 async function sendWebhook(card: any, timeoutMs = FETCH_TIMEOUT_MS): Promise<void> {
   const hook = await getSecret(WEBHOOK_REF);
   if (!hook) throw new Error("还没有填 webhook 地址——在下方通知设置里粘贴");
@@ -813,7 +846,7 @@ async function sendWebhook(card: any, timeoutMs = FETCH_TIMEOUT_MS): Promise<voi
     body: JSON.stringify({ msg_type: "interactive", card }),
     timeoutMs,
   });
-  if (r.status < 200 || r.status >= 300) throw new Error("webhook HTTP " + r.status);
+  assertWebhookOk(r);
 }
 
 // tenant_access_token 有效期 2h —— 缓存起来，重试时不必每次重新取（少一半请求、少一半延迟）
@@ -825,12 +858,24 @@ async function getTenantToken(timeoutMs = FETCH_TIMEOUT_MS): Promise<string> {
   if (tenantToken && Date.now() - tenantTokenAt < TENANT_TOKEN_TTL_MS) return tenantToken;
   const appId = cfg.notifyAppId || "";
   const appSecret = await getSecret(APP_SECRET_REF);
-  if (!appId || !appSecret) throw new Error("App ID / App Secret 未配置（先在通知设置里填好）");
+  if (!appId || !appSecret) {
+    const err = new Error("App ID / App Secret 未配置（先在通知设置里填好）") as FeishuSendError;
+    err.permanent = true;
+    throw err;
+  }
   const tokenJson = await postJson(FEISHU_BASE + "/open-apis/auth/v3/tenant_access_token/internal", {
     app_id: appId,
     app_secret: appSecret,
   }, {}, timeoutMs) as any;
-  if (!tokenJson.tenant_access_token) throw new Error("凭据无效或权限缺失：" + (tokenJson.msg || "unknown"));
+  if (!tokenJson.tenant_access_token) {
+    const code = Number(tokenJson.code ?? -1);
+    const msg = String(tokenJson.msg || "unknown");
+    const perm = code === 10003 || code === 10012 || code === 10013 || code === 10014 || /app_id|app_secret|invalid.*credential|凭据/i.test(msg);
+    const err = new Error("获取飞书 token 失败 code " + code + "：" + msg) as FeishuSendError;
+    err.permanent = perm;
+    err.feishuCode = code;
+    throw err;
+  }
   tenantToken = tokenJson.tenant_access_token as string;
   tenantTokenAt = Date.now();
   return tenantToken;
@@ -944,18 +989,20 @@ function hostAlive(): boolean {
 async function sendNotifyWithRetry(ctx: AnyCtx, event: string, url: string | null, extra?: NotifyExtra): Promise<boolean> {
   if ((cfg.notifyChannel || "off") === "off") return false; // 没开通知就别空转 30s（复审 P2-5）
   let lastError = "";
+  let attempts = 0;
   for (let i = 0; i < NOTIFY_RETRY_DELAYS_MS.length; i++) {
     // 等待要可被 disposer 打断：登记进 timers（disposer 会清）并 unref（别吊住宿主事件循环）
     if (NOTIFY_RETRY_DELAYS_MS[i] > 0) await sleepManaged(NOTIFY_RETRY_DELAYS_MS[i]);
     if (stopping || !hostAlive()) return false; // 已停止/宿主在关停：不再投递迟到消息
-    // 中间几次失败不写事件日志（否则 4 次重试刷 4 条），最后一次才落账
+    // 中间几次失败不写事件日志（否则多次重试刷多条），最后一次才落账
+    attempts = i + 1;
     const r = await sendNotify(ctx, event, url, extra, i < NOTIFY_RETRY_DELAYS_MS.length - 1);
     if (r.ok) return true;
     lastError = r.error || "";
-    if (r.permanent) break; // 权限/参数类错误：重试没有意义，别拖 30 秒
+    if (r.permanent) break; // 权限/参数/凭据类永久错误：重试没有意义，别拖 30 秒
   }
-  pushEvent("notify", `投递失败（${NOTIFY_RETRY_DELAYS_MS.length} 次尝试）：${lastError}`);
-  say(ctx, "warn", `[dsh-remote] 通知投递失败（已尝试 ${NOTIFY_RETRY_DELAYS_MS.length} 次）：${event}`);
+  pushEvent("notify", `投递失败（尝试 ${attempts} 次）：${lastError}`);
+  say(ctx, "warn", `[dsh-remote] 通知投递失败（实际尝试 ${attempts} 次）：${event}`);
   return false;
 }
 
@@ -1239,8 +1286,8 @@ function startLoginServer(ctx: AnyCtx): http.Server {
         const cv = /rc_session=([^;]+)/.exec(String(req.headers.cookie || ""))?.[1] ?? "";
         const ok = Boolean(cv) && verifySession(cv, sessionSecret);
         if (!ok) {
-          res.writeHead(401, { "Content-Type": "text/plain; charset=utf-8" });
-          res.end("unauthorized");
+          res.writeHead(401, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ error: "unauthorized" }));
           return;
         }
         // 会话有效但上游没起来 → 明确 503，而不是把用户弹回登录页（死循环）。
@@ -2467,10 +2514,14 @@ export function renderCaddyfile(): string {
 			uri /rc-auth
 		}
 		reverse_proxy ${UPSTREAM} {
-			# 过期/无效的 dsh-auth cookie：DSH 回 401/403 → 送回登录页（杜绝死路 403）
-			@fence status 401 403
-			handle_response @fence {
-				error 401 "fence"
+			# 过期/无效的 dsh-auth cookie：DSH 回 401/403 → 错误页按原始状态码上抛（Caddy error 语法是 error <message> <status>，切勿写反）
+			@fence401 status 401
+			handle_response @fence401 {
+				error "fence" 401
+			}
+			@fence403 status 403
+			handle_response @fence403 {
+				error "fence" 403
 			}
 			header_up Host ${UPSTREAM_HOST}
 			header_up Origin http://${UPSTREAM_HOST}

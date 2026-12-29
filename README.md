@@ -90,4 +90,4 @@ rules: **CONTRIBUTING.md**. Market's own changelog: **CHANGELOG.md**.
 
 感谢以下及所有通过代码、issue 或反馈参与改进本项目的贡献者：
 
-- [@HiZhenyu](https://github.com/HiZhenyu) — `dsh-remote` 飞书通知诊断优化、`open_id` 与 `chat_id` 使用说明与错误提示改进（PR #43）
+- [@HiZhenyu](https://github.com/HiZhenyu) — `dsh-remote` Feishu notification diagnostics & `open_id`/`chat_id` guidance improvements（`dsh-remote` 飞书通知诊断与错误提示优化，PR #43）

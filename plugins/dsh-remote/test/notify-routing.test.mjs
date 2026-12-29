@@ -90,12 +90,40 @@ test("resolveNotifyTarget（Issue #38）：缺失本通道接收者时 fail loud
   assert.equal(resolveNotifyTarget({ channel: "off" }).kind, "error");
 });
 
+test("assertWebhookOk：识别飞书 webhook HTTP 200 业务失败（token/签名/IP/旧版 StatusCode），频控允许重试", async () => {
+  const { assertWebhookOk } = await import("../lib/index.mjs");
+  assert.doesNotThrow(() => assertWebhookOk({ status: 200, text: JSON.stringify({ code: 0, msg: "success" }) }));
+  assert.doesNotThrow(() => assertWebhookOk({ status: 200, text: JSON.stringify({ StatusCode: 0, StatusMessage: "success" }) }));
+  for (const c of [190211, 190213, 190221, 190224, 190225]) {
+    assert.throws(
+      () => assertWebhookOk({ status: 200, text: JSON.stringify({ code: c, msg: "biz error " + c }) }),
+      (err) => err.permanent === true && err.message.includes(String(c)),
+      "业务永久失败码 " + c + " 必须标 permanent=true 且不再假成功",
+    );
+  }
+  assert.throws(
+    () => assertWebhookOk({ status: 200, text: JSON.stringify({ StatusCode: 190211, StatusMessage: "token invalid" }) }),
+    (err) => err.permanent === true,
+  );
+  // 频控允许重试（permanent=false）
+  assert.throws(
+    () => assertWebhookOk({ status: 200, text: JSON.stringify({ code: 190223, msg: "rate limited" }) }),
+    (err) => err.permanent === false,
+  );
+  // HTTP 500 瞬时 vs HTTP 403 永久 vs 非 JSON
+  assert.throws(() => assertWebhookOk({ status: 500, text: "oops" }), (err) => err.permanent === false);
+  assert.throws(() => assertWebhookOk({ status: 403, text: "forbidden" }), (err) => err.permanent === true);
+  assert.throws(() => assertWebhookOk({ status: 200, text: "<html>proxy</html>" }), (err) => err.permanent === true);
+});
+
 test("renderCaddyfile（Issue #35）：API/RPC 路径返回 JSON 401/错误码，普通浏览器导航仍 302 去 /rc-login", () => {
   const caddy = renderCaddyfile();
   assert.ok(caddy.includes("application/json; charset=utf-8"), "必须有 JSON Content-Type");
   assert.ok(caddy.includes("unauthorized") && caddy.includes("respond ") && caddy.includes("401"), "401 返回 unauthorized 响应与状态码");
   assert.ok(caddy.includes("@rcRpcNoAuth") && caddy.includes("path /api /api/*"), "覆盖 DSH /api 与 /api/* RPC 路径");
   assert.ok(caddy.includes("@errRpc path /rc-api/* /api /api/*"), "handle_errors 覆盖 /rc-api 与 /api 错误");
-  assert.ok(caddy.includes("header Location /rc-login\n\t\trespond 302") || caddy.includes("header Location /rc-login"), "浏览器导航仍保留 302 登录页跳转");
+  assert.ok(caddy.includes('error "fence" 401') && caddy.includes('error "fence" 403'), "fence error 指令顺序必须为 message 在前、status 在后，且保留 401/403 原状态码");
+  assert.ok(!caddy.includes('error 401 "fence"'), "不得再出现参数写反的 error 401 \"fence\"");
+  assert.ok(/\n\thandle \{\n\t\theader Location \/rc-login\n\t\trespond 302\n\t\}/.test(caddy), "顶层浏览器页面导航兜底仍精确为 302 /rc-login");
   assert.ok(caddy.includes("handle @login {"), "登录页路由仍正常服务");
 });
