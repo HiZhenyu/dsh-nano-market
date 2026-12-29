@@ -71,20 +71,27 @@ test("the snapshot's install specs match the official market derivation", async 
   const { marketInstallTarget } = await import("@deepseek-ai/dsh-plugin-market-index");
   const snapshot = JSON.parse(readFileSync(join(pkgDir, "src/market-snapshot.json"), "utf8"));
   const index = JSON.parse(readFileSync(join(pkgDir, "../../dist/index.json"), "utf8"));
+  // 1) 快照里已存下的条目与版本，规格必须与官方推导完全一致（快照被改坏时这条必红）。
+  //    注意：离线快照按发版周期刷新，npm 刚发的新版本允许尚未进离线快照（在线首刷会补齐），
+  //    因此绝不要求实时 index 里的每个新版本都存在于旧快照（否则每次发版后 publish.yml 必卡红）。
+  for (const entry of snapshot.entries) {
+    const livePlugin = index.plugins.find((plugin) => plugin.name === entry.name);
+    for (const mine of entry.versions) {
+      assert.equal(mine.update, undefined, "快照不该携带 update 字段（实时路径才有时序正确的资格）");
+      const liveVersion = livePlugin && (livePlugin.versions || []).find((item) => item.version === mine.version);
+      if (!liveVersion) continue; // npm 后续废弃/移除的历史版本不影响离线快照首屏兼容
+      const expected = marketInstallTarget(entry.name, liveVersion);
+      assert.equal(mine.install.spec, expected.spec, "快照存下的 install.spec 与官方推导不一致");
+      assert.equal(mine.install.registry, expected.registry);
+      assert.equal(installTarget(entry.name, liveVersion).spec, expected.spec);
+    }
+  }
+  // 2) 用实时 index（含刚发布的新版本）校验 installTarget 换算器本身与官方 marketInstallTarget 100% 一致。
   for (const plugin of index.plugins) {
-    const ours = snapshot.entries.find((entry) => entry.name === plugin.name);
-    assert.ok(ours, `${plugin.name} must be in the snapshot`);
     for (const version of plugin.versions) {
       const expected = marketInstallTarget(plugin.name, version);
-      const mine = ours.versions.find((item) => item.version === version.version);
-      assert.ok(mine, `${plugin.name}@${version.version} must be in the snapshot`);
-      assert.equal(mine.install.spec, expected.spec);
-      assert.equal(mine.install.registry, expected.registry);
-      // 我们的换算与官方一致（两个方向都比，避免只有快照对、换算错）
       assert.equal(installTarget(plugin.name, version).spec, expected.spec);
-      // 官方数据模型：update 资格是宿主对「已安装」算出的布尔，由实时数据携带；
-      // 快照（首屏、无 installation）不携带 update——双事实源已按审查意见移除。
-      assert.equal(mine.update, undefined, "快照不该携带 update 字段（实时路径才有时序正确的资格）");
+      assert.equal(installTarget(plugin.name, version).registry, expected.registry);
     }
   }
 });
