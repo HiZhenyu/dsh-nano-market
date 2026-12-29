@@ -95,3 +95,122 @@ export function parseBundlesCache(raw, now = Date.now(), ttlMs = STATE_CACHE_TTL
 export function switchLockedOut({ working, locked, status, readFailed, fresh }) {
   return Boolean(working || locked || readFailed || !fresh || status === "provided" || status === "not-installed");
 }
+
+// ---------- Format-1 索引直读转换与更新能力判定（纯函数，无宿主依赖） ----------
+
+// 与 scripts/install-target.mjs 同规则：npm 源 -> name@version（带 registry）；git 源 -> git+<url>.git#<commit>[&path:/...]
+export function specForVersion(name, version) {
+  const from = version?.source || {};
+  if (from.type === "npm") {
+    return {
+      spec: `${name}@${version.version}`,
+      ...(from.registry === undefined ? {} : { registry: from.registry }),
+    };
+  }
+  const url = String(from.url || "");
+  const path = from.path === undefined ? "" : `&path:/${from.path}`;
+  return { spec: `git+${url.endsWith(".git") ? url : url + ".git"}#${from.commit || ""}${path}` };
+}
+
+function semverTuple(version) {
+  const [core, ...pre] = String(version).split("-");
+  const nums = core.split(".").map((part) => (Number.isFinite(+part) ? +part : 0));
+  return { nums, pre: pre.join("-") };
+}
+export function compareVersions(a, b) {
+  const x = semverTuple(a);
+  const y = semverTuple(b);
+  for (let i = 0; i < 3; i++) {
+    if ((x.nums[i] ?? 0) !== (y.nums[i] ?? 0)) return (x.nums[i] ?? 0) - (y.nums[i] ?? 0);
+  }
+  if (!x.pre && y.pre) return 1;
+  if (x.pre && !y.pre) return -1;
+  return (x.pre > y.pre) - (x.pre < y.pre);
+}
+function highestOf(names) {
+  return names.reduce((best, name) => (best === undefined || compareVersions(name, best) > 0 ? name : best), undefined);
+}
+export function defaultVersionOf(versions) {
+  const names = (versions || []).map((item) => item.version);
+  const stable = names.filter((name) => !/-/.test(name));
+  return highestOf(stable.length ? stable : names);
+}
+
+// 把公网 Format-1 index.json 直接转成快照同构的条目（过滤市场自身；规格换算与快照脚本完全一致）。
+export function indexToSnapshotEntries(indexJson) {
+  const plugins = Array.isArray(indexJson?.plugins) ? indexJson.plugins : [];
+  return plugins
+    .filter((plugin) => plugin && plugin.name && plugin.name !== SELF_PACKAGE)
+    .map((plugin) => ({
+      name: plugin.name,
+      title: plugin.title,
+      description: plugin.description,
+      icon: plugin.icon,
+      versions: (plugin.versions || []).map((version) => ({
+        version: version.version,
+        engines: version.engines,
+        install: specForVersion(plugin.name, version),
+      })),
+      defaultVersion: defaultVersionOf(plugin.versions || []),
+    }));
+}
+
+export function isNewerVersion(installed, candidate) {
+  if (!installed || !candidate) return false;
+  return compareVersions(String(candidate), String(installed)) > 0;
+}
+
+export function isRegistrySpec(spec) {
+  return /^(?:@[^/\s]+\/)?[^@\s/]+@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(String(spec || ""));
+}
+
+export function isPinnedGitSpec(spec) {
+  return /^git\+https:\/\/[^#]+#[0-9a-f]{40}(?:&path:\/.+)?$/.test(String(spec || ""));
+}
+
+// npm/registry 更新资格判定：只有本轮市场索引已确认（marketFresh）、本机清单确认已安装、
+// 宿主声明该包为 registry 更新方式（bundle.update === "registry"，排除 link:/readOnly/跨源安装）
+// 且市场目标版本严格高于本机版本时才开放——绝不拿陈旧快照触发更新。
+export function canRegistryUpdate(entry, bundle, marketFresh) {
+  if (!marketFresh || !bundle || !bundle.installed) return null;
+  if (bundle.update !== "registry") return null;
+  if (bundle.readOnlyReason !== undefined) return null;
+  const target = presentedVersion(entry);
+  if (!target || !target.version || !isNewerVersion(bundle.version, target.version)) return null;
+  if (!target.install || !isRegistrySpec(target.install.spec)) return null;
+  return { version: target.version, ...(target.install.registry !== undefined ? { registry: target.install.registry } : {}) };
+}
+
+// 页签内详情页 key（宿主 props.openPage / props.page 受控契约）
+export function detailPageKey(name) {
+  return "pkg:" + encodeURIComponent(String(name || ""));
+}
+export function detailNameFromPage(page) {
+  if (typeof page !== "string" || !page.startsWith("pkg:")) return null;
+  try {
+    const name = decodeURIComponent(page.slice(4));
+    return name || null;
+  } catch {
+    return null;
+  }
+}
+
+// 刷新失败或不在线时的市场索引拉取结果判定（纯函数便于测试）
+export function fetchMarketJson(fetchImpl, url, timeoutMs = 12000) {
+  const fn = typeof fetchImpl === "function" ? fetchImpl : globalThis.fetch;
+  if (typeof fn !== "function") return Promise.reject(new Error("fetch unavailable"));
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (ctrl) { try { ctrl.abort(); } catch {} }
+      reject(new Error("market index fetch timeout"));
+    }, timeoutMs);
+    Promise.resolve()
+      .then(() => fn(url, { cache: "no-store", ...(ctrl ? { signal: ctrl.signal } : {}) }))
+      .then(async (resp) => {
+        if (!resp || resp.ok === false || typeof resp.json !== "function") throw new Error("HTTP " + (resp ? (resp.status ?? "error") : "error"));
+        return await resp.json();
+      })
+      .then((json) => { clearTimeout(timer); resolve(json); }, (err) => { clearTimeout(timer); reject(err); });
+  });
+}

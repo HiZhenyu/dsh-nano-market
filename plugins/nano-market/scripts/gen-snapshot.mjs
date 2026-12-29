@@ -52,7 +52,9 @@ function defaultVersionOf(versions) {
   const stable = names.filter((name) => !/-/.test(name));
   return highestOf(stable.length ? stable : names);
 }
-const entries = (index.plugins || []).map((plugin) => ({
+// 离线快照与页签展示口径一致：不收录市场自身条目（SELF_PACKAGE），避免旧快照里残留 Nano Market 自己。
+const SELF_PACKAGE = "@oh-summy/nano-market";
+const entries = (index.plugins || []).filter((plugin) => plugin && plugin.name !== SELF_PACKAGE).map((plugin) => ({
   name: plugin.name,
   title: plugin.title,
   description: plugin.description,

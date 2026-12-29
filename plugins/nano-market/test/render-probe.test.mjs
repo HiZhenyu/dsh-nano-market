@@ -47,6 +47,27 @@ globalThis.localStorage = {
   removeItem: (k) => storage.delete(k),
 };
 
+// ---------- fetch 公网索引直读 mock（默认走 format-1 结构，测试全程零真实外网请求） ----------
+let fetchMode = "ok";
+let customIndex = null;
+const fetchedUrls = [];
+const toFormat1 = (list) => ({
+  plugins: list.map((e) => ({
+    name: e.name, title: e.title, description: e.description, icon: e.icon,
+    versions: (e.versions || []).map((v) => ({
+      version: v.version,
+      ...(v.source ? { source: v.source } : { source: { type: "npm" } }),
+      ...(v.engines ? { engines: v.engines } : {}),
+    })),
+  })),
+});
+globalThis.fetch = async (url) => {
+  fetchedUrls.push(String(url));
+  if (fetchMode === "fail") throw new Error("simulated offline");
+  const body = fetchMode === "custom" && customIndex ? customIndex : toFormat1(entries);
+  return { ok: true, status: 200, json: async () => body };
+};
+
 // ---------- 加载真实客户端源码（stub __ModuleLoader__ 捕获工厂） ----------
 let factory = null;
 globalThis.window = { __ModuleLoader__: { load: (def) => { factory = def.factory; } } };
@@ -57,7 +78,7 @@ if (!factory) throw new Error("client factory not captured");
 const MARKET_URL = "https://oh-summy.github.io/dsh-nano-market/index.json";
 const entries = [
   { name: "@oh-summy/dsh-remote", title: { zh: "dsh-remote 远程访问" }, description: { zh: "..." },
-    versions: [{ version: "0.4.0", update: true, install: { spec: "git+https://github.com/oh-summy/dsh-nano-market.git#43f45eff17577fa4208d96c0a424c2042c85d781" } }],
+    versions: [{ version: "0.4.0", update: true, source: { type: "npm" }, install: { spec: "git+https://github.com/oh-summy/dsh-nano-market.git#43f45eff17577fa4208d96c0a424c2042c85d781" } }],
     installation: { status: "update-available" } },
   { name: "@oh-summy/connect-lark", title: { zh: "connect-lark 飞书桥接" }, description: { zh: "..." },
     versions: [{ version: "0.3.0", update: false, install: { spec: "git+https://github.com/oh-summy/dsh-nano-market.git#8abfd8bc60a8a18c21f6335cdc0e973123576830" } }],
@@ -67,6 +88,8 @@ const entries = [
     installation: { status: "not-installed" } },
 ];
 let listBundlesMode = "ok";
+let listIndexesEmpty = false;
+const updateBundleCalls = [];
 let effectCount = 0;
 function makeCtx() {
   const registered = [];
@@ -84,13 +107,17 @@ function makeCtx() {
         if (listBundlesMode === "legacy-host" && arguments.length !== 0) throw new Error("client api: pluginManager/listBundles expected 0 argument(s), got 1");
         if (listBundlesMode !== "legacy-host" && arguments.length === 0) throw new Error("client api: pluginManager/listBundles expected 1 argument(s), got 0");
         return { ok: true, value: [
-          { name: "@oh-summy/dsh-remote", installed: true, enabled: true, version: "0.3.0" },
-          { name: "@oh-summy/connect-lark", installed: true, enabled: true, version: "0.3.0" },
+          { name: "@oh-summy/dsh-remote", installed: true, enabled: true, version: "0.3.0", update: "registry" },
+          { name: "@oh-summy/connect-lark", installed: true, enabled: true, version: "0.3.0", update: "registry" },
         ] };
+      },
+      updateBundle: async (name, version, options) => {
+        updateBundleCalls.push({ name, version, options });
+        return { ok: true, value: { from: "0.3.0", to: version, step: "install", result: { changed: true, application: "applied" } } };
       } },
       $on: () => () => {},
       pluginMarket: {
-        listIndexes: async () => ({ ok: true, value: [{ url: MARKET_URL }] }),
+        listIndexes: async () => ({ ok: true, value: listIndexesEmpty ? [] : [{ url: MARKET_URL }] }),
         search: async () => ({ ok: true, value: { entries } }),
       },
     },
@@ -137,10 +164,10 @@ function collect(tree, within = null, acc = { rows: {} }) {
   else if (kids && typeof kids === "object") { collect(kids, pkg, acc); }
   return acc;
 }
-function render() {
+function render(override) {
   runtime.effects.length = 0;
   runtime.resetCursor();
-  return TabEntry(props);
+  return TabEntry({ ...props, ...(override || {}) });
 }
 
 test("渲染探针：非空快照首渲染不抛错、无安装按钮、水合窗口开关禁用（fail-closed）", async () => {
@@ -206,4 +233,98 @@ test("渲染探针：清单读取失败 → 开关重新禁用（不按陈旧状
   assert.ok(Object.keys(acc.rows).length >= 1, "读取失败路径也必须渲染出插件行（不得被边界吞成空树）");
   for (const row of Object.values(acc.rows)) for (const sw of row.switches) assert.equal(sw.disabled, true);
   listBundlesMode = "ok";
+});
+
+// 遍历整棵树收集匹配节点（会展开函数组件推进 hook 游标，因此每次调用都必须搭配新的 render()）
+function findNodes(tree, pred, out = []) {
+  if (!tree || typeof tree !== "object") return out;
+  if (Array.isArray(tree)) { for (const k of tree) findNodes(k, pred, out); return out; }
+  if (typeof tree.type === "function" && !tree.type.__primName) {
+    const isClass = /^class[\s{]/.test(String(tree.type));
+    const rendered = isClass ? new tree.type(tree.props || {}).render() : tree.type({ ...(tree.props || {}) });
+    return findNodes(rendered, pred, out);
+  }
+  if (pred(tree)) out.push(tree);
+  if (tree.props && tree.props.children) findNodes(tree.props.children, pred, out);
+  return out;
+}
+const inspectNodes = (override, pred) => findNodes(render(override), pred);
+
+test("0.2.2：服务器未配置 pluginMarket 索引源时也能直读公网 index.json 拿到数说，且不列出 Nano Market 自身", async () => {
+  storage.clear();
+  fetchMode = "custom";
+  listIndexesEmpty = true;
+  customIndex = { plugins: [
+    { name: "@oh-summy/dsh-remote", title: { zh: "dsh-remote" }, description: { zh: "r" }, versions: [{ version: "0.7.1", source: { type: "npm" } }] },
+    { name: "@oh-summy/nano-market", title: { zh: "Nano Market" }, description: { zh: "self" }, versions: [{ version: "0.2.1", source: { type: "npm" } }] },
+    { name: "@oh-summy/connect-lark", title: { zh: "connect-lark" }, description: { zh: "l" }, versions: [{ version: "0.3.0", source: { type: "npm" } }] },
+    { name: "@oh-summy/data-voice", title: { zh: "DataVoice 数说" }, description: { zh: "数说" }, versions: [{ version: "0.3.1", source: { type: "npm" } }] },
+  ] };
+  render(); // 重置游标后启动挂载 effects
+  runtime.effects.length = 0;
+  const mountTree = render(); collect(mountTree);
+  for (const fn of runtime.effects) await fn();
+  await ticks(20);
+  runtime.effects.length = 0;
+  const acc = collect(render());
+  assert.ok(fetchedUrls.some((u) => u === MARKET_URL), "应当请求公网市场 index.json");
+  assert.deepEqual(Object.keys(acc.rows).sort(), ["@oh-summy/connect-lark", "@oh-summy/data-voice", "@oh-summy/dsh-remote"], "含数说且不含 Nano Market 自身");
+  fetchMode = "ok"; listIndexesEmpty = false; customIndex = null; storage.clear();
+});
+
+test("0.2.2：点击列表卡片调用 openPage 在 Nano Market 页签内打开详情，不跳「我的」（openPackage 仅在显式点击管理链接时调用）", async () => {
+  storage.clear();
+  const openedPages = [];
+  const openedPackages = [];
+  let hostPage;
+  const closePage = () => { hostPage = undefined; };
+  const openPage = (k) => { openedPages.push(k); hostPage = k; };
+  const openPackage = (n) => { openedPackages.push(n); };
+  const propsModern = () => ({ openPage, closePage, openPackage, page: hostPage });
+  render(propsModern());
+  const mountTree = render(propsModern()); collect(mountTree);
+  for (const fn of runtime.effects) await fn();
+  await ticks(20);
+  runtime.effects.length = 0;
+
+  const openBtns = inspectNodes(propsModern(), (n) => n.props && n.props.className === "nmk-cardOpen nmk-cardTitle");
+  assert.ok(openBtns.length >= 2, "卡片标题按钮存在");
+  openBtns[0].props.onClick();
+  assert.equal(openedPages.length, 1, "点击卡片调用 openPage 打开页签内详情");
+  assert.deepEqual(openedPackages, [], "点击卡片绝不调用 openPackage 跳到「我的」页签");
+
+  const detailNodes = inspectNodes(propsModern(), (n) => n.props && n.props["data-detail-view"] === "1");
+  assert.equal(detailNodes.length, 1, "当前渲染 Nano Market 自己的详情视图");
+  assert.equal(detailNodes[0].props["data-plugin-package"], "@oh-summy/dsh-remote");
+  assert.equal(inspectNodes(propsModern(), (n) => n.props && n.props.className === "nmk-cards").length, 0, "详情视图下不再并列渲染市场列表");
+
+  const manageBtns = inspectNodes(propsModern(), (n) => n.props && n.props.className === "nmk-linkBtn" && String(n.props.children) === "goHostManage");
+  assert.equal(manageBtns.length, 1);
+  manageBtns[0].props.onClick();
+  assert.deepEqual(openedPackages, ["@oh-summy/dsh-remote"], "只有用户显式点管理链接才打开宿主「我的」详情");
+
+  const backBtns = inspectNodes(propsModern(), (n) => n.props && n.props.className === "nmk-linkBtn" && String(n.props.children).startsWith("‹ "));
+  assert.ok(backBtns.length >= 1, "详情页有返回按钮");
+  backBtns[0].props.onClick();
+  assert.equal(hostPage, undefined, "closePage 后 hostPage 清空");
+  assert.equal(inspectNodes(propsModern(), (n) => n.props && n.props["data-detail-view"] === "1").length, 0);
+  assert.equal(inspectNodes(propsModern(), (n) => n.props && n.props.className === "nmk-cards").length, 1);
+});
+
+test("0.2.2：npm（registry）插件更新走宿主官方 updateBundle RPC（精确版本与 registry 参数）", async () => {
+  storage.clear();
+  fetchMode = "ok";
+  render();
+  const mountTree = render(); collect(mountTree);
+  for (const fn of runtime.effects) await fn();
+  await ticks(20);
+  runtime.effects.length = 0;
+  updateBundleCalls.length = 0;
+  const btns = inspectNodes(undefined, (n) => n.type && n.type.__primName === "Button" && n.props && String(n.props.children) === "update");
+  assert.ok(btns.length >= 1, "有 npm 可更新按钮");
+  btns[0].props.onClick();
+  await ticks(30);
+  assert.equal(updateBundleCalls.length, 1, "调用一次 updateBundle");
+  assert.equal(updateBundleCalls[0].name, "@oh-summy/dsh-remote");
+  assert.equal(updateBundleCalls[0].version, "0.4.0");
 });

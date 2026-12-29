@@ -25,6 +25,9 @@ test("client registers the Nano Market tab with the host-provided props", () => 
   // host props: update + openPackage（安装入口已按负责人模型移除：装 Nano Market = 全部插件就位）
   assert.match(source, /props\.update\(/);
   assert.match(source, /props\.openPackage\(/);
+  assert.match(source, /props\.openPage\(detailPageKey\(/, "支持 openPage 的宿主必须在 Nano Market 页签内打开详情而不是直接跳「我的」");
+  assert.match(source, /props\.update\(hostGitTarget\)|props\.update\(/);
+  assert.match(source, /pluginManager\.updateBundle\(/, "npm registry 更新走宿主官方 updateBundle RPC");
   assert.doesNotMatch(source, /props\.install\(/, "不得再有安装入口");
   // lifecycle actions go through the host pluginManager
   assert.match(source, /pluginManager\.setBundleEnabled/);

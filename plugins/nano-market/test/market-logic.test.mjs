@@ -145,3 +145,48 @@ test("switchLockedOut：本轮实时清单未确认（fresh=false）→ 一律�
 test("switchLockedOut：读取失败 → 禁用（不按陈旧/未知状态操作）", () => {
   assert.equal(switchLockedOut({ working: false, locked: false, status: "enabled", readFailed: true, fresh: true }), true);
 });
+
+test("0.2.2 indexToSnapshotEntries / specForVersion：直读 Format-1 换算 install 规格与 scripts/install-target.mjs 完全一致且过滤自身", async () => {
+  const { indexToSnapshotEntries, specForVersion } = await import("../client-src/market-logic.js");
+  const { installTarget } = await import("../scripts/install-target.mjs");
+  const { marketInstallTarget } = await import("@deepseek-ai/dsh-plugin-market-index");
+  const json = { plugins: [
+    { name: "@oh-summy/nano-market", versions: [{ version: "0.2.1", source: { type: "npm" } }] },
+    { name: "@oh-summy/data-voice", versions: [
+      { version: "0.3.0", source: { type: "npm" } },
+      { version: "0.3.1", source: { type: "npm", registry: "https://registry.npmjs.org" }, engines: { dsh: ">=0.2.1-rc.4" } },
+    ] },
+    { name: "@oh-summy/git-pkg", versions: [{ version: "0.1.0", source: { type: "git", url: "https://github.com/a/b", commit: "a".repeat(40), path: "plugins/b" } }] },
+  ] };
+  const out = indexToSnapshotEntries(json);
+  assert.equal(out.length, 2, "直读转换同样不收录市场自身");
+  assert.equal(out[0].name, "@oh-summy/data-voice");
+  assert.equal(out[0].defaultVersion, "0.3.1");
+  assert.equal(out[0].versions[0].install.spec, "@oh-summy/data-voice@0.3.0");
+  assert.equal(out[0].versions[1].install.registry, "https://registry.npmjs.org");
+  assert.equal(out[0].versions[1].engines.dsh, ">=0.2.1-rc.4");
+  for (const [i, raw] of json.plugins[1].versions.entries()) {
+    assert.deepEqual(out[0].versions[i].install, specForVersion("@oh-summy/data-voice", raw));
+    assert.deepEqual(out[0].versions[i].install, installTarget("@oh-summy/data-voice", raw));
+    assert.equal(out[0].versions[i].install.spec, marketInstallTarget("@oh-summy/data-voice", raw).spec);
+  }
+  assert.deepEqual(out[1].versions[0].install, installTarget("@oh-summy/git-pkg", json.plugins[2].versions[0]));
+});
+
+test("0.2.2 canRegistryUpdate / isNewerVersion / detail 键：只在索引新鲜+registry 更新方式+严格更高版本时放行", async () => {
+  const { canRegistryUpdate, isNewerVersion, detailPageKey, detailNameFromPage } = await import("../client-src/market-logic.js");
+  const entry = { name: "@oh-summy/data-voice", versions: [{ version: "0.3.1", install: { spec: "@oh-summy/data-voice@0.3.1" } }], defaultVersion: "0.3.1" };
+  const regBundle = { installed: true, enabled: true, version: "0.3.0", update: "registry" };
+  assert.deepEqual(canRegistryUpdate(entry, regBundle, true), { version: "0.3.1" });
+  assert.equal(canRegistryUpdate(entry, regBundle, false), null, "索引未实时确认时绝不给更新入口");
+  assert.equal(canRegistryUpdate(entry, { ...regBundle, version: "0.3.1" }, true), null, "已是最新版不给更新按钮");
+  assert.equal(canRegistryUpdate(entry, { ...regBundle, update: undefined }, true), null, "link: 本地链接包不给更新按钮");
+  assert.equal(canRegistryUpdate(entry, { ...regBundle, update: "git" }, true), null, "git 安装方式不走 registry 更新");
+  assert.equal(isNewerVersion("0.3.9", "0.3.10"), true, "按数字段比较 semver 而非字符串");
+  assert.equal(isNewerVersion("0.3.0", "0.3.0"), false);
+  const k = detailPageKey("@oh-summy/data-voice");
+  assert.equal(detailNameFromPage(k), "@oh-summy/data-voice");
+  assert.equal(detailNameFromPage("tab:other"), null);
+  assert.equal(detailNameFromPage(undefined), null);
+  assert.equal(detailNameFromPage("pkg:%E0%A4%A"), null, "非法 URI 编码容错返回 null 不抛错");
+});
