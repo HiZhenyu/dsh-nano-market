@@ -7,7 +7,7 @@ import { SUGGESTED_RULE_KINDS, buildOverviewCatalog, ruleTargetDescription, type
 import type { DataVoiceStore } from './store.js';
 import { getAdapter } from './adapters/contract.js';
 import { probeSource } from './probes.js';
-import { makeQueryTool } from './query-tool.js';
+import { makeQueryTool, resolveCanonicalTableIds } from './query-tool.js';
 import { KIND_LABEL, sanitizeParamsForSnapshot } from './sql-util.js';
 import { setPreview, sanitizePreviewRows } from './source-preview.js';
 
@@ -145,7 +145,7 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
   // ③ 读数据档案（表级或源级；结构化 JSON 返回，档案懒建档时不改已有规则）
   const readProfile: DataVoiceToolDef = {
     name: 'datavoice_read_profile',
-    description: '读取一张表（或一个数据源）的完整数据档案 Data Profile（第一部分概述 overview + 第二部分全部已批准业务规则 rules + schema 快照）。用于拿到候选表后读取口径、指标公式、枚举场景、连表规则和示例 SQL。样本数据行请用 datavoice_query。',
+    description: '读取一张表（或一个数据源）的完整数据档案 Data Profile（概述 overview + 全部已批准业务规则 rules + schema 快照）。用于选表对比、查完整列定义与示例 SQL；若只为查数，可直接用 datavoice_query——它会在结果上方自动附带本次涉及表的正式规则，无需为拿规则逐表预读本工具。',
     parameters: {
       type: 'object',
       properties: {
@@ -166,11 +166,20 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
     },
     async execute(args: any) {
       const sourceId = String(args?.sourceId ?? '').trim();
-      const tableId = args?.tableId ? String(args.tableId).trim() : undefined;
       const cfg = await findSource(store, sourceId);
+      // 规范化 tableId：模型传入唯一裸表名或带 dataset/库名前缀时，统一解析到源内规范 tableId，避免找不到已有档案而误建新目录
+      const adapter = getAdapter(cfg.kind);
+      const resolveTid = async (tid: string): Promise<string> => {
+        try {
+          const r = await resolveCanonicalTableIds(adapter, cfg, [tid]);
+          return r.canonical[0] || tid;
+        } catch { return tid; }
+      };
+      const tableId = args?.tableId ? await resolveTid(String(args.tableId).trim()) : undefined;
       const srcProf = await store.readProfile(tenant, sourceId, undefined, cfg.kind);
       const srcRules = srcProf ? srcProf.rules : [];
-      const batchIds = Array.isArray(args.tableIds) ? args.tableIds.map(String).filter(Boolean).slice(0, 5) : [];
+      const rawBatch = Array.isArray(args.tableIds) ? args.tableIds.map(String).filter(Boolean).slice(0, 5) : [];
+      const batchIds = await Promise.all(rawBatch.map(resolveTid));
       if (batchIds.length > 0) {
         const items: Array<Record<string, unknown>> = [];
         for (const tid of batchIds) {
@@ -239,7 +248,7 @@ export function createDataVoiceTools(deps: DataVoiceToolsDeps): DataVoiceToolDef
   // ③-b 实时概述清单（datavoice-table-matching 渐进式第 1 步：不维护独立索引文件，现场从各档案 overview 汇总）
   const profileOverviews: DataVoiceToolDef = {
     name: 'datavoice_profile_overviews',
-    description: '获取所有数据源与数据表的实时「数据档案概述」清单（每张表仅含一句话介绍、什么时候用、什么时候不用与关键词，轻量）。用于用户未指定表时渐进式找表：先读此清单选出 2~5 张候选表，再用 datavoice_read_profile 读候选表完整规则。数据实时读取，无缓存索引文件。',
+    description: '获取所有数据源与数据表的实时「数据档案概述」清单（每张表仅含一句话介绍、什么时候用、什么时候不用与关键词，轻量，不含表级正式规则）。用于用户未指定表时渐进式找表选出 1~3 张候选表；候选表正式规则可用 datavoice_read_profile 批量读取，或直接在 datavoice_query 查数时随结果自动附带。数据实时读取，无缓存索引文件。',
     parameters: {
       type: 'object',
       properties: {
